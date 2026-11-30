@@ -284,3 +284,38 @@ fn pretty_html_style_handles_multiline_comments_and_deep_braces_without_panic_or
     let bounded = format_pretty_message_with_line_map(deep_braces.as_bytes()).unwrap();
     assert!(bounded.text.len() <= crate::http::pretty::MAX_PRETTY_BYTES * 3);
 }
+
+#[test]
+fn pretty_formats_sse_json_events_and_transparently_decodes_compressed_responses() {
+    let sse_plain = concat!(
+        "HTTP/2 200\r\n",
+        "content-type: text/event-stream\r\n\r\n",
+        "id: 1\n",
+        "event: resp\n",
+        "data: {\"seq\":1,\"nested\":{\"ok\":true}}\n\n",
+        "event: trailer\n",
+        "data: plain-line\n\n"
+    );
+    let pretty_sse = format_pretty_message_with_line_map(sse_plain.as_bytes()).unwrap();
+    assert!(pretty_sse.text.contains("data: {\n    \"seq\": 1,"));
+    assert!(pretty_sse.text.contains("data: plain-line"));
+    if let Some(map) = pretty_sse.line_numbers {
+        assert_eq!(map.len(), pretty_sse.text.split('\n').count());
+    }
+
+    let sse_body = b"id: 1\nevent: resp\ndata: {\"seq\":1,\"msg\":\"\xe4\xb8\xad\xe6\x96\x87\"}\n\n";
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(sse_body).unwrap();
+    let gzip_body = encoder.finish().unwrap();
+    let mut compressed_raw =
+        b"HTTP/2 200\r\ncontent-type: text/event-stream\r\ncontent-encoding: gzip\r\n\r\n".to_vec();
+    compressed_raw.extend_from_slice(&gzip_body);
+    let pretty_compressed = format_pretty_message_with_line_map(&compressed_raw).unwrap();
+    assert!(pretty_compressed.text.contains("content-encoding: gzip"));
+    assert!(pretty_compressed.text.contains("\"seq\": 1"));
+    assert!(pretty_compressed.text.contains("\"msg\": \"中文\""));
+
+    let parsed = crate::parse_http_response_parts(&compressed_raw);
+    assert_eq!(parsed.status_code, Some(200));
+    assert_eq!(parsed.body, sse_body);
+}

@@ -466,3 +466,254 @@ async fn sse_response_body_negative_match_fails_before_unread_body_and_preserves
         assert_eq!(listener.into_std().unwrap().accept().unwrap_err().kind(), ErrorKind::WouldBlock, "failed rules, Save As and reopen never replay the unknown request");
     }).await.expect("SSE head-only negative-match error, both socket EOFs, raw head persistence and two reopens remain within eight seconds");
 }
+
+fn gzip_sync_flush_events(chunks: &[&[u8]], finish: bool) -> Vec<u8> {
+    use flate2::{Compress, Compression, FlushCompress};
+
+    let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
+    let mut compressor = Compress::new(Compression::fast(), false);
+    let mut crc = crc32fast::Hasher::new();
+    let mut isize_acc = 0u32;
+    let mut buf = [0u8; 4096];
+    for &chunk in chunks {
+        crc.update(chunk);
+        isize_acc = isize_acc.wrapping_add(chunk.len() as u32);
+        let mut pos = 0;
+        loop {
+            let before_in = compressor.total_in();
+            let before_out = compressor.total_out();
+            compressor
+                .compress(&chunk[pos..], &mut buf, FlushCompress::Sync)
+                .unwrap();
+            let consumed = (compressor.total_in() - before_in) as usize;
+            let produced = (compressor.total_out() - before_out) as usize;
+            pos += consumed;
+            out.extend_from_slice(&buf[..produced]);
+            if pos == chunk.len() && produced < buf.len() {
+                break;
+            }
+        }
+    }
+    if finish {
+        loop {
+            let before_out = compressor.total_out();
+            let status = compressor
+                .compress(&[], &mut buf, FlushCompress::Finish)
+                .unwrap();
+            let produced = (compressor.total_out() - before_out) as usize;
+            out.extend_from_slice(&buf[..produced]);
+            if status == flate2::Status::StreamEnd {
+                break;
+            }
+        }
+        out.extend_from_slice(&crc.finalize().to_le_bytes());
+        out.extend_from_slice(&isize_acc.to_le_bytes());
+    }
+    out
+}
+
+#[tokio::test]
+async fn proxy_gzip_event_stream_with_sync_flush_unpacks_for_history_search_and_reopen() {
+    tokio::time::timeout(DEADLINE, async {
+        let sse_chunks: &[&[u8]] = &[
+            b"id: 1\nevent: resp\ndata: {\"seq\":1,\"token\":\"sse-alpha\"}\n\n",
+            b"id: 2\nevent: resp\ndata: {\"seq\":2,\"msg\":\"\xe4\xb8\xad\xe6\x96\x87\xe6\xb5\x81\xe5\xbc\x8f\"}\n\n",
+            b"event: trailer\ndata: {\"code\":\"ok\"}\n\n",
+        ];
+        let plain_sse = sse_chunks.concat();
+        let gzip_sse = gzip_sync_flush_events(sse_chunks, true);
+        let split_at = gzip_sse.len() / 2;
+        let wire_part1 = gzip_sse[..split_at].to_vec();
+        let wire_part2 = gzip_sse[split_at..].to_vec();
+        let expected_wire = gzip_sse.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req_head = head(&mut stream).await;
+            assert!(req_head.starts_with(b"GET /sse-gzip HTTP/1.1\r\n"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            stream
+                .write_all(format!("{:x}\r\n", wire_part1.len()).as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&wire_part1).await.unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            stream
+                .write_all(format!("{:x}\r\n", wire_part2.len()).as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&wire_part2).await.unwrap();
+            stream.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            listener
+        });
+
+        let (runtime, mut client) = Runtime::start().unwrap();
+        let (project, workspace) = opened_with_workspace(&mut client).await;
+        assert!(workspace.proxy_messages.unpack_compressed_responses);
+        client
+            .commands
+            .send(Command::StartProxy {
+                project,
+                listen: "127.0.0.1:0".parse().unwrap(),
+            })
+            .await
+            .unwrap();
+        let Event::ProxyState {
+            address: Some(proxy),
+            ..
+        } = event(&mut client, |e| {
+            matches!(e, Event::ProxyState { address: Some(_), .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+
+        let mut downstream = TcpStream::connect(proxy).await.unwrap();
+        downstream
+            .write_all(
+                format!(
+                    "GET http://{address}/sse-gzip HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut downstream_wire = Vec::new();
+        downstream.read_to_end(&mut downstream_wire).await.unwrap();
+        // Downstream client still receives the original compressed streaming response on wire.
+        let head_end = downstream_wire
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        let head_text = String::from_utf8_lossy(&downstream_wire[..head_end]);
+        assert!(head_text.to_ascii_lowercase().contains("content-encoding: gzip"));
+        let _listener = origin.await.unwrap();
+
+        client
+            .commands
+            .send(Command::StopProxy { project })
+            .await
+            .unwrap();
+        event(&mut client, |e| {
+            matches!(e, Event::ProxyState { address: None, .. })
+        })
+        .await;
+
+        client
+            .commands
+            .send(Command::QueryHistory {
+                project,
+                query_revision: 41,
+                offset: 0,
+                limit: 10,
+                filter: String::new(),
+            })
+            .await
+            .unwrap();
+        let Event::HistoryPage { total, rows, .. } = event(&mut client, |e| {
+            matches!(e, Event::HistoryPage { query_revision: 41, .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(total, 1);
+        let [mio_core::HistoryRow::Live(summary)] = rows.as_slice() else {
+            panic!("expected single live proxy row");
+        };
+        let (record, original) = detail(&mut client, project, summary.id).await;
+        assert_eq!(record.summary.state, FlowState::Complete);
+        let unpacked = record.response.as_ref().expect("unpacked response");
+        assert_eq!(unpacked.body, plain_sse);
+        assert!(
+            !unpacked
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("content-encoding")),
+            "unpacked response should strip Content-Encoding"
+        );
+        let orig_resp = original
+            .response
+            .as_ref()
+            .expect("compressed original response must be preserved");
+        assert_eq!(orig_resp.body, expected_wire);
+        assert!(
+            orig_resp
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+        );
+
+        // Global search finds plaintext SSE payload inside the unpacked response.
+        let search_query = mio_core::GlobalSearchQuery {
+            project,
+            query_revision: 42,
+            term: "sse-alpha".into(),
+            regex: false,
+            case_sensitive: false,
+            in_scope_only: false,
+            limit: 50,
+            workspace: workspace.clone(),
+        };
+        client
+            .commands
+            .send(Command::QueryGlobalSearch {
+                query: search_query,
+                cancel: tokio_util::sync::CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        let Event::GlobalSearchPage {
+            result: Ok(search_res),
+            ..
+        } = event(&mut client, |e| {
+            matches!(
+                e,
+                Event::GlobalSearchPage { query, .. } if query.query_revision == 42
+            )
+        })
+        .await
+        else {
+            panic!("expected GlobalSearchPage ok");
+        };
+        assert_eq!(search_res.total, 1);
+        // Save and reopen preserves both unpacked and original compressed responses.
+        let directory = tempfile::tempdir().unwrap();
+        let saved_path = directory.path().join("sse-gzip.mio");
+        save(&mut client, project, Some(saved_path.clone())).await;
+        client
+            .commands
+            .send(Command::NewProject { path: None })
+            .await
+            .unwrap();
+        opened(&mut client).await;
+        client
+            .commands
+            .send(Command::OpenProject { path: saved_path })
+            .await
+            .unwrap();
+        let reopened = opened(&mut client).await;
+        let reopened_detail = detail(&mut client, reopened, summary.id).await;
+        assert_eq!(reopened_detail.0.response.as_ref().unwrap().body, plain_sse);
+        assert_eq!(
+            reopened_detail.1.response.as_ref().unwrap().body,
+            expected_wire
+        );
+        tokio::task::spawn_blocking(move || runtime.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    })
+    .await
+    .expect("gzip SSE proxy capture, unpack, search, and reopen must finish in time");
+}

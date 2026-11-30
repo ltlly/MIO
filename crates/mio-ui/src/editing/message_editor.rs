@@ -682,8 +682,18 @@ impl MessageEditor {
         let (charset, decoded) = decode_message_bytes_with_charset(bytes);
         self.raw_display_charset = charset;
         self.raw_charset_pref = charset_pref.clone();
-        let can_display_text = decoded.is_some();
         let (charset_mode, _) = charset_pref;
+        let pretty_fallback = if decoded.is_none()
+            && !bytes.is_empty()
+            && !self.show_non_printable()
+            && charset_mode != 2
+            && crate::theme::pretty_print_by_default()
+        {
+            mio_core::format_pretty_message_with_line_map(bytes).ok()
+        } else {
+            None
+        };
+        let can_display_text = decoded.is_some() || pretty_fallback.is_some();
         let hide_headers = self.hide_headers_override.unwrap_or_else(|| {
             !bytes.is_empty()
                 && (can_display_text || self.show_non_printable())
@@ -735,28 +745,47 @@ impl MessageEditor {
                 self.clear_hex_view(window, cx);
             }
             None => {
-                if self.raw.read(cx).text().len() > 0
-                    || self.raw.read(cx).line_number_mapping().is_some()
-                {
-                    self.raw.update(cx, |state, cx| {
-                        state.set_value("", window, cx);
-                        state.set_line_number_mapping(None, cx);
+                if let Some(pretty_msg) = pretty_fallback {
+                    let formatted = pretty_msg.text;
+                    let pretty_mapping = pretty_msg.line_numbers;
+                    self.pretty_baseline_text = Some(formatted.clone());
+                    let rev = self.raw.update(cx, |state, cx| {
+                        state.set_value(formatted, window, cx);
+                        state.set_line_number_mapping(pretty_mapping, cx);
+                        state.document_revision()
                     });
+                    self.pretty_baseline_revision = Some(rev);
+                    {
+                        let mut shared = self.shared.borrow_mut();
+                        shared.view = MessageView::Raw;
+                        shared.pretty_active = true;
+                    }
+                    self.auto_hex_fallback = false;
+                    self.clear_hex_view(window, cx);
+                } else {
+                    if self.raw.read(cx).text().len() > 0
+                        || self.raw.read(cx).line_number_mapping().is_some()
+                    {
+                        self.raw.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                            state.set_line_number_mapping(None, cx);
+                        });
+                    }
+                    let rev = self.hex.update(cx, |state, cx| {
+                        state.set_value(hex_encode(bytes), window, cx);
+                        state.document_revision()
+                    });
+                    {
+                        let mut shared = self.shared.borrow_mut();
+                        shared.hex_synced_revision = Some(rev);
+                        shared.view = MessageView::Hex;
+                    }
+                    let hex_grid = self.ensure_hex_grid(window, cx);
+                    hex_grid.update(cx, |grid, cx| {
+                        grid.reset_view_state(None, cx);
+                    });
+                    self.auto_hex_fallback = true;
                 }
-                let rev = self.hex.update(cx, |state, cx| {
-                    state.set_value(hex_encode(bytes), window, cx);
-                    state.document_revision()
-                });
-                {
-                    let mut shared = self.shared.borrow_mut();
-                    shared.hex_synced_revision = Some(rev);
-                    shared.view = MessageView::Hex;
-                }
-                let hex_grid = self.ensure_hex_grid(window, cx);
-                hex_grid.update(cx, |grid, cx| {
-                    grid.reset_view_state(None, cx);
-                });
-                self.auto_hex_fallback = true;
             }
         }
         if self.show_non_printable() {

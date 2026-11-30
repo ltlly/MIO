@@ -139,6 +139,7 @@ enum BodyKind {
     Json,
     Xml,
     Html,
+    EventStream,
     OtherSpecified,
     Unspecified,
 }
@@ -179,6 +180,8 @@ fn header_body_kind(header_lines: &[&str]) -> BodyKind {
             BodyKind::Xml
         } else if essence == "text/html" {
             BodyKind::Html
+        } else if essence == "text/event-stream" {
+            BodyKind::EventStream
         } else {
             BodyKind::OtherSpecified
         };
@@ -590,6 +593,10 @@ fn format_body_by_kind_with_lines(
         }
         BodyKind::Xml => format_pretty_xml_with_lines(body_str, line_map, out),
         BodyKind::Html => format_pretty_html_with_lines(body_str, line_map, out),
+        BodyKind::EventStream => {
+            format_pretty_event_stream_with_lines(body_str, line_map, out);
+            Ok(())
+        }
         BodyKind::OtherSpecified => {
             out.push_normalized_lines(body_str, line_map.line_at(0));
             Ok(())
@@ -606,6 +613,46 @@ fn format_body_by_kind_with_lines(
                 Ok(())
             }
         }
+    }
+}
+
+fn format_pretty_event_stream_with_lines(
+    body_str: &str,
+    line_map: &SourceLineMap,
+    out: &mut PrettyLineBuilder,
+) {
+    if body_str.len() > MAX_PRETTY_BYTES {
+        out.push_normalized_lines(body_str, line_map.line_at(0));
+        return;
+    }
+    let mut offset = 0usize;
+    let parts: Vec<&str> = body_str.split('\n').collect();
+    for (idx, raw_part) in parts.iter().enumerate() {
+        let orig_line = line_map.line_at(offset);
+        offset += raw_part.len() + usize::from(idx + 1 < parts.len());
+        let line = raw_part.strip_suffix('\r').unwrap_or(raw_part);
+        if let Some(after_colon) = line.strip_prefix("data:") {
+            let trimmed = after_colon.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && let Ok(pretty) = serde_json::to_string_pretty(&val)
+            {
+                let mut pretty_lines = pretty.split('\n');
+                if let Some(first) = pretty_lines.next() {
+                    let prefix = if after_colon.starts_with(' ') {
+                        "data: "
+                    } else {
+                        "data:"
+                    };
+                    out.push_line(&format!("{prefix}{first}"), Some(orig_line));
+                    for cont in pretty_lines {
+                        out.push_line(&format!("  {cont}"), None);
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push_line(line, Some(orig_line));
     }
 }
 
@@ -720,6 +767,91 @@ fn dechunk_pretty_body_with_lines(
     None
 }
 
+fn find_raw_head_split(raw: &[u8]) -> Option<(usize, usize)> {
+    raw.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| (pos, 4))
+        .into_iter()
+        .chain(
+            raw.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|pos| (pos, 2)),
+        )
+        .min_by_key(|(pos, _)| *pos)
+}
+
+fn try_decode_compressed_http_message(raw: &[u8]) -> Option<Vec<u8>> {
+    let (head_end, delim_len) = find_raw_head_split(raw)?;
+    let head_bytes = &raw[..head_end];
+    let body_bytes = &raw[head_end + delim_len..];
+    if body_bytes.is_empty() {
+        return None;
+    }
+    let head_str = std::str::from_utf8(head_bytes).ok()?;
+    let lines: Vec<&str> = head_str
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let first_line = *lines.first()?;
+    if !is_http_start_line(first_line) {
+        return None;
+    }
+    let headers: Vec<Header> = lines[1..]
+        .iter()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some(Header {
+                name: name.trim().to_owned(),
+                value: value.trim().as_bytes().to_vec(),
+            })
+        })
+        .collect();
+    let has_content_encoding = headers
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("content-encoding"));
+    if !has_content_encoding {
+        return None;
+    }
+    let (effective_body, trailers) = if is_chunked(&headers) {
+        super::body(&headers, body_bytes).unwrap_or_else(|_| (body_bytes.to_vec(), Vec::new()))
+    } else {
+        (body_bytes.to_vec(), Vec::new())
+    };
+    let decoded_body = super::decompress_http_body_by_headers(
+        &headers,
+        &effective_body,
+        MAX_BODY,
+        true,
+    )?;
+    std::str::from_utf8(&decoded_body).ok()?;
+    let eol = if head_bytes.contains(&b'\r') {
+        &b"\r\n"[..]
+    } else {
+        &b"\n"[..]
+    };
+    let mut out = Vec::with_capacity(head_bytes.len() + delim_len + decoded_body.len() + 64);
+    out.extend_from_slice(first_line.as_bytes());
+    for line in &lines[1..] {
+        out.extend_from_slice(eol);
+        out.extend_from_slice(line.as_bytes());
+    }
+    out.extend_from_slice(eol);
+    out.extend_from_slice(eol);
+    out.extend_from_slice(&decoded_body);
+    if !trailers.is_empty() {
+        if !out.ends_with(b"\n") {
+            out.extend_from_slice(eol);
+        }
+        for trailer in trailers {
+            out.extend_from_slice(trailer.name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(&trailer.value);
+            out.extend_from_slice(eol);
+        }
+    }
+    Some(out)
+}
+
 pub fn format_pretty_message_with_line_map(raw: &[u8]) -> std::result::Result<PrettyMessage, String> {
     if raw.is_empty() {
         return Ok(PrettyMessage {
@@ -727,7 +859,10 @@ pub fn format_pretty_message_with_line_map(raw: &[u8]) -> std::result::Result<Pr
             line_numbers: None,
         });
     }
-    let text = std::str::from_utf8(raw).map_err(|_| PRETTY_NON_UTF8_ERROR.to_owned())?;
+    let decoded_owned = try_decode_compressed_http_message(raw);
+    let was_decompressed = decoded_owned.is_some();
+    let effective_raw = decoded_owned.as_deref().unwrap_or(raw);
+    let text = std::str::from_utf8(effective_raw).map_err(|_| PRETTY_NON_UTF8_ERROR.to_owned())?;
     let mut out = PrettyLineBuilder::new(text.len());
     let split = text
         .find("\r\n\r\n")
@@ -752,7 +887,8 @@ pub fn format_pretty_message_with_line_map(raw: &[u8]) -> std::result::Result<Pr
             let body_start_line = lines.len() + 2;
             out.push_line("", Some(blank_line));
             let kind = header_body_kind(&lines[1..]);
-            if is_chunked_header_lines(&lines[1..])
+            if !was_decompressed
+                && is_chunked_header_lines(&lines[1..])
                 && let Some((dechunked, chunk_map, trailers)) =
                     dechunk_pretty_body_with_lines(body_str, body_start_line)
             {

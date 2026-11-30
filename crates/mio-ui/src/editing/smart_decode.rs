@@ -51,9 +51,12 @@ fn try_smart_hex_step(text: &str, max_output: usize) -> Option<Vec<u8>> {
         return None;
     }
     let decoded = hex_decode(text).ok()?;
-    if decoded.len() >= 10
+    if (decoded.len() >= 10
         && decoded.starts_with(&[0x1f, 0x8b])
-        && mio_core::decompress_gzip_bytes(&decoded, max_output).is_ok()
+        && mio_core::decompress_gzip_bytes(&decoded, max_output).is_ok())
+        || (decoded.len() >= 4
+            && decoded.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+            && mio_core::decompress_zstd_bytes(&decoded, max_output).is_ok())
     {
         return Some(decoded);
     }
@@ -78,6 +81,14 @@ pub(crate) fn smart_decode_bytes(
             steps.push("Gzip");
             continue;
         }
+        if current.len() >= 4
+            && current.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+            && let Ok(decompressed) = mio_core::decompress_zstd_bytes(&current, max_output)
+        {
+            current = decompressed;
+            steps.push("Zstd");
+            continue;
+        }
         let Ok(text) = std::str::from_utf8(&current) else {
             break;
         };
@@ -90,6 +101,7 @@ pub(crate) fn smart_decode_bytes(
             if decoded != current
                 && decoded.len() <= max_output
                 && ((decoded.len() >= 10 && decoded.starts_with(&[0x1f, 0x8b]))
+                    || (decoded.len() >= 4 && decoded.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]))
                     || is_printable_utf8(&decoded))
             {
                 current = decoded;
@@ -112,9 +124,12 @@ pub(crate) fn smart_decode_bytes(
             && b64_bytes != current
             && b64_bytes.len() <= max_output
         {
-            if b64_bytes.len() >= 10
+            if (b64_bytes.len() >= 10
                 && b64_bytes.starts_with(&[0x1f, 0x8b])
-                && mio_core::decompress_gzip_bytes(&b64_bytes, max_output).is_ok()
+                && mio_core::decompress_gzip_bytes(&b64_bytes, max_output).is_ok())
+                || (b64_bytes.len() >= 4
+                    && b64_bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+                    && mio_core::decompress_zstd_bytes(&b64_bytes, max_output).is_ok())
             {
                 current = b64_bytes;
                 steps.push("Base64");

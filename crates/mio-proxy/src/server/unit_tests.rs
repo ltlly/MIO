@@ -205,7 +205,7 @@ fn listener_target_overrides_and_proxy_misc_transforms_work() {
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("accept-encoding"))
         .unwrap();
-    assert_eq!(ae.value, b"gzip, br;q=0.9");
+    assert_eq!(ae.value, b"gzip, zstd, br;q=0.9");
     let conn = req
         .headers
         .iter()

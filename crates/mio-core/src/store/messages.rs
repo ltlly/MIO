@@ -602,6 +602,35 @@ fn write_capture_inner(
                     "已完成的流式正文或 trailers 不能被修改"
                 );
             }
+            (Some(_old), None) => {
+                // Post-capture unpacking of a finished compressed stream transitions
+                // the current message (side=1) from the streamed compressed bytes to
+                // the unpacked response while preserving the captured stream as side=3.
+                let Some(response) = record.response.as_ref() else {
+                    bail!("流式捕获元数据缺失或改变了既有响应的语义");
+                };
+                let is_terminal = !matches!(
+                    record.summary.state,
+                    crate::FlowState::Pending | crate::FlowState::Intercepted
+                );
+                let had_content_encoding = head
+                    .headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case("content-encoding"));
+                let now_unpacked = !response
+                    .headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case("content-encoding"));
+                ensure!(
+                    is_terminal
+                        && had_content_encoding
+                        && now_unpacked
+                        && head.status == response.status
+                        && head.version == response.version
+                        && head.trailers == response.trailers,
+                    "流式捕获元数据缺失或改变了既有响应的语义"
+                );
+            }
             (None, None) => (),
             _ => bail!("流式捕获元数据缺失或改变了既有响应的语义"),
         }

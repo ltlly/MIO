@@ -86,16 +86,70 @@ impl State {
                     resp.body.clear();
                     record.summary.response_bytes = 0;
                 }
-                let saved = self.persist_capture_with_metrics(
-                    &record,
-                    if suppress_stream_body {
-                        None
-                    } else {
-                        response_stream.as_ref()
-                    },
-                    listener_port,
-                    &capture_metrics,
-                );
+                let unpack_responses = ws_opt
+                    .as_ref()
+                    .is_some_and(|ws| ws.proxy_messages.unpack_compressed_responses);
+                let stream_unpacked = if !suppress_stream_body
+                    && unpack_responses
+                    && let Some(stream) = response_stream.as_ref()
+                    && !matches!(
+                        record.summary.state,
+                        FlowState::Pending | FlowState::Intercepted
+                    )
+                    && let Some(resp) = record.response.as_ref()
+                    && !resp.body.is_empty()
+                {
+                    let unpack_cancel = self.cancel.child_token();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    match http::unpack_streaming_response(
+                        resp,
+                        &record.request.method,
+                        http::MAX_BODY,
+                        !stream.body_complete,
+                        &unpack_cancel,
+                        deadline,
+                    ) {
+                        Ok(Some(unpacked)) => Some((resp.clone(), unpacked)),
+                        Ok(None) | Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                let saved = if let Some((compressed_resp, unpacked_resp)) = stream_unpacked {
+                    let raw_saved = self.persist_capture_with_metrics(
+                        &record,
+                        response_stream.as_ref(),
+                        listener_port,
+                        &capture_metrics,
+                    );
+                    self.storage.provenance.record_response(
+                        record.summary.id,
+                        &compressed_resp,
+                        ProvenanceActor::UnpackCompressed,
+                        &unpacked_resp,
+                    );
+                    record.summary.revision += 1;
+                    record.summary.response_bytes = unpacked_resp.body.len() as u64;
+                    record.response = Some(unpacked_resp);
+                    let unpacked_saved = self.persist_capture_with_metrics(
+                        &record,
+                        None,
+                        listener_port,
+                        &capture_metrics,
+                    );
+                    raw_saved.and(unpacked_saved)
+                } else {
+                    self.persist_capture_with_metrics(
+                        &record,
+                        if suppress_stream_body {
+                            None
+                        } else {
+                            response_stream.as_ref()
+                        },
+                        listener_port,
+                        &capture_metrics,
+                    )
+                };
                 saved?;
                 if !stopping {
                     let event = self.audit_inspect_live_flow(&record);

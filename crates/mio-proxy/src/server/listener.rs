@@ -1397,7 +1397,7 @@ fn filter_unsupported_accept_encodings(headers: &mut Vec<Header>) {
                 let coding = part.split(';').next().unwrap_or("").trim();
                 matches!(
                     coding.to_ascii_lowercase().as_str(),
-                    "gzip" | "x-gzip" | "deflate" | "br" | "identity"
+                    "gzip" | "x-gzip" | "deflate" | "br" | "zstd" | "identity"
                 )
             })
             .collect();

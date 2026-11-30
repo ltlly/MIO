@@ -991,3 +991,63 @@ fn raw_undo_preserves_exact_non_utf8_bytes_with_ascii_header(cx: &mut TestAppCon
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn message_editor_loads_compressed_sse_in_pretty_view_and_preserves_wire_bytes(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let sse_body = b"id: 1\nevent: resp\ndata: {\"seq\":1,\"token\":\"sse-readable\"}\n\n";
+    let gzip_body = mio_core::compress_gzip_bytes(sse_body, 64 * 1024).unwrap();
+    let mut wire =
+        b"HTTP/2 200\r\ncontent-type: text/event-stream\r\ncontent-encoding: gzip\r\n\r\n".to_vec();
+    wire.extend_from_slice(&gzip_body);
+
+    let (window, harness) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(800.), px(600.)),
+                })),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| SearchHarness {
+                    editor: MessageEditor::new(window, cx),
+                    readonly: true,
+                })
+            },
+        )
+        .unwrap()
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        harness.update(cx, |h, cx| {
+            h.editor.load(&wire, window, cx);
+            assert!(
+                h.editor.pretty_active(),
+                "compressed SSE response should open in Pretty view instead of raw Hex fallback"
+            );
+            assert_eq!(h.editor.view(), MessageView::Raw);
+            let displayed = h.editor.raw.read(cx).value();
+            assert!(displayed.contains("\"token\": \"sse-readable\""), "{displayed}");
+            assert_eq!(
+                h.editor.bytes_lossless(cx),
+                wire,
+                "lossless wire bytes must preserve the original compressed payload"
+            );
+            assert_eq!(h.editor.bytes(window, cx).unwrap(), wire);
+
+            h.editor.switch(MessageView::Hex, window, cx).unwrap();
+            assert_eq!(h.editor.view(), MessageView::Hex);
+            assert_eq!(h.editor.bytes_lossless(cx), wire);
+
+            h.editor.switch_pretty(window, cx).unwrap();
+            assert!(h.editor.pretty_active());
+            assert!(h.editor.raw.read(cx).value().contains("\"seq\": 1"));
+        });
+    })
+    .unwrap();
+}

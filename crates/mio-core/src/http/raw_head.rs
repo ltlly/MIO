@@ -483,19 +483,29 @@ fn parse_lenient_response_with_slots<'a>(
     };
     let mut ct = None;
     let mut loc = None;
+    let mut headers = Vec::with_capacity(parsed.headers.len());
     for h in parsed.headers.iter() {
+        if !h.name.is_empty() {
+            headers.push(Header {
+                name: h.name.to_owned(),
+                value: h.value.to_vec(),
+            });
+        }
         if h.name.eq_ignore_ascii_case("content-type") && ct.is_none() {
             ct = Some(String::from_utf8_lossy(h.value).trim().to_owned());
         } else if h.name.eq_ignore_ascii_case("location") && loc.is_none() {
             loc = Some(String::from_utf8_lossy(h.value).trim().to_owned());
         }
     }
+    let body_slice = &raw[offset..];
+    let body = super::decompress_http_body_by_headers(&headers, body_slice, super::MAX_BODY, true)
+        .unwrap_or_else(|| body_slice.to_vec());
     Ok(ParsedHttpResponseHead {
         status_line,
         status_code: code,
         content_type: ct,
         location: loc,
-        body: raw[offset..].to_vec(),
+        body,
     })
 }
 
@@ -515,12 +525,19 @@ pub fn parse_http_response_parts(raw: &[u8]) -> ParsedHttpResponseHead {
                 loc = Some(String::from_utf8_lossy(&header.value).trim().to_owned());
             }
         }
+        let body = super::decompress_http_body_by_headers(
+            &resp.headers,
+            &resp.body,
+            super::MAX_BODY,
+            true,
+        )
+        .unwrap_or(resp.body);
         return ParsedHttpResponseHead {
             status_line: format!("{version} {}", resp.status),
             status_code: Some(resp.status),
             content_type: ct,
             location: loc,
-            body: resp.body,
+            body,
         };
     }
 

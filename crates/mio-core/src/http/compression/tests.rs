@@ -44,6 +44,55 @@ pub(super) fn br_stored(body: &[u8]) -> Vec<u8> {
     encoded
 }
 
+pub(super) fn zstd_compress(body: &[u8]) -> Vec<u8> {
+    zstd::stream::encode_all(body, 1).unwrap()
+}
+
+pub(super) fn gzip_sync_flush_chunks(chunks: &[&[u8]], finish: bool) -> Vec<u8> {
+    use flate2::{Compress, FlushCompress};
+
+    let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
+    let mut compressor = Compress::new(Compression::fast(), false);
+    let mut crc = crc32fast::Hasher::new();
+    let mut isize_acc = 0u32;
+    let mut buf = [0u8; 4096];
+    for &chunk in chunks {
+        crc.update(chunk);
+        isize_acc = isize_acc.wrapping_add(chunk.len() as u32);
+        let mut pos = 0;
+        loop {
+            let before_in = compressor.total_in();
+            let before_out = compressor.total_out();
+            compressor
+                .compress(&chunk[pos..], &mut buf, FlushCompress::Sync)
+                .unwrap();
+            let consumed = (compressor.total_in() - before_in) as usize;
+            let produced = (compressor.total_out() - before_out) as usize;
+            pos += consumed;
+            out.extend_from_slice(&buf[..produced]);
+            if pos == chunk.len() && produced < buf.len() {
+                break;
+            }
+        }
+    }
+    if finish {
+        loop {
+            let before_out = compressor.total_out();
+            let status = compressor
+                .compress(&[], &mut buf, FlushCompress::Finish)
+                .unwrap();
+            let produced = (compressor.total_out() - before_out) as usize;
+            out.extend_from_slice(&buf[..produced]);
+            if status == flate2::Status::StreamEnd {
+                break;
+            }
+        }
+        out.extend_from_slice(&crc.finalize().to_le_bytes());
+        out.extend_from_slice(&isize_acc.to_le_bytes());
+    }
+    out
+}
+
 pub(super) fn field(name: &str, value: &[u8]) -> Header {
     Header {
         name: name.into(),
@@ -96,8 +145,10 @@ pub(super) fn failed(response: &HttpResponse, max: usize) -> String {
 fn supported_codecs_preserve_binary_and_duplicate_headers() {
     for (encoding, body) in [
         (b"gzip".as_slice(), gzip(BINARY)),
+        (b"x-gzip", gzip(BINARY)),
         (b"deflate", deflate(BINARY)),
         (b"br", br_stored(BINARY)),
+        (b"zstd", zstd_compress(BINARY)),
     ] {
         let original = response(encoding, body);
         let before = original.clone();
@@ -373,4 +424,80 @@ fn every_truncation_and_trailing_bytes_fail() {
             }
         }
     }
+}
+
+#[test]
+fn streaming_gzip_sync_flush_and_partial_codecs_decode_cleanly() {
+    let chunks: &[&[u8]] = &[
+        b"id: 1\nevent: update\ndata: {\"seq\":1,\"msg\":\"alpha\"}\n\n",
+        b"id: 2\nevent: update\ndata: {\"seq\":2,\"msg\":\"\xe4\xb8\xad\xe6\x96\x87\"}\n\n",
+        b"event: trailer\ndata: {\"done\":true}\n\n",
+    ];
+    let expected: Vec<u8> = chunks.concat();
+    let full_sync_gzip = gzip_sync_flush_chunks(chunks, true);
+    assert!(
+        full_sync_gzip.windows(4).filter(|w| *w == [0x00, 0x00, 0xff, 0xff]).count() >= 3,
+        "fixture must contain Z_SYNC_FLUSH markers"
+    );
+    let full_resp = HttpResponse {
+        status: 200,
+        version: HttpVersion::Http2,
+        reason_phrase: None,
+        headers: vec![
+            field("content-type", b"text/event-stream"),
+            field("content-encoding", b"gzip"),
+        ],
+        body: full_sync_gzip,
+        trailers: Vec::new(),
+    };
+    let decoded = unpack_streaming_response(
+        &full_resp,
+        "POST",
+        64 * 1024,
+        false,
+        &CancellationToken::new(),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(decoded.body, expected);
+    assert!(
+        !decoded
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+    );
+
+    let partial_sync_gzip = gzip_sync_flush_chunks(&chunks[..2], false);
+    let partial_resp = HttpResponse {
+        status: 200,
+        version: HttpVersion::Http2,
+        reason_phrase: None,
+        headers: vec![
+            field("content-type", b"text/event-stream"),
+            field("content-encoding", b"gzip"),
+        ],
+        body: partial_sync_gzip,
+        trailers: Vec::new(),
+    };
+    assert!(unpack(&partial_resp, 64 * 1024).is_err());
+    let partial_decoded = unpack_streaming_response(
+        &partial_resp,
+        "POST",
+        64 * 1024,
+        true,
+        &CancellationToken::new(),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(partial_decoded.body, [chunks[0], chunks[1]].concat());
+
+    let zstd_full = zstd_compress(&expected);
+    assert_eq!(decompress_zstd_bytes(&zstd_full, 64 * 1024).unwrap(), expected);
+    let mut zstd_resp = full_resp.clone();
+    zstd_resp.headers[1] = field("content-encoding", b"zstd");
+    zstd_resp.body = zstd_full;
+    let decoded_zstd = unpack(&zstd_resp, 64 * 1024).unwrap().unwrap();
+    assert_eq!(decoded_zstd.body, expected);
 }

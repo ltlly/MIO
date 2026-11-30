@@ -13,9 +13,12 @@ pub mod mio_script;
 pub use mio_script::*;
 pub use compression::{
     compress_deflate_bytes, compress_gzip_bytes, decompress_brotli_bytes, decompress_deflate_bytes,
-    decompress_gzip_bytes,
+    decompress_gzip_bytes, decompress_zstd_bytes,
 };
-pub(crate) use compression::{UnpackError, unpack_request, unpack_response};
+pub(crate) use compression::{
+    UnpackError, decompress_http_body_by_headers, unpack_request, unpack_response,
+    unpack_streaming_response,
+};
 mod editor_replace;
 mod extra_conditions;
 pub mod html_extract;

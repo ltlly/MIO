@@ -34,6 +34,7 @@ enum Coding {
     Gzip,
     Deflate,
     Brotli,
+    Zstd,
 }
 
 impl Coding {
@@ -43,6 +44,7 @@ impl Coding {
             Self::Gzip => "gzip",
             Self::Deflate => "deflate",
             Self::Brotli => "Brotli",
+            Self::Zstd => "zstd",
         }
     }
 }
@@ -67,6 +69,52 @@ pub(crate) fn unpack_response(
         response.version,
         !response.trailers.is_empty(),
         max_body_bytes,
+        false,
+        cancel,
+        deadline,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(HttpResponse {
+        status: response.status,
+        version: response.version,
+        reason_phrase: response.reason_phrase.clone(),
+        headers,
+        body,
+        trailers: response.trailers.clone(),
+    }))
+}
+
+/// Unpack a streaming response that may still be incomplete (for example,
+/// `Content-Encoding: gzip` with `Z_SYNC_FLUSH` chunks before EOS or after a
+/// mid-stream cancellation). Uses strict decompression first and falls back to
+/// incremental sync-flush decoding when `allow_partial` is true.
+pub(crate) fn unpack_streaming_response(
+    response: &HttpResponse,
+    request_method: &str,
+    max_body_bytes: usize,
+    allow_partial: bool,
+    cancel: &CancellationToken,
+    deadline: std::time::Instant,
+) -> std::result::Result<Option<HttpResponse>, UnpackError> {
+    if request_method == "HEAD"
+        || (100..200).contains(&response.status)
+        || matches!(response.status, 204 | 205 | 304)
+        || (request_method == "CONNECT" && (200..300).contains(&response.status))
+    {
+        return Ok(None);
+    }
+    if allow_partial && response.body.is_empty() {
+        return Ok(None);
+    }
+    let Some((headers, body)) = unpack_message(
+        &response.headers,
+        &response.body,
+        response.version,
+        !response.trailers.is_empty(),
+        max_body_bytes,
+        allow_partial,
         cancel,
         deadline,
     )?
@@ -95,6 +143,7 @@ pub(crate) fn unpack_request(
         request.version,
         !request.trailers.is_empty(),
         max_body_bytes,
+        false,
         cancel,
         deadline,
     )?
@@ -179,12 +228,57 @@ pub fn decompress_brotli_bytes(
     decode_layer(Coding::Brotli, input, max_body_bytes, &|| Ok(())).map_err(|err| err.to_string())
 }
 
+pub fn decompress_zstd_bytes(
+    input: &[u8],
+    max_body_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    if input.is_empty() {
+        return Err("Zstd 解压输入不能为空。".into());
+    }
+    decode_layer(Coding::Zstd, input, max_body_bytes, &|| Ok(())).map_err(|err| err.to_string())
+}
+
+/// Best-effort decompression of raw HTTP response bytes whose headers still carry
+/// `Content-Encoding` (for example historical/imported/external-archive records or
+/// partial streams viewed in Pretty / Render / Search). Preserves headers/body when
+/// uncompressed or when decompression fails.
+pub(crate) fn decompress_http_body_by_headers(
+    headers: &[Header],
+    encoded: &[u8],
+    max_body_bytes: usize,
+    allow_partial: bool,
+) -> Option<Vec<u8>> {
+    if encoded.is_empty() {
+        return None;
+    }
+    let codings = content_codings(headers).ok()?;
+    if codings.iter().all(|coding| *coding == Coding::Identity) {
+        return None;
+    }
+    let check = || Ok(());
+    let mut body = Cow::Borrowed(encoded);
+    for coding in codings.into_iter().rev() {
+        if coding == Coding::Identity {
+            continue;
+        }
+        let decoded = if allow_partial {
+            decode_layer_partial(coding, &body, max_body_bytes, &check).ok()?
+        } else {
+            decode_layer(coding, &body, max_body_bytes, &check).ok()?
+        };
+        body = Cow::Owned(decoded);
+    }
+    Some(body.into_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn unpack_message(
     fields: &[Header],
     encoded: &[u8],
     version: HttpVersion,
     has_trailers: bool,
     max_body_bytes: usize,
+    allow_partial: bool,
     cancel: &CancellationToken,
     deadline: Instant,
 ) -> Result<Option<UnpackedMessage>, UnpackError> {
@@ -212,16 +306,19 @@ fn unpack_message(
         if coding == Coding::Identity {
             continue;
         }
-        body = Cow::Owned(decode_layer(coding, &body, max_body_bytes, &check).map_err(
-            |error| match error {
-                UnpackError::Failed(reason) => UnpackError::Failed(format!(
-                    "消息第 {} 层 {} 解包失败：{reason}",
-                    index + 1,
-                    coding.name()
-                )),
-                other => other,
-            },
-        )?);
+        let decoded = if allow_partial {
+            decode_layer_partial(coding, &body, max_body_bytes, &check)
+        } else {
+            decode_layer(coding, &body, max_body_bytes, &check)
+        };
+        body = Cow::Owned(decoded.map_err(|error| match error {
+            UnpackError::Failed(reason) => UnpackError::Failed(format!(
+                "消息第 {} 层 {} 解包失败：{reason}",
+                index + 1,
+                coding.name()
+            )),
+            other => other,
+        })?);
     }
     check()?;
 
@@ -280,12 +377,16 @@ fn content_codings(headers: &[Header]) -> Result<Vec<Coding>, UnpackError> {
             }
             let coding = if value.eq_ignore_ascii_case(b"identity") {
                 Coding::Identity
-            } else if value.eq_ignore_ascii_case(b"gzip") {
+            } else if value.eq_ignore_ascii_case(b"gzip")
+                || value.eq_ignore_ascii_case(b"x-gzip")
+            {
                 Coding::Gzip
             } else if value.eq_ignore_ascii_case(b"deflate") {
                 Coding::Deflate
             } else if value.eq_ignore_ascii_case(b"br") {
                 Coding::Brotli
+            } else if value.eq_ignore_ascii_case(b"zstd") {
+                Coding::Zstd
             } else {
                 return Err(UnpackError::Failed(
                     "消息 Content-Encoding 含不支持的编码".into(),
@@ -308,7 +409,7 @@ fn check_control(cancel: &CancellationToken, deadline: Instant) -> Result<(), Un
 }
 
 mod codecs;
-use codecs::decode_layer;
+use codecs::{decode_layer, decode_layer_partial};
 
 #[cfg(test)]
 mod tests;

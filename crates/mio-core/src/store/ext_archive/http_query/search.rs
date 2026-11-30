@@ -123,10 +123,22 @@ pub(crate) fn global_search_snapshot(
             hit.history_row = Some(HistoryRow::Live(summary.clone()));
             let request = crate::request_to_raw(&record.request);
             let response = record.response.as_ref().map(crate::response_to_raw).unwrap_or_default();
+            let decoded_response = record
+                .response
+                .as_ref()
+                .and_then(|resp| {
+                    crate::http::decompress_http_body_by_headers(
+                        &resp.headers,
+                        &resp.body,
+                        MAX_BODY,
+                        true,
+                    )
+                })
+                .unwrap_or_default();
             let original_request = original.request.as_ref().map(crate::request_to_raw).unwrap_or_default();
             let original_response = original.response.as_ref().map(crate::response_to_raw).unwrap_or_default();
             collector.add(hit, &[("URL", summary.url.as_bytes()), ("请求", &request),
-                ("响应", &response), ("原始请求", &original_request), ("原始响应", &original_response), ("备注", notes.as_bytes())])
+                ("响应", &response), ("响应（解压）", &decoded_response), ("原始请求", &original_request), ("原始响应", &original_response), ("备注", notes.as_bytes())])
         };
         for (record, original) in pending {
             ensure!(seen.insert(record.summary.id), "全局搜索待保存记录重复");
@@ -753,6 +765,15 @@ fn match_live_row(
             if match_bytes(&crate::response_to_raw(response), matcher, cancel)? {
                 return Ok(true);
             }
+            if let Some(decoded) = crate::http::decompress_http_body_by_headers(
+                &response.headers,
+                &response.body,
+                MAX_BODY,
+                true,
+            ) && match_bytes(&decoded, matcher, cancel)?
+            {
+                return Ok(true);
+            }
         }
         return Ok(false);
     }
@@ -780,7 +801,19 @@ fn match_live_row(
             }
             1 | 3 => {
                 let response = super::super::super::response_from_parts((head, body))?;
-                crate::response_to_raw(&response)
+                if match_bytes(&crate::response_to_raw(&response), matcher, cancel)? {
+                    return Ok(true);
+                }
+                if let Some(decoded) = crate::http::decompress_http_body_by_headers(
+                    &response.headers,
+                    &response.body,
+                    MAX_BODY,
+                    true,
+                ) && match_bytes(&decoded, matcher, cancel)?
+                {
+                    return Ok(true);
+                }
+                continue;
             }
             _ => unreachable!(),
         };

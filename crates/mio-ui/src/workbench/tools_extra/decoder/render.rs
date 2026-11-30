@@ -77,6 +77,12 @@ const DECODE_MENU_ITEMS: &[DecoderMenuEntry] = &[
         step_label: "Brotli 解压",
         op: DecoderOp::BrotliDecompress,
     },
+    DecoderMenuEntry::Op {
+        id: "decoder-zstd-decode",
+        label: "Zstd 解压",
+        step_label: "Zstd 解压",
+        op: DecoderOp::ZstdDecompress,
+    },
 ];
 
 const ENCODE_MENU_ITEMS: &[DecoderMenuEntry] = &[
@@ -660,7 +666,7 @@ impl Workbench {
                 decoder_action_button(
                     "decoder-smart-decode",
                     "智能解码",
-                    "自动识别并递归解码 URL、HTML 实体、Base64 与 Gzip 编码层",
+                    "自动识别并递归解码 URL、HTML 实体、Base64、Gzip 与 Zstd 编码层",
                     ctrl_h,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {

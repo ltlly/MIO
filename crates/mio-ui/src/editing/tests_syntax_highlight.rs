@@ -324,6 +324,38 @@ fn real_ext_pretty_request_and_response_multiline_headers_and_json_highlight_acc
         );
     }
 }
+
+#[test]
+fn event_stream_body_highlights_sse_fields_and_embedded_json() {
+    let sse_raw = concat!(
+        "HTTP/2 200\r\n",
+        "content-type: text/event-stream\r\n\r\n",
+        "id: 1\n",
+        "event: resp\n",
+        "data: {\"seq\":1,\"ok\":true}\n\n",
+    );
+    let tokens = tokenize_http(sse_raw);
+    assert!(
+        tokens
+            .iter()
+            .any(|(r, k)| *k == TokenKind::HeaderName && &sse_raw[r.clone()] == "event")
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|(r, k)| *k == TokenKind::HeaderName && &sse_raw[r.clone()] == "data")
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|(r, k)| *k == TokenKind::JsonKey && &sse_raw[r.clone()] == "\"seq\"")
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|(r, k)| *k == TokenKind::JsonKeyword && &sse_raw[r.clone()] == "true")
+    );
+}
 #[test]
 fn http_response_html_form_and_cap_respect_char_boundaries() {
     let html_resp = concat!(

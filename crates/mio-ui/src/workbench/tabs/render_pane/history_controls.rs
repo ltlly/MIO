@@ -69,7 +69,7 @@ impl Workbench {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("自动解包压缩响应 (Gzip / Brotli / Deflate)")
+                        PopupMenuItem::new("自动解包压缩响应 (Gzip / Brotli / Deflate / Zstd)")
                             .disabled(!editable)
                             .checked(settings.unpack_compressed_responses)
                             .on_click(move |_, window, cx| {

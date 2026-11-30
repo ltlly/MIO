@@ -675,7 +675,26 @@ impl State {
                                 last_progress_at = Some(now);
                                 let elapsed_ms =
                                     started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                                let _ = progress_tx.send(Some((resp.clone(), elapsed_ms)));
+                                let preview_resp = if unpack_compressed_responses
+                                    && !resp.body.is_empty()
+                                    && resp.headers.iter().any(|h| {
+                                        h.name.eq_ignore_ascii_case("content-encoding")
+                                    }) {
+                                    http::unpack_streaming_response(
+                                        resp,
+                                        &current_request.method,
+                                        max_body_bytes,
+                                        true,
+                                        &task_cancel,
+                                        deadline,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| resp.clone())
+                                } else {
+                                    resp.clone()
+                                };
+                                let _ = progress_tx.send(Some((preview_resp, elapsed_ms)));
                             }
                         }
                     },
@@ -718,8 +737,23 @@ impl State {
                         error: Some(error),
                     } => {
                         record.summary.revision += 1;
-                        if let Some(response) = maybe_response.or_else(|| last_hop_response.take())
+                        if let Some(mut response) =
+                            maybe_response.or_else(|| last_hop_response.take())
                         {
+                            if unpack_compressed_responses && !response.body.is_empty() {
+                                let unpack_cancel = CancellationToken::new();
+                                let unpack_deadline = Instant::now() + Duration::from_secs(2);
+                                if let Ok(Some(unpacked)) = http::unpack_streaming_response(
+                                    &response,
+                                    &current_request.method,
+                                    max_body_bytes,
+                                    true,
+                                    &unpack_cancel,
+                                    unpack_deadline,
+                                ) {
+                                    response = unpacked;
+                                }
+                            }
                             record.summary.status = Some(response.status);
                             record.summary.response_bytes = response.body.len() as u64;
                             record.response = Some(response);

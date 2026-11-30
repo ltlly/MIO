@@ -804,7 +804,9 @@ fn tokenize_body(
             .contains("json")
             .then(super::syntax_highlight_body::JsonLexState::new);
     }
-    if content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
+    if content_type.contains("event-stream") {
+        tokenize_event_stream(body, offset, out);
+    } else if content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
         return Some(super::syntax_highlight_body::tokenize_json_stateful(
             body, offset, out,
         ));
@@ -821,6 +823,65 @@ fn tokenize_body(
         tokenize_form_body_pairs(&trimmed[..end], offset + lead, badges, out);
     }
     None
+}
+
+fn tokenize_event_stream(body: &str, offset: usize, out: &mut Vec<(Range<usize>, TokenKind)>) {
+    let mut pos = 0usize;
+    let mut json_state: Option<super::syntax_highlight_body::JsonLexState> = None;
+    for raw_line in body.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let line_offset = offset + pos;
+        pos += raw_line.len();
+        if line.is_empty() {
+            json_state = None;
+            continue;
+        }
+        if let Some(state) = json_state.as_mut()
+            && line.starts_with("  ")
+        {
+            super::syntax_highlight_body::tokenize_json_from_state(line, line_offset, state, out);
+            if state.stack.is_empty() && state.started {
+                json_state = None;
+            }
+            continue;
+        }
+        json_state = None;
+        if line.starts_with(':') {
+            out.push((line_offset..line_offset + line.len(), TokenKind::HeaderValue));
+            continue;
+        }
+        if let Some(colon) = line.find(':') {
+            let field = &line[..colon];
+            if matches!(field, "id" | "event" | "data" | "retry") {
+                out.push((line_offset..line_offset + colon, TokenKind::HeaderName));
+                out.push((
+                    line_offset + colon..line_offset + colon + 1,
+                    TokenKind::HeaderSep,
+                ));
+                let value_start = colon + 1 + usize::from(line.as_bytes().get(colon + 1) == Some(&b' '));
+                if value_start < line.len() {
+                    let value = &line[value_start..];
+                    let trimmed = value.trim_start();
+                    if field == "data" && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                        let mut st = super::syntax_highlight_body::tokenize_json_stateful(
+                            value,
+                            line_offset + value_start,
+                            out,
+                        );
+                        if !st.stack.is_empty() {
+                            st.active = true;
+                            json_state = Some(st);
+                        }
+                    } else {
+                        out.push((
+                            line_offset + value_start..line_offset + line.len(),
+                            TokenKind::HeaderValue,
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn tokenize_form_body_pairs(

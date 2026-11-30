@@ -176,8 +176,17 @@ fn smart_decode_unwraps_url_base64_hex_and_gzip_layers() {
     let (decoded, steps) = smart_decode_bytes("plain-admin".as_bytes(), 64 * 1024).unwrap();
     assert_eq!(decoded, b"plain-admin");
     assert!(steps.is_empty());
-}
 
+    // Valid single-frame zstd of `{"ok":true,"lang":"中文"}` (neutral synthetic payload).
+    let zstd_payload: &[u8] = &[
+        0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x1b, 0xd9, 0x00, 0x00, 0x7b, 0x22, 0x6f, 0x6b, 0x22, 0x3a,
+        0x74, 0x72, 0x75, 0x65, 0x2c, 0x22, 0x6c, 0x61, 0x6e, 0x67, 0x22, 0x3a, 0x22, 0xe4, 0xb8,
+        0xad, 0xe6, 0x96, 0x87, 0x22, 0x7d,
+    ];
+    let (decoded, steps) = smart_decode_bytes(zstd_payload, 64 * 1024).unwrap();
+    assert_eq!(decoded, payload.as_bytes());
+    assert_eq!(steps, vec!["Zstd"]);
+}
 fn base64_encode_std(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(bytes)
