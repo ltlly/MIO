@@ -66,17 +66,14 @@ fn validate_and_build_request_head(
         },
     );
     if !headers.contains_key("host") {
-        let host_str = uri
-            .host_str()
+        let host_authority = body::default_host_for_uri(&uri)
             .ok_or_else(|| ProxyError::invalid("URL 缺少主机名"))?;
-        let host_authority = match uri.port_u16() {
-            Some(port) => format!("{}:{port}", crate::route::format_host_for_authority(&host_str)),
-            None => crate::route::format_host_for_authority(&host_str),
-        };
         headers.insert(
             "host",
             HeaderValue::from_str(&host_authority).map_err(ProxyError::invalid)?,
         );
+    } else if effective_version == HttpVersion::Http2 {
+        let _ = body::validate_h2_host_authority(&headers)?;
     }
     // effective_version computed above
     if !preserve_websocket_upgrade && effective_version != HttpVersion::Http2 {

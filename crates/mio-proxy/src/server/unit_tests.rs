@@ -757,6 +757,165 @@ fn synthesized_host_header_omits_userinfo_in_to_request() {
     assert!(!host.contains("alice") && !host.contains("secret"));
 }
 
+#[test]
+fn http2_request_head_synthesizes_host_header_from_authority_and_tunnel_fallback() {
+    // Explicit `:authority` without port is preserved verbatim.
+    let req_plain = rama::http::Request::builder()
+        .method("POST")
+        .version(rama::http::Version::HTTP_2)
+        .uri("https://api.example.invalid/v1/stream?k=1")
+        .header("accept", "text/event-stream")
+        .body(rama::http::Body::empty())
+        .unwrap();
+    let model_plain = message::request_head_with_fallback(
+        &req_plain,
+        Some(&message::TunnelTarget::Tls("api.example.invalid:443".into())),
+        None,
+    )
+    .unwrap();
+    assert_eq!(model_plain.version, HttpVersion::Http2);
+    assert_eq!(model_plain.headers.len(), 2);
+    assert_eq!(model_plain.headers[0].name, "Host");
+    assert_eq!(model_plain.headers[0].value, b"api.example.invalid");
+    assert_eq!(model_plain.headers[1].name, "accept");
+
+    // Explicit `:authority` carrying `:443` or a non-default port is preserved verbatim.
+    let req_explicit_default_port = rama::http::Request::builder()
+        .method("GET")
+        .version(rama::http::Version::HTTP_2)
+        .uri("https://api.example.invalid:443/v1/items")
+        .header("x-test", "1")
+        .body(rama::http::Body::empty())
+        .unwrap();
+    let model_explicit_443 = message::request_head_with_fallback(
+        &req_explicit_default_port,
+        Some(&message::TunnelTarget::Tls("api.example.invalid:443".into())),
+        None,
+    )
+    .unwrap();
+    assert_eq!(model_explicit_443.headers[0].name, "Host");
+    assert_eq!(model_explicit_443.headers[0].value, b"api.example.invalid:443");
+
+    // When HTTP/2 request lacks `:authority`, fallback derives Host from tunnel target omitting default 443.
+    let req_no_authority = rama::http::Request::builder()
+        .method("GET")
+        .version(rama::http::Version::HTTP_2)
+        .uri("/v1/items")
+        .header("x-test", "1")
+        .body(rama::http::Body::empty())
+        .unwrap();
+    let model_fallback = message::request_head_with_fallback(
+        &req_no_authority,
+        Some(&message::TunnelTarget::Tls("api.example.invalid:443".into())),
+        None,
+    )
+    .unwrap();
+    assert_eq!(model_fallback.headers[0].name, "Host");
+    assert_eq!(model_fallback.headers[0].value, b"api.example.invalid");
+
+    let req_custom_port = rama::http::Request::builder()
+        .method("GET")
+        .version(rama::http::Version::HTTP_2)
+        .uri("https://api.example.invalid:8443/v1/items")
+        .header("x-test", "1")
+        .body(rama::http::Body::empty())
+        .unwrap();
+    let model_custom = message::request_head_with_fallback(
+        &req_custom_port,
+        Some(&message::TunnelTarget::Tls("api.example.invalid:8443".into())),
+        None,
+    )
+    .unwrap();
+    assert_eq!(model_custom.headers[0].name, "Host");
+    assert_eq!(model_custom.headers[0].value, b"api.example.invalid:8443");
+
+    // Existing explicit Host header must be preserved without duplication.
+    let req_with_host = rama::http::Request::builder()
+        .method("GET")
+        .version(rama::http::Version::HTTP_2)
+        .uri("https://api.example.invalid/v1/items")
+        .header("host", "override.example.invalid")
+        .header("x-test", "1")
+        .body(rama::http::Body::empty())
+        .unwrap();
+    let model_with_host = message::request_head_with_fallback(
+        &req_with_host,
+        Some(&message::TunnelTarget::Tls("api.example.invalid:443".into())),
+        None,
+    )
+    .unwrap();
+    let host_headers: Vec<&mio_plugin_api::Header> = model_with_host
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("host"))
+        .collect();
+    assert_eq!(host_headers.len(), 1);
+    assert_eq!(host_headers[0].value, b"override.example.invalid");
+}
+
+#[test]
+fn http2_validation_rejects_invalid_or_duplicate_host_headers_explicitly() {
+    let mut cfg = SendConfig::default();
+    cfg.http.version = Some(HttpVersion::Http2);
+
+    for bad_headers in [
+        vec![mio_plugin_api::Header {
+            name: "Host".into(),
+            value: b"alice@example.invalid".to_vec(),
+        }],
+        vec![mio_plugin_api::Header {
+            name: "Host".into(),
+            value: b"bad host value".to_vec(),
+        }],
+        vec![
+            mio_plugin_api::Header {
+                name: "Host".into(),
+                value: b"a.example.invalid".to_vec(),
+            },
+            mio_plugin_api::Header {
+                name: "Host".into(),
+                value: b"b.example.invalid".to_vec(),
+            },
+        ],
+    ] {
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: "https://example.invalid/path".into(),
+            version: HttpVersion::Http2,
+            headers: bad_headers,
+            body: Vec::new(),
+            trailers: Vec::new(),
+        };
+        assert!(
+            matches!(
+                message::to_request_with_config(&req, &cfg),
+                Err(ProxyError::InvalidMessage(_))
+            ),
+            "invalid HTTP/2 Host header must fail explicitly instead of silently falling back"
+        );
+    }
+}
+
+#[test]
+fn synthesized_host_header_omits_default_port_in_to_request() {
+    let request = HttpRequest {
+        method: "GET".into(),
+        url: "https://example.invalid:443/path".into(),
+        version: HttpVersion::Http11,
+        headers: Vec::new(),
+        body: Vec::new(),
+        trailers: Vec::new(),
+    };
+    let cfg = SendConfig::default();
+    let built = message::to_request_with_config(&request, &cfg).unwrap();
+    let host = built
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert_eq!(host, "example.invalid");
+}
+
 #[tokio::test]
 async fn connect_rejects_path_userinfo_and_zero_port() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

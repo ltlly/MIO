@@ -18,6 +18,19 @@ async fn mutation_roundtrip(tls: bool, ingress_h2: bool, egress_h2: bool, hello:
         }
     };
     let (mut record, reply) = next_intercept(&mut events).await;
+    if ingress_h2 {
+        assert_eq!(
+            record.request.headers.first().map(|h| h.name.as_str()),
+            Some("Host"),
+            "captured HTTP/2 request must expose a leading Host header"
+        );
+        let expected_host = format!("localhost:{}", origin.address.port());
+        assert_eq!(
+            record.request.headers[0].value,
+            expected_host.as_bytes(),
+            "captured HTTP/2 Host header must match the :authority value"
+        );
+    }
     assert_eq!(record.request.body, [0, 0xfe, b'C']);
     record.request.body.push(0xa1);
     record.request.headers.push(Header {

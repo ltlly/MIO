@@ -407,15 +407,71 @@ where
     }
 }
 
+#[derive(Clone, Debug)]
+struct H2HostOverrideExt(Result<Option<rama::net::address::Authority>, String>);
+
+impl Extension for H2HostOverrideExt {}
+
+fn apply_h2_authority_from_host_header<B>(
+    req: &mut Request<B>,
+) -> Result<(), rama::error::BoxError> {
+    if req.version() != Version::HTTP_2 {
+        return Ok(());
+    }
+    let authority = match req.extensions().get_ref::<H2HostOverrideExt>() {
+        Some(H2HostOverrideExt(Ok(authority))) => authority.clone(),
+        Some(H2HostOverrideExt(Err(message))) => {
+            return Err(ProxyError::InvalidMessage(message.clone()).into());
+        }
+        None => message::validate_h2_host_authority(req.headers())?,
+    };
+    if let Some(authority) = authority {
+        req.uri_mut().set_authority(authority);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct H2HostToAuthorityLayer;
+
+impl<S> Layer<S> for H2HostToAuthorityLayer {
+    type Service = H2HostToAuthorityService<SetProxyAuthHttpHeaderService<S>>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        H2HostToAuthorityService {
+            inner: SetProxyAuthHttpHeaderLayer::new().layer(inner),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct H2HostToAuthorityService<S> {
+    inner: S,
+}
+
+impl<S, B> Service<Request<B>> for H2HostToAuthorityService<S>
+where
+    S: Service<Request<B>, Error = rama::error::BoxError>,
+    B: Send + 'static,
+{
+    type Output = S::Output;
+    type Error = rama::error::BoxError;
+
+    async fn serve(&self, mut req: Request<B>) -> Result<Self::Output, Self::Error> {
+        apply_h2_authority_from_host_header(&mut req)?;
+        Box::pin(self.inner.serve(req)).await
+    }
+}
+
 #[derive(Clone, Default)]
 struct PooledJitLayer;
 
 impl<S> Layer<S> for PooledJitLayer {
-    type Service = PooledJitService<SetProxyAuthHttpHeaderService<S>>;
+    type Service = PooledJitService<H2HostToAuthorityService<SetProxyAuthHttpHeaderService<S>>>;
 
     fn layer(&self, inner: S) -> Self::Service {
         PooledJitService {
-            inner: SetProxyAuthHttpHeaderLayer::new().layer(inner),
+            inner: H2HostToAuthorityLayer.layer(inner),
         }
     }
 }
@@ -823,7 +879,7 @@ where
         .with_default_http_connector::<Body>(exec)
         .without_connection_pool()
         .build_client::<Body, Body, _>()
-        .with_jit_layer(SetProxyAuthHttpHeaderLayer::new());
+        .with_jit_layer(H2HostToAuthorityLayer);
     BoxService::new(client)
 }
 
@@ -878,6 +934,14 @@ fn prepare_exchange(request: &mut Request, config: &SendConfig) -> Result<Prepar
         } else {
             None
         };
+    let h2_host_override = message::validate_h2_host_authority(request.headers())
+        .map_err(|err| match err {
+            ProxyError::InvalidMessage(message) => message,
+            other => other.to_string(),
+        });
+    request
+        .extensions()
+        .insert(H2HostOverrideExt(h2_host_override));
     let target_host = request.uri().host_str().map(|host| host.into_owned());
     let effective_route = target_host.as_deref().map_or_else(
         || config.network.upstream_route.clone(),
@@ -989,6 +1053,9 @@ fn map_client_error(err: OpaqueError) -> ProxyError {
             match proxy_err {
                 ProxyError::Cancelled => return ProxyError::Cancelled,
                 ProxyError::Timeout => return ProxyError::Timeout,
+                ProxyError::InvalidMessage(message) => {
+                    return ProxyError::InvalidMessage(message.clone());
+                }
                 _ => {}
             }
         }

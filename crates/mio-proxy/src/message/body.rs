@@ -73,25 +73,90 @@ pub(crate) fn request_head_with_fallback(
             format!("{scheme}://{authority}/{raw_target}")
         }
     };
-    Ok(HttpRequest {
-        method: request.method().to_string(),
-        url,
-        version: super::model_version(request.version()),
-        headers: super::headers(request.headers()),
-        body: Vec::new(),
-        trailers: Vec::new(),
-    })
+    Ok(build_request_head(request, url))
 }
 
 pub(crate) fn invalid_request_head(request: &Request) -> HttpRequest {
+    let url = request.uri().to_string();
+    build_request_head(request, url)
+}
+
+fn build_request_head(request: &Request, url: String) -> HttpRequest {
+    let version = super::model_version(request.version());
+    let mut headers = super::headers(request.headers());
+    if version == mio_plugin_api::HttpVersion::Http2
+        && !headers.iter().any(|h| h.name.eq_ignore_ascii_case("host"))
+        && let Some(host_authority) = incoming_http2_host_value(request.uri(), &url)
+    {
+        headers.insert(
+            0,
+            Header {
+                name: "Host".into(),
+                value: host_authority.into_bytes(),
+            },
+        );
+    }
     HttpRequest {
         method: request.method().to_string(),
-        url: request.uri().to_string(),
-        version: super::model_version(request.version()),
-        headers: super::headers(request.headers()),
+        url,
+        version,
+        headers,
         body: Vec::new(),
         trailers: Vec::new(),
     }
+}
+
+fn incoming_http2_host_value(request_uri: &rama::net::uri::Uri, fallback_url: &str) -> Option<String> {
+    if request_uri.host().is_some() {
+        let mut buf = rama::bytes::BytesMut::new();
+        if request_uri.write_h2_authority(&mut buf).is_ok()
+            && let Ok(text) = std::str::from_utf8(&buf)
+            && !text.is_empty()
+        {
+            return Some(text.to_owned());
+        }
+    }
+    let uri: rama::net::uri::Uri = fallback_url.parse().ok()?;
+    default_host_for_uri(&uri)
+}
+
+pub(super) fn default_host_for_uri(uri: &rama::net::uri::Uri) -> Option<String> {
+    let host_str = uri.host_str()?;
+    let formatted = crate::route::format_host_for_authority(&host_str);
+    let default_port = match uri.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("wss") => Some(443),
+        Some(s) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("ws") => Some(80),
+        _ => None,
+    };
+    match uri.port_u16() {
+        Some(port) if default_port != Some(port) => Some(format!("{formatted}:{port}")),
+        _ => Some(formatted),
+    }
+}
+
+pub(crate) fn validate_h2_host_authority(
+    headers: &HeaderMap,
+) -> Result<Option<rama::net::address::Authority>, ProxyError> {
+    let mut values = headers.get_all("host").iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ProxyError::invalid("HTTP/2 请求不能包含多个 Host 头"));
+    }
+    let text = first
+        .to_str()
+        .map_err(|_| ProxyError::invalid("HTTP/2 Host 头必须为有效 ASCII authority"))?
+        .trim();
+    if text.is_empty() {
+        return Err(ProxyError::invalid("HTTP/2 Host 头不能为空"));
+    }
+    let authority = rama::net::address::Authority::try_from(text)
+        .map_err(|_| ProxyError::invalid(format!("HTTP/2 Host 头不是有效的 :authority：{text}")))?;
+    if authority.user_info.is_some() {
+        return Err(ProxyError::invalid("HTTP/2 Host 头不能包含用户信息"));
+    }
+    Ok(Some(authority))
 }
 
 pub(super) struct HeaderNormOptions {

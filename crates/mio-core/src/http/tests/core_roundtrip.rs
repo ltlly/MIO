@@ -258,3 +258,66 @@ fn regression_request_target_cannot_escape_selected_authority() {
         );
     }
 }
+
+#[test]
+fn http2_request_to_raw_synthesizes_host_header_for_legacy_records_without_host() {
+    let default_port_req = HttpRequest {
+        method: "POST".into(),
+        url: "https://api.example.invalid:443/v1/events?stream=1".into(),
+        version: HttpVersion::Http2,
+        headers: vec![Header {
+            name: "accept".into(),
+            value: b"text/event-stream".to_vec(),
+        }],
+        body: b"a=1".to_vec(),
+        trailers: Vec::new(),
+    };
+    assert_eq!(
+        request_to_raw(&default_port_req),
+        b"POST /v1/events?stream=1 HTTP/2\r\nHost: api.example.invalid\r\naccept: text/event-stream\r\n\r\na=1"
+    );
+
+    let custom_port_req = HttpRequest {
+        method: "GET".into(),
+        url: "https://api.example.invalid:8443/v1/items".into(),
+        version: HttpVersion::Http2,
+        headers: Vec::new(),
+        body: Vec::new(),
+        trailers: Vec::new(),
+    };
+    assert_eq!(
+        request_to_raw(&custom_port_req),
+        b"GET /v1/items HTTP/2\r\nHost: api.example.invalid:8443\r\n\r\n"
+    );
+
+    // Explicit Host header must not be duplicated.
+    let with_host = HttpRequest {
+        method: "GET".into(),
+        url: "https://api.example.invalid/v1/items".into(),
+        version: HttpVersion::Http2,
+        headers: vec![Header {
+            name: "Host".into(),
+            value: b"custom.example.invalid".to_vec(),
+        }],
+        body: Vec::new(),
+        trailers: Vec::new(),
+    };
+    assert_eq!(
+        request_to_raw(&with_host),
+        b"GET /v1/items HTTP/2\r\nHost: custom.example.invalid\r\n\r\n"
+    );
+
+    // HTTP/1.1 without Host header remains verbatim.
+    let h1_no_host = HttpRequest {
+        method: "GET".into(),
+        url: "http://example.invalid/v1/items".into(),
+        version: HttpVersion::Http11,
+        headers: Vec::new(),
+        body: Vec::new(),
+        trailers: Vec::new(),
+    };
+    assert_eq!(
+        request_to_raw(&h1_no_host),
+        b"GET /v1/items HTTP/1.1\r\n\r\n"
+    );
+}

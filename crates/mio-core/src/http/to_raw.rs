@@ -44,19 +44,48 @@ fn write_message(
     raw
 }
 
+fn host_header_for_http2(url: &str) -> Option<Header> {
+    let parsed = Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let value = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    Some(Header {
+        name: "Host".into(),
+        value: value.into_bytes(),
+    })
+}
+
 pub fn request_to_raw(request: &HttpRequest) -> Vec<u8> {
     let target = Url::parse(&request.url)
         .ok()
         .and_then(|_| absolute_request_target(&request.url))
         .unwrap_or_else(|| request.url.clone());
+    let mut start_line = format!(
+        "{} {} {}\r\n",
+        request.method,
+        target,
+        request.version.as_str()
+    )
+    .into_bytes();
+    if request.version == HttpVersion::Http2
+        && !request
+            .headers
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("host"))
+        && let Some(host) = host_header_for_http2(&request.url)
+    {
+        start_line.extend_from_slice(host.name.as_bytes());
+        start_line.extend_from_slice(b": ");
+        start_line.extend_from_slice(&host.value);
+        start_line.extend_from_slice(b"\r\n");
+    }
     write_message(
-        format!(
-            "{} {} {}\r\n",
-            request.method,
-            target,
-            request.version.as_str()
-        )
-        .into_bytes(),
+        start_line,
         &request.headers,
         &request.body,
         &request.trailers,

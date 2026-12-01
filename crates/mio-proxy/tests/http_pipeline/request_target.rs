@@ -102,6 +102,192 @@ async fn https_send_preserves_request_target_on_h1_and_h2() {
 }
 
 #[tokio::test]
+async fn https_h2_send_maps_edited_host_header_to_authority_without_duplicate_host() {
+    tokio::time::timeout(DEADLINE, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ca, config) = origin_certificate(CertificateKind::Valid, true);
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let origin = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            let service = service_fn(move |request: Request<Incoming>| async move {
+                assert_eq!(request.version(), Version::HTTP_2);
+                let authority = request
+                    .uri()
+                    .authority()
+                    .map(|a| a.as_str().to_owned())
+                    .unwrap_or_default();
+                let has_host_header = request.headers().contains_key("host");
+                let body = format!("authority={authority};has_host={has_host_header}");
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+            });
+            hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        };
+        let sending = async {
+            let mut cfg = SendConfig::default();
+            cfg.tls.trust = UpstreamTls::CustomRoots {
+                certificates_der: vec![ca],
+                include_system: false,
+            };
+            cfg.limits.timeout = Duration::from_secs(2);
+            cfg.http.version = Some(HttpVersion::Http2);
+            mio_proxy::send(
+                HttpRequest {
+                    method: "GET".into(),
+                    url: format!("https://localhost:{}/h2-host", address.port()),
+                    version: HttpVersion::Http2,
+                    headers: vec![Header {
+                        name: "Host".into(),
+                        value: b"vhost.example.invalid".to_vec(),
+                    }],
+                    body: Vec::new(),
+                    trailers: Vec::new(),
+                },
+                cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        };
+        let ((), response) = tokio::join!(origin, sending);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.version, HttpVersion::Http2);
+        assert_eq!(
+            String::from_utf8_lossy(&response.body),
+            "authority=vhost.example.invalid;has_host=false"
+        );
+    })
+    .await
+    .expect("HTTP/2 Host-to-authority regression has a finite deadline");
+}
+
+#[tokio::test]
+async fn https_h1_request_upgraded_via_default_to_http2_preserves_custom_host_as_authority() {
+    tokio::time::timeout(DEADLINE, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ca, config) = origin_certificate(CertificateKind::Valid, true);
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let origin = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            let service = service_fn(move |request: Request<Incoming>| async move {
+                assert_eq!(request.version(), Version::HTTP_2);
+                let authority = request
+                    .uri()
+                    .authority()
+                    .map(|a| a.as_str().to_owned())
+                    .unwrap_or_default();
+                let has_host_header = request.headers().contains_key("host");
+                let body = format!("authority={authority};has_host={has_host_header}");
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+            });
+            hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        };
+        let sending = async {
+            let mut cfg = SendConfig::default();
+            cfg.tls.trust = UpstreamTls::CustomRoots {
+                certificates_der: vec![ca],
+                include_system: false,
+            };
+            cfg.limits.timeout = Duration::from_secs(2);
+            cfg.http.default_to_http2 = true;
+            cfg.http.use_connection_pool = false;
+            mio_proxy::send(
+                HttpRequest {
+                    method: "GET".into(),
+                    url: format!("https://localhost:{}/h2-upgrade-host", address.port()),
+                    version: HttpVersion::Http11,
+                    headers: vec![Header {
+                        name: "Host".into(),
+                        value: b"vhost-upgraded.example.invalid".to_vec(),
+                    }],
+                    body: Vec::new(),
+                    trailers: Vec::new(),
+                },
+                cfg,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+        };
+        let ((), response) = tokio::join!(origin, sending);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.version, HttpVersion::Http2);
+        assert_eq!(
+            String::from_utf8_lossy(&response.body),
+            "authority=vhost-upgraded.example.invalid;has_host=false"
+        );
+    })
+    .await
+    .expect("ALPN-upgraded HTTP/2 Host-to-authority regression has a finite deadline");
+}
+
+#[tokio::test]
+async fn https_h1_request_upgraded_via_default_to_http2_rejects_invalid_host_header() {
+    tokio::time::timeout(DEADLINE, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ca, config) = origin_certificate(CertificateKind::Valid, true);
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let origin = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(stream) = acceptor.accept(stream).await
+            {
+                let service = service_fn(move |_request: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"unexpected"))))
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            }
+        });
+        let mut cfg = SendConfig::default();
+        cfg.tls.trust = UpstreamTls::CustomRoots {
+            certificates_der: vec![ca],
+            include_system: false,
+        };
+        cfg.limits.timeout = Duration::from_secs(2);
+        cfg.http.default_to_http2 = true;
+        cfg.http.use_connection_pool = false;
+        let err = mio_proxy::send(
+            HttpRequest {
+                method: "GET".into(),
+                url: format!("https://localhost:{}/h2-upgrade-bad-host", address.port()),
+                version: HttpVersion::Http11,
+                headers: vec![Header {
+                    name: "Host".into(),
+                    value: b"alice@evil.example.invalid".to_vec(),
+                }],
+                body: Vec::new(),
+                trailers: Vec::new(),
+            },
+            cfg,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ProxyError::InvalidMessage(_)),
+            "ALPN-upgraded HTTP/2 send with invalid Host must fail with InvalidMessage, got: {err:?}"
+        );
+        origin.abort();
+        let _ = origin.await;
+    })
+    .await
+    .expect("ALPN-upgraded HTTP/2 invalid Host regression has a finite deadline");
+}
+
+#[tokio::test]
 async fn proxy_rejects_literal_backslash_and_keeps_original_failed_record() {
     let origin = Origin::start(None, false).await;
     let (mut proxy, _, mut events) = proxy(&origin, false).await;
