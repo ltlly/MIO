@@ -131,50 +131,53 @@ impl State {
         let deadline = Instant::now()
             .checked_add(self.config.limits.request_timeout)
             .ok_or(ProxyError::Timeout)?;
-        let backup = record.clone();
-        let transformed_result = transform(
-            record,
-            response_stage,
-            response_head_only,
-            &self.cancel,
-            (deadline, self.config.limits.max_body_bytes),
-        );
+        let mut working = record.clone();
+        let transform_fn = Arc::clone(transform);
+        let cancel = self.cancel.clone();
+        let max_body_bytes = self.config.limits.max_body_bytes;
+        let (working, transformed_result) = tokio::task::spawn_blocking(move || {
+            let res = transform_fn(
+                &mut working,
+                response_stage,
+                response_head_only,
+                &cancel,
+                (deadline, max_body_bytes),
+            );
+            (working, res)
+        })
+        .await
+        .map_err(|_| ProxyError::Cancelled)?;
         if self.cancel.is_cancelled() {
-            *record = backup;
             return Err(ProxyError::Cancelled);
         }
         if Instant::now() >= deadline {
-            *record = backup;
             return Err(ProxyError::Timeout);
         }
-        let transform_applied = match transformed_result {
-            Ok(applied) => applied,
-            Err(error) => {
-                *record = backup;
-                return Err(error);
-            }
-        };
+        let transform_applied = transformed_result?;
         let accepted = if !transform_applied {
             true
         } else if !response_stage {
-            self.validate_intercepted_request(&record.request, is_ws)
+            self.validate_intercepted_request(&working.request, is_ws)
                 .is_ok()
-        } else if let Some(response) = &record.response {
+        } else if let Some(response) = &working.response {
             self.validate_intercepted_response(response, response_head_only)
                 .is_ok()
         } else {
             false
         };
         if !accepted {
-            *record = backup;
-        } else if !response_stage && backup.request != record.request {
+            return Ok(());
+        }
+        if !response_stage && record.request != working.request {
             *transformed = true;
             *request_modified = true;
-            *original_request = Some(backup.request);
+            *original_request = Some(record.request.clone());
+            *record = working;
             record.summary.method = record.request.method.clone();
             record.summary.url = record.request.url.clone();
             record.summary.request_bytes = record.request.body.len() as u64;
-        } else if response_stage && backup.response != record.response {
+        } else if response_stage && record.response != working.response {
+            let backup = std::mem::replace(record, working);
             *transformed = true;
             if !response_head_only {
                 self.emit_backup_revision(backup, record, capture_metrics)

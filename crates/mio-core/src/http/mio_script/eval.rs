@@ -1,11 +1,13 @@
+use std::collections::VecDeque;
+
 use anyhow::{Context, Result, bail, ensure};
-use mio_plugin_api::{FlowRecord, Header, HttpRequest, HttpResponse, HttpVersion};
+use mio_plugin_api::{FlowRecord, Header, HttpRequest, HttpResponse, HttpVersion, TrafficSource};
 use rhai::{AST, Array, Dynamic, Engine, ImmutableString, Map, Scope};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::super::{
-    MAX_BODY, MAX_HEAD, detect_request_line_version, head, is_chunked, parse_imported_request,
+    MAX_BODY, MAX_HEAD, detect_request_line_version, head, parse_imported_request,
     parse_imported_response, parse_repeater_request, parse_response, request_to_raw,
     response_to_raw, token, valid_header_value_bytes,
 };
@@ -13,6 +15,10 @@ use super::builtins::{ScriptHeaders, ScriptUtilities, string_field};
 use super::engine::{
     ActiveCancelGuard, PrintCaptureGuard, SCRIPT_CANCELLED_MESSAGE, compile_cached,
     format_eval_error, with_shared_engine,
+};
+use super::plugin_transform::{
+    ActiveTransformContext, ActiveTransformGuard, PluginRequestTransformer, ScriptTransformContext,
+    sync_content_length,
 };
 use crate::{HttpExtensionFilter, HttpHistoryFilter, WebSocketDirection, WebSocketHistoryFilter};
 
@@ -308,41 +314,71 @@ fn sync_headers(headers: &mut Vec<Header>, map: &Map) -> Result<()> {
     Ok(())
 }
 
-fn sync_content_length(headers: &mut Vec<Header>, body_len: usize) {
-    if is_chunked(headers) {
-        return;
-    }
-    let mut present = false;
-    headers.retain_mut(|header| {
-        if !header.name.eq_ignore_ascii_case("content-length") {
-            return true;
-        }
-        if present {
-            return false;
-        }
-        present = true;
-        header.value = body_len.to_string().into_bytes();
-        true
-    });
-    if !present && body_len > 0 {
-        headers.push(Header {
-            name: "Content-Length".into(),
-            value: body_len.to_string().into_bytes(),
-        });
-    }
+pub(super) fn sync_request_map_from_http(map: &mut Map, request: &HttpRequest) -> Result<String> {
+    let url = Url::parse(&request.url).context("MioScript 请求 URL 无效")?;
+    let path_with_query = match url.query() {
+        Some(q) if !q.is_empty() => format!("{}?{q}", url.path()),
+        _ => url.path().to_owned(),
+    };
+    let host = url
+        .host_str()
+        .context("MioScript 请求 URL 缺少主机")?
+        .to_owned();
+    let raw_str = String::from_utf8_lossy(&request_to_raw(request)).into_owned();
+    map.insert("method".into(), request.method.clone().into());
+    map.insert("url".into(), request.url.clone().into());
+    map.insert("path".into(), url.path().into());
+    map.insert("path_with_query".into(), path_with_query.into());
+    map.insert("query".into(), url.query().unwrap_or_default().into());
+    map.insert("host".into(), host.into());
+    map.insert("version".into(), request.version.as_str().into());
+    map.insert(
+        "headers".into(),
+        Dynamic::from(ScriptHeaders::from_headers(&request.headers)),
+    );
+    map.insert(
+        "body".into(),
+        String::from_utf8_lossy(&request.body).into_owned().into(),
+    );
+    map.insert("raw".into(), raw_str.clone().into());
+    Ok(raw_str)
+}
+
+pub(super) fn request_from_script_map(
+    map: &Map,
+    base: Option<&HttpRequest>,
+    known_raw: Option<&str>,
+) -> Result<HttpRequest> {
+    ensure!(
+        map.contains_key("method") && map.contains_key("url") && map.contains_key("headers"),
+        "plugin_transform 的 request 参数必须为有效的请求 Map"
+    );
+    let mut candidate = match base {
+        Some(base_req) => base_req.clone(),
+        None => HttpRequest {
+            method: string_field(map, "method")?,
+            url: string_field(map, "url")?,
+            version: HttpVersion::Http11,
+            headers: Vec::new(),
+            body: Vec::new(),
+            trailers: Vec::new(),
+        },
+    };
+    apply_request_map(&mut candidate, map, known_raw)?;
+    Ok(candidate)
 }
 
 fn apply_request_map(
     request: &mut HttpRequest,
     map: &Map,
-    original_raw: Option<&str>,
+    known_raw: Option<&str>,
 ) -> Result<()> {
     if let Some(raw_val) = map.get("raw") {
         let raw = raw_val
             .clone()
             .try_cast::<ImmutableString>()
             .context("MioScript 字段 raw 必须为字符串")?;
-        if original_raw.is_none_or(|orig| raw.as_str() != orig) {
+        if known_raw.is_none_or(|orig| raw.as_str() != orig) {
             let version =
                 detect_request_line_version(raw.as_bytes()).context("MioScript 请求首行无效")?;
             *request = parse_repeater_request(raw.as_bytes(), &request.url, version, true)?;
@@ -439,6 +475,43 @@ pub fn execute_http_match_replace_script(
     record: &mut FlowRecord,
     response_stage: bool,
 ) -> Result<bool> {
+    execute_http_match_replace_script_with_context(script, record, response_stage, None)
+}
+
+/// Executes a Match and Replace MioScript against `record` with an optional runtime plugin
+/// request transformer.
+pub fn execute_http_match_replace_script_with_transformer(
+    script: &str,
+    record: &mut FlowRecord,
+    response_stage: bool,
+    transformer: Option<&PluginRequestTransformer>,
+    cancel: Option<&CancellationToken>,
+) -> Result<bool> {
+    let ctx = ScriptTransformContext {
+        transformer,
+        source: record.summary.source.clone(),
+        cancel,
+        deadline: None,
+    };
+    execute_http_match_replace_script_with_context(script, record, response_stage, Some(ctx))
+}
+
+pub(crate) fn execute_http_match_replace_script_with_context(
+    script: &str,
+    record: &mut FlowRecord,
+    response_stage: bool,
+    script_ctx: Option<ScriptTransformContext<'_>>,
+) -> Result<bool> {
+    execute_http_match_replace_script_detailed(script, record, response_stage, script_ctx)
+        .map(|(changed, _)| changed)
+}
+
+pub(crate) fn execute_http_match_replace_script_detailed(
+    script: &str,
+    record: &mut FlowRecord,
+    response_stage: bool,
+    script_ctx: Option<ScriptTransformContext<'_>>,
+) -> Result<(bool, Vec<String>)> {
     let compiled = compile_cached(script)?;
     let (req_map, original_req_raw) =
         build_request_map(&record.request, None, compiled.requirements.needs_raw)?;
@@ -452,12 +525,26 @@ pub fn execute_http_match_replace_script(
     scope.push("request", req_map);
     scope.push("response", resp_map);
 
+    let cancel_token = script_ctx.as_ref().and_then(|ctx| ctx.cancel.cloned());
+    let transform_guard = ActiveTransformGuard::enter(ActiveTransformContext {
+        transformer: script_ctx.as_ref().and_then(|ctx| ctx.transformer.cloned()),
+        source: script_ctx
+            .as_ref()
+            .map_or_else(|| record.summary.source.clone(), |ctx| ctx.source.clone()),
+        deadline: script_ctx.as_ref().and_then(|ctx| ctx.deadline),
+        allow_plugin_transform: !response_stage,
+        initial_request: (!response_stage).then(|| record.request.clone()),
+        initial_raw: original_req_raw.clone(),
+        snapshots: VecDeque::new(),
+    });
+
     let returned = with_shared_engine(|engine| {
-        let _cancel_guard = ActiveCancelGuard::set(None);
+        let _cancel_guard = ActiveCancelGuard::set(cancel_token);
         engine
             .eval_ast_with_scope::<Dynamic>(&mut scope, compiled.ast.as_ref())
             .map_err(|error| format_eval_error(error, "MioScript 执行错误"))
     })?;
+    let final_transform_ctx = transform_guard.finish();
 
     let name = if response_stage {
         "response"
@@ -480,6 +567,7 @@ pub fn execute_http_match_replace_script(
     }
 
     let mut candidate = record.clone();
+    let mut applied_plugins = Vec::new();
     if response_stage {
         let response = candidate
             .response
@@ -495,19 +583,24 @@ pub fn execute_http_match_replace_script(
         let final_req_map = scope
             .get_value::<Map>("request")
             .context("MioScript request 必须为 Map")?;
-        apply_request_map(
-            &mut candidate.request,
-            &final_req_map,
-            original_req_raw.as_deref(),
-        )?;
+        let (base_req, known_raw, plugins) = final_transform_ctx
+            .as_ref()
+            .map_or((None, original_req_raw.as_deref(), Vec::new()), |ctx| {
+                ctx.resolve_for_map(&final_req_map)
+            });
+        if let Some(base) = base_req {
+            candidate.request = base.clone();
+        }
+        apply_request_map(&mut candidate.request, &final_req_map, known_raw)?;
         candidate.summary.request_bytes = candidate.request.body.len() as u64;
         candidate.summary.method = candidate.request.method.clone();
         candidate.summary.url = candidate.request.url.clone();
+        applied_plugins = plugins;
     }
 
     let changed = candidate != *record;
     *record = candidate;
-    Ok(changed)
+    Ok((changed, if changed { applied_plugins } else { Vec::new() }))
 }
 
 fn parse_filter_url(method: &str, url: &str) -> Result<Url> {
@@ -722,6 +815,8 @@ pub fn eval_http_filter_script_input(script: &str, input: &FilterScriptInput<'_>
 
     with_shared_engine(|engine| {
         let _cancel_guard = ActiveCancelGuard::set(input.cancel.cloned());
+        let _transform_guard =
+            ActiveTransformGuard::enter(ActiveTransformContext::disabled(TrafficSource::Proxy));
         eval_filter(engine, compiled.ast.as_ref(), &mut scope)
     })
 }
@@ -761,6 +856,8 @@ pub fn eval_ws_filter_script_input(script: &str, input: &WsFilterScriptInput<'_>
     scope.push("in_scope", input.in_scope);
     with_shared_engine(|engine| {
         let _cancel_guard = ActiveCancelGuard::set(None);
+        let _transform_guard =
+            ActiveTransformGuard::enter(ActiveTransformContext::disabled(TrafficSource::Proxy));
         eval_filter(engine, compiled.ast.as_ref(), &mut scope)
     })
 }
@@ -967,6 +1064,8 @@ pub fn eval_custom_scan_check_script(
 
     let val = with_shared_engine(|engine| {
         let _cancel_guard = ActiveCancelGuard::set(None);
+        let _transform_guard =
+            ActiveTransformGuard::enter(ActiveTransformContext::disabled(TrafficSource::Scanner));
         engine
             .eval_ast_with_scope::<Dynamic>(&mut scope, compiled.ast.as_ref())
             .map_err(|err| format_eval_error(err, "自定义扫描检查脚本执行失败"))
@@ -1049,6 +1148,17 @@ pub fn eval_custom_action_with_mutation(
     request: &HttpRequest,
     response: Option<&HttpResponse>,
 ) -> Result<CustomActionOutcome> {
+    eval_custom_action_with_transformer(script, request, response, None, None)
+}
+
+/// Executes a Repeater custom action script with an optional runtime plugin request transformer.
+pub fn eval_custom_action_with_transformer(
+    script: &str,
+    request: &HttpRequest,
+    response: Option<&HttpResponse>,
+    transformer: Option<&PluginRequestTransformer>,
+    cancel: Option<&CancellationToken>,
+) -> Result<CustomActionOutcome> {
     let trimmed = script.trim();
     ensure!(!trimmed.is_empty(), "自定义动作脚本不能为空");
     ensure!(trimmed.len() <= 64 * 1024, "自定义动作脚本超过 64 KiB 上限");
@@ -1085,14 +1195,24 @@ pub fn eval_custom_action_with_mutation(
     scope.push("response", resp_map);
     scope.push("utilities", ScriptUtilities);
 
+    let transform_guard = ActiveTransformGuard::enter(ActiveTransformContext {
+        transformer: transformer.cloned(),
+        source: TrafficSource::Repeater,
+        deadline: None,
+        allow_plugin_transform: true,
+        initial_request: Some(request.clone()),
+        initial_raw: original_req_raw.clone(),
+        snapshots: VecDeque::new(),
+    });
     let print_guard = PrintCaptureGuard::start();
     let eval_res = with_shared_engine(|engine| {
-        let _cancel_guard = ActiveCancelGuard::set(None);
+        let _cancel_guard = ActiveCancelGuard::set(cancel.cloned());
         engine
             .eval_ast_with_scope::<Dynamic>(&mut scope, compiled.ast.as_ref())
             .map_err(|err| format_eval_error(err, "自定义动作执行失败"))
     });
     let mut lines = print_guard.finish();
+    let final_transform_ctx = transform_guard.finish();
     let val = eval_res?;
 
     let returned_request_map = val.clone().try_cast::<Map>().filter(|map| {
@@ -1103,13 +1223,19 @@ pub fn eval_custom_action_with_mutation(
         None => scope.get_value::<Map>("request"),
     };
     let mut updated_request = None;
-    if let Some(final_req_map) = effective_req_map
-        && !dynamic_map_eq(&final_req_map, &initial_req_map)
-    {
-        let mut candidate = request.clone();
-        apply_request_map(&mut candidate, &final_req_map, original_req_raw.as_deref())?;
-        if candidate != *request {
-            updated_request = Some(candidate);
+    if let Some(final_req_map) = effective_req_map {
+        let (base_req, known_raw, _) = final_transform_ctx
+            .as_ref()
+            .map_or((None, original_req_raw.as_deref(), Vec::new()), |ctx| {
+                ctx.resolve_for_map(&final_req_map)
+            });
+        let effective_base = base_req.unwrap_or(request);
+        if !dynamic_map_eq(&final_req_map, &initial_req_map) || effective_base != request {
+            let mut candidate = effective_base.clone();
+            apply_request_map(&mut candidate, &final_req_map, known_raw)?;
+            if candidate != *request {
+                updated_request = Some(candidate);
+            }
         }
     }
 

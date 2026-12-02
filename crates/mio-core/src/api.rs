@@ -259,6 +259,18 @@ pub struct Client {
     /// Out-of-band control: shutdown cannot wait behind a saturated data queue.
     pub shutdown: tokio_util::sync::CancellationToken,
     pub ipc_socket_path: Option<std::path::PathBuf>,
+    pub request_transforms: Option<crate::http::mio_script::PluginRequestTransformHub>,
+}
+
+impl Client {
+    pub fn request_transformer(
+        &self,
+        project: ProjectKey,
+    ) -> Option<crate::http::mio_script::PluginRequestTransformer> {
+        self.request_transforms
+            .as_ref()
+            .map(|hub| hub.for_project(project))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

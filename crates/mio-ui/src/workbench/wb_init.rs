@@ -224,6 +224,7 @@ impl Workbench {
             commands: client.commands,
             shutdown: client.shutdown,
             ipc_socket_path: client.ipc_socket_path,
+            request_transforms: client.request_transforms,
             backend_disconnected: false,
             project: None,
             project_path: None,

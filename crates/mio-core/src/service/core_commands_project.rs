@@ -10,6 +10,7 @@ impl State {
             Command::Quiesce { project } => {
                 self.check_project(project)?;
                 self.quiesced = true;
+                self.sync_request_transform_routes();
                 let result = self.stop_resources().await;
                 self.flush_ws_repeater_events().await;
                 self.flush_sequencer_events().await;
@@ -37,6 +38,7 @@ impl State {
             Command::Resume { project } => {
                 self.check_project(project)?;
                 self.quiesced = false;
+                self.sync_request_transform_routes();
             }
             Command::StartProject {
                 path,
@@ -601,6 +603,7 @@ impl State {
             workspace.scope.clone(),
         )?;
         let drop_scope_fn = core_commands_proxy::build_drop_out_of_scope_fn(workspace.scope.clone());
+        let transform_resolver = self.request_transform_resolver();
         for proxy in self.proxy.handles() {
             proxy.set_processing(
                 crate::http::build_flow_transform_with_scope_and_provenance(
@@ -608,6 +611,7 @@ impl State {
                     workspace.proxy_messages,
                     workspace.scope.clone(),
                     Some(self.storage.provenance.clone()),
+                    Some(transform_resolver.clone()),
                 )?,
                 Some(crate::http::build_intercept_filter(
                     workspace.proxy_interception.clone(),

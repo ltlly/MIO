@@ -58,6 +58,7 @@ pub(crate) fn fixture(cx: &mut TestAppContext, tabs: Vec<WorkTab>, capacity: usi
                             events: events_rx,
                             shutdown: CancellationToken::new(),
                             ipc_socket_path: None,
+                            request_transforms: None,
                         },
                         window,
                         cx,

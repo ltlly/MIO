@@ -4,7 +4,13 @@ pub fn build_flow_transform(
     rules: Vec<MatchAndReplaceRule>,
     messages: crate::ProxyMessageSettings,
 ) -> Result<Option<mio_proxy::FlowTransform>> {
-    build_flow_transform_with_scope_and_provenance(rules, messages, crate::TargetScope::default(), None)
+    build_flow_transform_with_scope_and_provenance(
+        rules,
+        messages,
+        crate::TargetScope::default(),
+        None,
+        None,
+    )
 }
 
 fn sync_content_length_header(headers: &mut Vec<Header>, body_len: usize, force_if_nonempty: bool) {
@@ -67,6 +73,7 @@ pub(crate) fn build_flow_transform_with_scope_and_provenance(
     messages: crate::ProxyMessageSettings,
     scope: crate::TargetScope,
     tracker: Option<crate::ProvenanceTracker>,
+    plugin_transformer: Option<mio_script::PluginRequestTransformer>,
 ) -> Result<Option<mio_proxy::FlowTransform>> {
     let compiled_rules = rules
         .into_iter()
@@ -111,13 +118,15 @@ pub(crate) fn build_flow_transform_with_scope_and_provenance(
                     "Proxy 响应阶段缺少实际响应，未使用空响应替代".into(),
                 ));
             }
-            let initial_req =
-                (!response_stage && tracker.is_some()).then(|| record.request.clone());
+            let initial_req = (!response_stage
+                && (tracker.is_some() || plugin_transformer.is_some()))
+            .then(|| record.request.clone());
             let initial_resp = (response_stage && tracker.is_some())
                 .then(|| record.response.clone())
                 .flatten();
             let mut staged_req_steps: Vec<(crate::ProvenanceActor, HttpRequest)> = Vec::new();
             let mut staged_resp_steps: Vec<(crate::ProvenanceActor, HttpResponse)> = Vec::new();
+            let mut staged_dedup_plugins: Vec<String> = Vec::new();
             let mut changed = false;
             if !response_stage && unpack_requests {
                 if let Some(request) = unpack_request(&record.request, limits.1, cancel, limits.0)
@@ -175,6 +184,12 @@ pub(crate) fn build_flow_transform_with_scope_and_provenance(
             if allow_match_replace {
                 for (rule, regex) in &compiled_rules {
                     check_intercept_control(cancel, limits.0).map_err(intercept_control_error)?;
+                    let script_ctx = (!response_stage).then(|| mio_script::ScriptTransformContext {
+                        transformer: plugin_transformer.as_ref(),
+                        source: record.summary.source.clone(),
+                        cancel: Some(cancel),
+                        deadline: Some(limits.0),
+                    });
                     let rule_changed = apply_single_rule(
                         record,
                         response_stage,
@@ -183,6 +198,8 @@ pub(crate) fn build_flow_transform_with_scope_and_provenance(
                         regex.as_ref(),
                         limits.1,
                         &|| check_intercept_control(cancel, limits.0),
+                        script_ctx,
+                        (!response_stage).then_some(&mut staged_dedup_plugins),
                     )
                     .map_err(intercept_control_error)?;
                     if rule_changed {
@@ -243,6 +260,18 @@ pub(crate) fn build_flow_transform_with_scope_and_provenance(
                 }
             }
             check_intercept_control(cancel, limits.0).map_err(intercept_control_error)?;
+            if !response_stage
+                && changed
+                && !staged_dedup_plugins.is_empty()
+                && record.summary.source == mio_plugin_api::TrafficSource::Proxy
+                && initial_req.as_ref() != Some(&record.request)
+                && let Some(tx) = &plugin_transformer
+            {
+                let fp = mio_script::plugin_transform::request_fingerprint(&record.request);
+                for plugin_id in &staged_dedup_plugins {
+                    tx.mark_proxy_transform_applied(record.summary.id, plugin_id, fp);
+                }
+            }
             if changed && let Some(tracker) = &tracker {
                 if let Some(orig) = &initial_req {
                     for (actor, snap) in staged_req_steps {

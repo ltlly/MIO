@@ -504,6 +504,7 @@ fn apply_param_rule(
     Ok(changed)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_single_rule(
     record: &mut FlowRecord,
     response_stage: bool,
@@ -512,6 +513,8 @@ pub(super) fn apply_single_rule(
     compiled_regex: Option<&Regex>,
     max_body: usize,
     check: &impl Fn() -> Result<()>,
+    script_ctx: Option<mio_script::ScriptTransformContext<'_>>,
+    applied_transform_plugins: Option<&mut Vec<String>>,
 ) -> Result<bool> {
     check()?;
     if !response_stage {
@@ -542,7 +545,20 @@ pub(super) fn apply_single_rule(
                 apply_param_rule(record, false, rule, compiled_regex, max_body, check)
             }
             MatchReplaceTarget::RequestScript => {
-                mio_script::execute_http_match_replace_script(&rule.filter_script, record, false)
+                let (changed, plugins) = mio_script::execute_http_match_replace_script_detailed(
+                    &rule.filter_script,
+                    record,
+                    false,
+                    script_ctx,
+                )?;
+                if changed && let Some(out) = applied_transform_plugins {
+                    for plugin_id in plugins {
+                        if !out.iter().any(|existing| existing == &plugin_id) {
+                            out.push(plugin_id);
+                        }
+                    }
+                }
+                Ok(changed)
             }
             MatchReplaceTarget::ResponseHeader
             | MatchReplaceTarget::ResponseBody
@@ -563,7 +579,12 @@ pub(super) fn apply_single_rule(
                 check,
             ),
             MatchReplaceTarget::ResponseScript if !response_head_only => {
-                mio_script::execute_http_match_replace_script(&rule.filter_script, record, true)
+                mio_script::execute_http_match_replace_script_with_context(
+                    &rule.filter_script,
+                    record,
+                    true,
+                    script_ctx,
+                )
             }
             MatchReplaceTarget::RequestHeader
             | MatchReplaceTarget::RequestBody
@@ -584,6 +605,34 @@ pub fn test_match_and_replace_rule(
     raw_message: &[u8],
     is_response: bool,
 ) -> Result<Vec<u8>> {
+    test_match_and_replace_rule_inner(rule, raw_message, is_response, None, None)
+}
+
+pub fn test_match_and_replace_rule_with_transformer(
+    rule: &MatchAndReplaceRule,
+    raw_message: &[u8],
+    is_response: bool,
+    transformer: Option<&mio_script::PluginRequestTransformer>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Vec<u8>> {
+    test_match_and_replace_rule_inner(rule, raw_message, is_response, transformer, cancel)
+}
+
+fn test_match_and_replace_rule_inner(
+    rule: &MatchAndReplaceRule,
+    raw_message: &[u8],
+    is_response: bool,
+    transformer: Option<&mio_script::PluginRequestTransformer>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Vec<u8>> {
+    let check = || {
+        ensure!(
+            !cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled),
+            "Match and replace 规则测试已取消"
+        );
+        Ok(())
+    };
+    check()?;
     let compiled = if rule.item_type.is_script() {
         mio_script::validate_filter_script(&rule.filter_script)?;
         None
@@ -635,6 +684,15 @@ pub fn test_match_and_replace_rule(
         request,
         response,
     };
+    let script_ctx = rule
+        .item_type
+        .is_script()
+        .then(|| mio_script::ScriptTransformContext {
+            transformer,
+            source: record.summary.source.clone(),
+            cancel,
+            deadline: None,
+        });
     apply_single_rule(
         &mut record,
         is_response,
@@ -642,7 +700,9 @@ pub fn test_match_and_replace_rule(
         rule,
         compiled.as_ref(),
         MAX_BODY,
-        &|| Ok(()),
+        &check,
+        script_ctx,
+        None,
     )?;
     Ok(if is_response {
         response_to_raw(record.response.as_ref().context("测试响应缺失")?)
@@ -671,6 +731,8 @@ pub fn apply_match_and_replace(
                 Some(&regex),
                 MAX_BODY,
                 &|| Ok(()),
+                None,
+                None,
             )
             .unwrap_or(false);
         } else {
@@ -682,6 +744,8 @@ pub fn apply_match_and_replace(
                 None,
                 MAX_BODY,
                 &|| Ok(()),
+                None,
+                None,
             )
             .unwrap_or(false);
         }

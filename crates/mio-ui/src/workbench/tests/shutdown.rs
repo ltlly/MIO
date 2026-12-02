@@ -76,6 +76,7 @@ fn uninitialized_startup_fixture(cx: &mut TestAppContext) -> Fixture {
                             events: events_rx,
                             shutdown: CancellationToken::new(),
                             ipc_socket_path: None,
+                            request_transforms: None,
                         },
                         None,
                         window,

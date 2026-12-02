@@ -60,7 +60,7 @@ pub(in crate::service) fn http_response_fits_inline_fast(response: &HttpResponse
 }
 
 impl State {
-    fn ordered_suite_plugins(&self) -> Vec<&Instance> {
+    pub(super) fn ordered_suite_plugins(&self) -> Vec<&Instance> {
         self.plugins
             .order
             .iter()
@@ -308,6 +308,7 @@ impl State {
         let has_session_hooks = self.sessions.runtime.has_proxy_hooks();
         let sessions = self.sessions.runtime.clone();
         let provenance = self.storage.provenance.clone();
+        let transform_dedup = self.plugins.transform_dedup.clone();
         let flow_scope = scope.clone();
         let flow_events = plugin_events.clone();
         let flow_hook =
@@ -317,6 +318,7 @@ impl State {
                         let handles = http_handles.clone();
                         let sessions = sessions.clone();
                         let provenance = provenance.clone();
+                        let transform_dedup = transform_dedup.clone();
                         let scope = flow_scope.clone();
                         let events = flow_events.clone();
                         Box::pin(async move {
@@ -387,7 +389,22 @@ impl State {
                                 d => d,
                             };
                             if depth <= 1 {
+                                let initial_request_fp = (!response_stage).then(|| {
+                                    crate::http::mio_script::plugin_transform::request_fingerprint(
+                                        &record.request,
+                                    )
+                                });
                                 for (hook_plugin_id, identity, handle, filter, counters) in handles {
+                                    if let Some(fp) = initial_request_fp
+                                        && transform_dedup.take_modified_if_matches(
+                                            record.summary.id,
+                                            &hook_plugin_id,
+                                            fp,
+                                        )
+                                    {
+                                        counters.inc_filtered_skipped();
+                                        continue;
+                                    }
                                     let resp_ct =
                                         record.response.as_ref().and_then(response_content_type);
                                     if !filter.should_invoke_http(
@@ -740,6 +757,7 @@ impl State {
     }
 
     pub(crate) fn sync_proxy_plugin_hooks(&self) {
+        self.sync_request_transform_routes();
         let (flow_hook, ws_hook) = self.build_proxy_plugin_hooks();
         for proxy in self.proxy.handles() {
             proxy.set_plugin_hooks(flow_hook.clone(), ws_hook.clone());

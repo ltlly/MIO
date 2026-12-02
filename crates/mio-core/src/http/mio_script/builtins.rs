@@ -1351,6 +1351,133 @@ fn register_script_methods(engine: &mut Engine) {
         .register_fn("removeFormParam", remove_form_param);
 }
 
+fn transform_config_from_dynamic(config: Dynamic) -> ScriptResult<String> {
+    if config.is_unit() {
+        return Ok(String::new());
+    }
+    if let Some(text) = config.clone().try_cast::<ImmutableString>() {
+        return Ok(text.into_owned());
+    }
+    if config.is_map() {
+        let json_val = dynamic_to_json_value(&config, 0)?;
+        return serde_json::to_string(&json_val).map_err(runtime_error);
+    }
+    Err(runtime_error(
+        "plugin_transform 的 config 参数必须为字符串或 Map",
+    ))
+}
+
+fn invoke_plugin_transform_on_map(
+    map: &mut Map,
+    plugin_id: &str,
+    transform_id: &str,
+    config: Dynamic,
+) -> ScriptResult<Map> {
+    let config_str = transform_config_from_dynamic(config)?;
+    super::plugin_transform::validate_transform_inputs(plugin_id, transform_id, &config_str)
+        .map_err(runtime_error)?;
+    let (transformer, source, deadline, base, known_raw, mut inherited_plugins) =
+        super::plugin_transform::with_active_transform_context(|ctx| {
+            let Some(ctx) = ctx else {
+                return Err(runtime_error("当前脚本上下文不支持插件请求变换"));
+            };
+            if !ctx.allow_plugin_transform {
+                return Err(runtime_error("当前脚本上下文不支持插件请求变换"));
+            }
+            let (base_req, known_raw, inherited_plugins) = ctx.resolve_for_map(map);
+            Ok((
+                ctx.transformer.clone(),
+                ctx.source.clone(),
+                ctx.deadline,
+                base_req.cloned(),
+                known_raw.map(str::to_owned),
+                inherited_plugins,
+            ))
+        })?;
+    let current =
+        super::eval::request_from_script_map(map, base.as_ref(), known_raw.as_deref())
+            .map_err(runtime_error)?;
+    let outcome = super::plugin_transform::transform_request_sync_with_context(
+        transformer.as_ref(),
+        plugin_id,
+        &current,
+        source,
+        transform_id,
+        &config_str,
+        deadline,
+    )
+    .map_err(|err| runtime_error(format!("{err:#}")))?;
+    if outcome.modified && !inherited_plugins.iter().any(|id| id == plugin_id) {
+        inherited_plugins.push(plugin_id.to_owned());
+    }
+    let new_raw = super::eval::sync_request_map_from_http(map, &outcome.request)
+        .map_err(runtime_error)?;
+    super::plugin_transform::with_active_transform_context(|ctx| {
+        if let Some(ctx) = ctx {
+            ctx.record_snapshot(new_raw, outcome.request, inherited_plugins);
+        }
+    });
+    Ok(map.clone())
+}
+
+fn register_plugin_transform_builtins(engine: &mut Engine) {
+    engine
+        .register_fn(
+            "plugin_transform",
+            |plugin_id: &str, mut req: Map| -> ScriptResult<Map> {
+                invoke_plugin_transform_on_map(&mut req, plugin_id, "", Dynamic::UNIT)
+            },
+        )
+        .register_fn(
+            "plugin_transform",
+            |plugin_id: &str, mut req: Map, transform_id: &str| -> ScriptResult<Map> {
+                invoke_plugin_transform_on_map(&mut req, plugin_id, transform_id, Dynamic::UNIT)
+            },
+        )
+        .register_fn(
+            "plugin_transform",
+            |plugin_id: &str, mut req: Map, transform_id: &str, config: Dynamic| -> ScriptResult<Map> {
+                invoke_plugin_transform_on_map(&mut req, plugin_id, transform_id, config)
+            },
+        )
+        .register_fn(
+            "plugin_transform",
+            |req: &mut Map, plugin_id: &str| -> ScriptResult<Map> {
+                invoke_plugin_transform_on_map(req, plugin_id, "", Dynamic::UNIT)
+            },
+        )
+        .register_fn(
+            "plugin_transform",
+            |req: &mut Map, plugin_id: &str, transform_id: &str| -> ScriptResult<Map> {
+                invoke_plugin_transform_on_map(req, plugin_id, transform_id, Dynamic::UNIT)
+            },
+        )
+        .register_fn(
+            "plugin_transform",
+            |req: &mut Map, plugin_id: &str, transform_id: &str, config: Dynamic| -> ScriptResult<Map> {
+                invoke_plugin_transform_on_map(req, plugin_id, transform_id, config)
+            },
+        )
+        .register_fn(
+            "pluginTransform",
+            |req: &mut Map, plugin_id: &str| -> ScriptResult<Map> {
+                invoke_plugin_transform_on_map(req, plugin_id, "", Dynamic::UNIT)
+            },
+        )
+        .register_fn(
+            "pluginTransform",
+            |req: &mut Map, plugin_id: &str, transform_id: &str| -> ScriptResult<Map> {
+                invoke_plugin_transform_on_map(req, plugin_id, transform_id, Dynamic::UNIT)
+            },
+        )
+        .register_fn(
+            "pluginTransform",
+            |req: &mut Map, plugin_id: &str, transform_id: &str, config: Dynamic| -> ScriptResult<Map> {
+                invoke_plugin_transform_on_map(req, plugin_id, transform_id, config)
+            },
+        );
+}
+
 pub(super) fn register_builtins(engine: &mut Engine) {
     engine
         .register_fn("url_encode", url_encode_str)
@@ -1422,4 +1549,5 @@ pub(super) fn register_builtins(engine: &mut Engine) {
     register_script_utilities(engine);
     register_script_headers(engine);
     register_script_methods(engine);
+    register_plugin_transform_builtins(engine);
 }

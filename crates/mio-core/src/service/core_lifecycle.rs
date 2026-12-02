@@ -406,6 +406,7 @@ impl State {
         self.storage.reset_for_project(restored_annotated);
         self.intruder = intruder;
         self.quiesced = false;
+        self.sync_request_transform_routes();
         self.automated_tasks_paused = effective_pause;
         self.ai_ipc.repeater_revisions.clear();
         self.tls.observed_cert_keys.clear();

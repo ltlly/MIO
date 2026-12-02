@@ -84,6 +84,10 @@ pub(super) fn with_shared_engine<R>(f: impl FnOnce(&Engine) -> R) -> R {
 
 pub(super) struct ActiveCancelGuard(Option<CancellationToken>);
 
+pub(super) fn active_cancel() -> CancellationToken {
+    ACTIVE_CANCEL.with(|cell| cell.borrow().clone().unwrap_or_default())
+}
+
 impl ActiveCancelGuard {
     pub(super) fn set(token: Option<CancellationToken>) -> Self {
         let previous = ACTIVE_CANCEL.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), token));

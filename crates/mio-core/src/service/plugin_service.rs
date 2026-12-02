@@ -248,6 +248,9 @@ pub(super) struct PluginState {
     workspace: HashMap<CallKey, PendingWorkspace>,
     stopping: bool,
     cleanup_error: Option<String>,
+    transform_routes: std::sync::Arc<std::sync::RwLock<transforms::RequestTransformRoutes>>,
+    transform_dedup: transforms::ProxyTransformDedup,
+    pub(in crate::service) transform_hub: crate::http::mio_script::PluginRequestTransformHub,
 }
 
 impl Default for PluginState {
@@ -264,6 +267,7 @@ mod lifecycle;
 pub(in crate::service) mod passive;
 mod payloads;
 mod state;
+mod transforms;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -272,6 +276,8 @@ mod tests_multiplex;
 mod tests_r4;
 #[cfg(test)]
 mod tests_r4_passive;
+#[cfg(test)]
+mod tests_request_transform;
 #[cfg(test)]
 mod tests_v14_hostcalls;
 mod viewers;

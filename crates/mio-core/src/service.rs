@@ -93,6 +93,7 @@ const MAX_PROXY_NOTIFICATIONS: usize = 3
 pub struct Runtime {
     cancel: CancellationToken,
     worker: Option<thread::JoinHandle<Result<()>>>,
+    request_transforms: crate::http::mio_script::PluginRequestTransformHub,
 }
 
 struct Pending {

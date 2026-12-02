@@ -32,7 +32,7 @@ pub use ca_preset::{
 pub use codec_util::now_unix_ms;
 pub use http::html_extract;
 pub use http::mio_script::*;
-pub use http::test_match_and_replace_rule;
+pub use http::{test_match_and_replace_rule, test_match_and_replace_rule_with_transformer};
 pub use har::export_flows_to_har;
 pub use http::{
     BodyEncodingTarget, DecodedInspectorSelection, HttpHeaderSpan, InspectorSelectionCodec,

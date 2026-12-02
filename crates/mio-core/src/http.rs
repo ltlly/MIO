@@ -61,7 +61,10 @@ use intercept_rules2::{
     intercept_pairs_match, intercept_request_parameters, request_has_intercept_parameters,
     validate_intercept_headers,
 };
-pub use match_replace::{apply_match_and_replace, test_match_and_replace_rule};
+pub use match_replace::{
+    apply_match_and_replace, test_match_and_replace_rule,
+    test_match_and_replace_rule_with_transformer,
+};
 #[cfg(test)]
 use match_replace::compile_rule_regex;
 use match_replace::replace_text_with_rule;

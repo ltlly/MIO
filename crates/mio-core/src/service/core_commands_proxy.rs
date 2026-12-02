@@ -339,6 +339,7 @@ impl State {
             workspace.proxy_messages,
             workspace.scope.clone(),
             Some(self.storage.provenance.clone()),
+            Some(self.request_transform_resolver()),
         )?;
         let mut handles: Vec<(Uuid, ProxyHandle)> = Vec::new();
         let mut locks: Vec<(Uuid, listener_lock::ActiveListenerLock)> = Vec::new();

@@ -2,6 +2,7 @@ mod builtins;
 mod engine;
 mod eval;
 mod highlight;
+pub(crate) mod plugin_transform;
 #[cfg(test)]
 mod tests;
 
@@ -24,11 +25,19 @@ pub use engine::validate_filter_script;
 pub use eval::{
     CustomActionOutcome, FilterScriptInput, HighlightFilterState, WsFilterScriptInput,
     convert_http_filter_to_script, convert_ws_filter_to_script, eval_custom_action_script,
-    eval_custom_action_with_mutation, eval_custom_scan_check_script, eval_http_filter_script_input,
-    eval_ws_filter_script_input, execute_http_match_replace_script,
+    eval_custom_action_with_mutation, eval_custom_action_with_transformer,
+    eval_custom_scan_check_script, eval_http_filter_script_input, eval_ws_filter_script_input,
+    execute_http_match_replace_script, execute_http_match_replace_script_with_transformer,
 };
 pub(super) use eval::version_from_script;
+pub(crate) use eval::{
+    execute_http_match_replace_script_detailed, execute_http_match_replace_script_with_context,
+};
 pub use highlight::script_keyword_ranges;
+pub(crate) use plugin_transform::ScriptTransformContext;
+pub use plugin_transform::{
+    PluginRequestTransformHub, PluginRequestTransformer, transform_request_sync,
+};
 
 /// Compatibility wrapper around [`eval_http_filter_script_input`] with default scope.
 #[allow(clippy::too_many_arguments)]

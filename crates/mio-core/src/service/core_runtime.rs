@@ -96,8 +96,17 @@ impl Runtime {
                                 }
                             }
                         }
-                        let _ = ready.send(Ok::<Option<std::path::PathBuf>, String>(bound_ipc_path));
+                        let request_transforms = state.request_transform_hub();
+                        let shutdown_transforms = request_transforms.clone();
+                        let _ = ready.send(Ok::<
+                            (
+                                Option<std::path::PathBuf>,
+                                crate::http::mio_script::PluginRequestTransformHub,
+                            ),
+                            String,
+                        >((bound_ipc_path, request_transforms)));
                         let result = runtime.block_on(Box::pin(state.run(receiver)));
+                        shutdown_transforms.shutdown();
                         runtime.shutdown_timeout(Duration::from_secs(5));
                         result
                     }
@@ -108,16 +117,18 @@ impl Runtime {
                 }
             })?;
         match initialized.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(ipc_socket_path)) => Ok((
+            Ok(Ok((ipc_socket_path, request_transforms))) => Ok((
                 Self {
                     cancel: cancel.clone(),
                     worker: Some(worker),
+                    request_transforms: request_transforms.clone(),
                 },
                 Client {
                     commands,
                     events: event_receiver,
                     shutdown: cancel,
                     ipc_socket_path,
+                    request_transforms: Some(request_transforms),
                 },
             )),
             error => {
@@ -126,6 +137,13 @@ impl Runtime {
                 anyhow::bail!("后台服务启动失败：{error:?}")
             }
         }
+    }
+
+    pub fn request_transformer(
+        &self,
+        project: ProjectKey,
+    ) -> crate::http::mio_script::PluginRequestTransformer {
+        self.request_transforms.for_project(project)
     }
 
     pub fn shutdown(self) -> Result<()> {
@@ -253,6 +271,12 @@ impl State {
         } else {
             crate::plugins::PluginPreferencesStore::new(None)
         };
+        let plugins = plugin_service::PluginState::with_stores(
+            plugin_prefs,
+            plugin_registry,
+            project,
+            cancel.clone(),
+        );
         Ok(Self {
             preferences,
             preferences_path,
@@ -274,7 +298,7 @@ impl State {
             tls: TlsRuntimeState::new(),
             sessions,
             last_scheduled_fire: HashMap::new(),
-            plugins: plugin_service::PluginState::with_stores(plugin_prefs, plugin_registry),
+            plugins,
             ext_archive: ext_service::ExtState::default(),
             intruder,
             ws_repeater,

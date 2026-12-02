@@ -805,4 +805,686 @@ mod refactor_guarantees_tests {
             }
         );
     }
+
+    #[test]
+    fn plugin_transform_offline_context_and_input_validation_fail_closed() {
+        let req = neutral_request();
+        let resp = neutral_response();
+        let mut record = FlowRecord {
+            summary: FlowSummary {
+                id: Uuid::new_v4(),
+                revision: 1,
+                source: TrafficSource::Proxy,
+                method: req.method.clone(),
+                url: req.url.clone(),
+                status: Some(resp.status),
+                state: FlowState::Complete,
+                request_bytes: req.body.len() as u64,
+                response_bytes: resp.body.len() as u64,
+                started_unix_ms: 0,
+                elapsed_ms: 1,
+            },
+            request: req.clone(),
+            response: Some(resp.clone()),
+        };
+
+        // 1. Offline RequestScript and test_match_and_replace_rule report clear missing-runtime error.
+        let offline_err = execute_http_match_replace_script(
+            r#"request.pluginTransform("lab.signer", "")"#,
+            &mut record,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            offline_err.contains("无可用插件运行时"),
+            "unexpected offline error: {offline_err}"
+        );
+
+        let rule = crate::MatchAndReplaceRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            item_type: crate::MatchReplaceTarget::RequestScript,
+            filter_script: r#"plugin_transform("lab.signer", request)"#.into(),
+            ..Default::default()
+        };
+        let raw_req = crate::request_to_raw(&req);
+        let test_err = crate::test_match_and_replace_rule(&rule, &raw_req, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            test_err.contains("无可用插件运行时"),
+            "unexpected test_match_and_replace_rule error: {test_err}"
+        );
+
+        let action_err = eval_custom_action_with_mutation(
+            r#"request.plugin_transform("lab.signer", "op", #{ key: "val" })"#,
+            &req,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            action_err.contains("无可用插件运行时"),
+            "unexpected custom action offline error: {action_err}"
+        );
+
+        // 2. Non-request script contexts reject plugin_transform.
+        let resp_err = execute_http_match_replace_script(
+            r#"request.pluginTransform("lab.signer", "")"#,
+            &mut record,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(resp_err.contains("不支持插件请求变换"), "{resp_err}");
+
+        let filter_err = eval_http_filter_script_input(
+            r#"request.pluginTransform("lab.signer"); true"#,
+            &FilterScriptInput {
+                method: "GET",
+                url: "https://api.example.invalid/v1/items",
+                status: Some(200),
+                length: 0,
+                request_raw: None,
+                response_raw: None,
+                notes: "",
+                highlight: HighlightFilterState::Boolean(false),
+                listener_port: None,
+                in_scope: false,
+                cancel: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(filter_err.contains("不支持插件请求变换"), "{filter_err}");
+
+        let scan_err = eval_custom_scan_check_script(
+            r#"request.pluginTransform("lab.signer"); false"#,
+            &req,
+            &resp,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(scan_err.contains("不支持插件请求变换"), "{scan_err}");
+
+        // 3. Input type & boundary checks.
+        for bad_script in [
+            r#"request.pluginTransform("")"#,
+            r#"request.pluginTransform("bad/plugin")"#,
+            r#"request.pluginTransform("lab.signer", "x".repeat(257))"#,
+            r#"request.pluginTransform("lab.signer", "", 12345)"#,
+            r#"request.pluginTransform("lab.signer", "", "c".repeat(16 * 1024 + 1))"#,
+            r#"plugin_transform("lab.signer", #{})"#,
+            r#"plugin_transform(123, request)"#,
+            r#"request.pluginTransform("lab.signer", 123)"#,
+        ] {
+            let mut rec = record.clone();
+            assert!(
+                execute_http_match_replace_script(bad_script, &mut rec, false).is_err(),
+                "expected error for script: {bad_script}"
+            );
+        }
+
+        // 4. Anti-recursion header & Plugin traffic source fail closed.
+        let mut recursive_rec = record.clone();
+        recursive_rec.request.headers.push(Header {
+            name: "x-mio-plugin-depth".into(),
+            value: b"1".to_vec(),
+        });
+        let depth_err = execute_http_match_replace_script(
+            r#"request.pluginTransform("lab.signer")"#,
+            &mut recursive_rec,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(depth_err.contains("递归"), "{depth_err}");
+
+        let mut plugin_src_rec = record.clone();
+        plugin_src_rec.summary.source = TrafficSource::Plugin("lab.other".into());
+        let src_err = execute_http_match_replace_script(
+            r#"request.pluginTransform("lab.signer")"#,
+            &mut plugin_src_rec,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(src_err.contains("递归"), "{src_err}");
+
+        // 5. Result validation rejects external spill, inconsistent modified flags, and syncs Content-Length.
+        let mut spilled_dto: mio_plugin_api::protocol::RequestDto = req.clone().into();
+        spilled_dto.body.clear();
+        spilled_dto.body_omitted = true;
+        spilled_dto.original_body_len = 1024;
+        spilled_dto.body_file_path = "/tmp/spill.bin".into();
+        assert!(
+            super::plugin_transform::validate_transform_result(
+                &req,
+                mio_plugin_api::protocol::RequestTransformResult {
+                    modified: true,
+                    request: Some(spilled_dto),
+                    status_message: String::new(),
+                    log_line: String::new(),
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            super::plugin_transform::validate_transform_result(
+                &req,
+                mio_plugin_api::protocol::RequestTransformResult {
+                    modified: false,
+                    request: Some(req.clone().into()),
+                    status_message: String::new(),
+                    log_line: String::new(),
+                },
+            )
+            .is_err()
+        );
+        let mut updated_req = req.clone();
+        updated_req.body = b"updated-body-123".to_vec();
+        let (validated, was_mod) = super::plugin_transform::validate_transform_result(
+            &req,
+            mio_plugin_api::protocol::RequestTransformResult {
+                modified: true,
+                request: Some(updated_req.into()),
+                status_message: "ok".into(),
+                log_line: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(was_mod);
+        assert!(validated.headers.iter().any(|h| {
+            h.name.eq_ignore_ascii_case("content-length") && h.value == b"16"
+        }));
+    }
+
+    #[test]
+    fn test_match_and_replace_rule_with_transformer_uses_hub_and_enforces_guardrails() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let project = mio_plugin_api::ProjectKey {
+            id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let runtime_cancel = CancellationToken::new();
+        let dispatch_calls = Arc::new(AtomicUsize::new(0));
+        let dedup_marks = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&dispatch_calls);
+        let dedup_ref = Arc::clone(&dedup_marks);
+        let hub = super::plugin_transform::PluginRequestTransformHub::with_dedup_hook(
+            runtime_cancel.clone(),
+            Arc::new(move |invocation| {
+                let calls = Arc::clone(&calls_ref);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(invocation.project, project);
+                    assert_eq!(invocation.source, TrafficSource::Proxy);
+                    match invocation.plugin_id.as_str() {
+                        "lab.signer" => {
+                            let tag = serde_json::from_str::<serde_json::Value>(&invocation.config)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("tag").and_then(|t| t.as_str()).map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| "default".to_owned());
+                            let mut req = invocation.request;
+                            req.headers
+                                .retain(|h| !h.name.eq_ignore_ascii_case("x-lab-preview"));
+                            req.headers.push(Header {
+                                name: "X-Lab-Preview".into(),
+                                value: format!("{}:{tag}", invocation.transform_id).into_bytes(),
+                            });
+                            req.body = format!("signed:{tag}").into_bytes();
+                            let body_len = req.body.len().to_string().into_bytes();
+                            req.headers
+                                .retain(|h| !h.name.eq_ignore_ascii_case("content-length"));
+                            req.headers.push(Header {
+                                name: "Content-Length".into(),
+                                value: body_len,
+                            });
+                            Ok(super::plugin_transform::TransformOutcome {
+                                request: req,
+                                modified: true,
+                            })
+                        }
+                        "lab.fail" => Err(anyhow::anyhow!("mock plugin transform failed")),
+                        "lab.slow" => {
+                            invocation.cancel.cancelled().await;
+                            Err(anyhow::anyhow!("mock plugin cancelled"))
+                        }
+                        other => Err(anyhow::anyhow!("unknown mock plugin: {other}")),
+                    }
+                })
+            }),
+            Arc::new(move |_, _, _| {
+                dedup_ref.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let transformer = hub.for_project(project);
+        let req = neutral_request();
+        let raw_req = crate::request_to_raw(&req);
+        let resp = neutral_response();
+        let raw_resp = crate::response_to_raw(&resp);
+
+        // 1. RequestScript succeeds via transformer hub and updates headers/body/Content-Length.
+        let sign_rule = crate::MatchAndReplaceRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            item_type: crate::MatchReplaceTarget::RequestScript,
+            filter_script: r#"request.pluginTransform("lab.signer", "rewrite", #{ tag: "demo" })"#
+                .into(),
+            ..Default::default()
+        };
+        let call_cancel = CancellationToken::new();
+        let preview = crate::test_match_and_replace_rule_with_transformer(
+            &sign_rule,
+            &raw_req,
+            false,
+            Some(&transformer),
+            Some(&call_cancel),
+        )
+        .unwrap();
+        let preview_str = String::from_utf8(preview).unwrap();
+        assert!(
+            preview_str.contains("X-Lab-Preview: rewrite:demo\r\n"),
+            "preview missing transformed header: {preview_str}"
+        );
+        assert!(
+            preview_str.contains("Content-Length: 11\r\n"),
+            "preview missing updated Content-Length: {preview_str}"
+        );
+        assert!(
+            preview_str.ends_with("\r\n\r\nsigned:demo"),
+            "preview missing transformed body: {preview_str}"
+        );
+        assert_eq!(dispatch_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Offline old entry and transformer=None still report missing plugin runtime.
+        let offline_err = crate::test_match_and_replace_rule(&sign_rule, &raw_req, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            offline_err.contains("无可用插件运行时"),
+            "unexpected offline error: {offline_err}"
+        );
+        let none_err = crate::test_match_and_replace_rule_with_transformer(
+            &sign_rule,
+            &raw_req,
+            false,
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            none_err.contains("无可用插件运行时"),
+            "unexpected transformer=None error: {none_err}"
+        );
+
+        // 3. ResponseScript still forbids pluginTransform even when a transformer is passed,
+        //    while normal response scripts continue to work.
+        let resp_transform_rule = crate::MatchAndReplaceRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            item_type: crate::MatchReplaceTarget::ResponseScript,
+            filter_script: r#"request.pluginTransform("lab.signer", "rewrite")"#.into(),
+            ..Default::default()
+        };
+        let resp_err = crate::test_match_and_replace_rule_with_transformer(
+            &resp_transform_rule,
+            &raw_resp,
+            true,
+            Some(&transformer),
+            Some(&call_cancel),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            resp_err.contains("不支持插件请求变换"),
+            "unexpected response script transform error: {resp_err}"
+        );
+        let resp_ok_rule = crate::MatchAndReplaceRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            item_type: crate::MatchReplaceTarget::ResponseScript,
+            filter_script: r#"response.headers["X-Lab-Resp"] = "ok"; response"#.into(),
+            ..Default::default()
+        };
+        let resp_preview = crate::test_match_and_replace_rule_with_transformer(
+            &resp_ok_rule,
+            &raw_resp,
+            true,
+            Some(&transformer),
+            Some(&call_cancel),
+        )
+        .unwrap();
+        let resp_preview_str = String::from_utf8(resp_preview).unwrap();
+        assert!(
+            resp_preview_str.contains("X-Lab-Resp: ok\r\n"),
+            "unexpected response preview: {resp_preview_str}"
+        );
+
+        // 4. Plugin error propagates cleanly.
+        let fail_rule = crate::MatchAndReplaceRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            item_type: crate::MatchReplaceTarget::RequestScript,
+            filter_script: r#"request.pluginTransform("lab.fail", "")"#.into(),
+            ..Default::default()
+        };
+        let fail_err = crate::test_match_and_replace_rule_with_transformer(
+            &fail_rule,
+            &raw_req,
+            false,
+            Some(&transformer),
+            Some(&call_cancel),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            fail_err.contains("mock plugin transform failed"),
+            "unexpected plugin error: {fail_err}"
+        );
+
+        // 5. Pre-cancelled and mid-flight cancelled tokens abort cleanly.
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        let pre_err = crate::test_match_and_replace_rule_with_transformer(
+            &sign_rule,
+            &raw_req,
+            false,
+            Some(&transformer),
+            Some(&pre_cancelled),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            pre_err.contains("已取消"),
+            "unexpected pre-cancel error: {pre_err}"
+        );
+
+        let slow_rule = crate::MatchAndReplaceRule {
+            id: Uuid::new_v4(),
+            enabled: true,
+            item_type: crate::MatchReplaceTarget::RequestScript,
+            filter_script: r#"request.pluginTransform("lab.slow", "")"#.into(),
+            ..Default::default()
+        };
+        let mid_cancel = CancellationToken::new();
+        let trigger = mid_cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let slow_err = crate::test_match_and_replace_rule_with_transformer(
+            &slow_rule,
+            &raw_req,
+            false,
+            Some(&transformer),
+            Some(&mid_cancel),
+        )
+        .unwrap_err()
+        .to_string();
+        canceller.join().unwrap();
+        assert!(
+            slow_err.contains("已取消"),
+            "unexpected mid-flight cancel error: {slow_err}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "cancellation waited too long: {:?}",
+            started.elapsed()
+        );
+
+        assert_eq!(
+            dedup_marks.load(Ordering::SeqCst),
+            0,
+            "rule preview must never mark live proxy dedup"
+        );
+        runtime_cancel.cancel();
+        hub.shutdown();
+    }
+
+    #[test]
+    fn plugin_transform_guard_nesting_shutdown_copy_isolation_loop_and_deadline_work() {
+        use std::{
+            collections::VecDeque,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+
+        // 1. Nested ActiveTransformGuard::finish() must NOT erase restored outer context.
+        let outer_guard = super::plugin_transform::ActiveTransformGuard::enter(
+            super::plugin_transform::ActiveTransformContext {
+                transformer: None,
+                source: TrafficSource::Proxy,
+                deadline: None,
+                allow_plugin_transform: true,
+                initial_request: Some(neutral_request()),
+                initial_raw: None,
+                snapshots: VecDeque::new(),
+            },
+        );
+        {
+            let inner_guard = super::plugin_transform::ActiveTransformGuard::enter(
+                super::plugin_transform::ActiveTransformContext::disabled(TrafficSource::Scanner),
+            );
+            let inner_ctx = inner_guard.finish().expect("inner context existed");
+            assert!(!inner_ctx.allow_plugin_transform);
+        }
+        let outer_still_present = super::plugin_transform::with_active_transform_context(|ctx| {
+            ctx.as_ref().is_some_and(|c| c.allow_plugin_transform)
+        });
+        assert!(
+            outer_still_present,
+            "inner finish()+Drop must preserve restored outer ActiveTransformContext"
+        );
+        let _ = outer_guard.finish();
+
+        // 2. Copy isolation (free-function probe must not pollute base_request or drop local path edits),
+        //    >32 chained transforms + trailing header edit, deadline timeout wording, and permanent shutdown.
+        let project = mio_plugin_api::ProjectKey {
+            id: Uuid::new_v4(),
+            generation: 1,
+        };
+        let runtime_cancel = CancellationToken::new();
+        let dispatch_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&dispatch_calls);
+        let hub = super::plugin_transform::PluginRequestTransformHub::new(
+            runtime_cancel.clone(),
+            Arc::new(move |invocation| {
+                let calls = Arc::clone(&calls_ref);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut req = invocation.request;
+                    match invocation.plugin_id.as_str() {
+                        "lab.alt" => {
+                            req.url = "https://other.example.invalid/alt".into();
+                            req.body = b"alt-body".to_vec();
+                            req.trailers.push(Header {
+                                name: "X-Alt-Trailer".into(),
+                                value: b"leaked".to_vec(),
+                            });
+                            Ok(super::plugin_transform::TransformOutcome {
+                                request: req,
+                                modified: true,
+                            })
+                        }
+                        "lab.step" => {
+                            req.headers
+                                .retain(|h| !h.name.eq_ignore_ascii_case("x-step"));
+                            req.headers.push(Header {
+                                name: "X-Step".into(),
+                                value: invocation.transform_id.into_bytes(),
+                            });
+                            Ok(super::plugin_transform::TransformOutcome {
+                                request: req,
+                                modified: true,
+                            })
+                        }
+                        "lab.hang" => {
+                            invocation.cancel.cancelled().await;
+                            Err(anyhow::anyhow!("cancelled"))
+                        }
+                        other => Err(anyhow::anyhow!("unknown mock plugin: {other}")),
+                    }
+                })
+            }),
+        );
+        let transformer = hub.for_project(project);
+
+        // 2a. Match & Replace: calling plugin_transform on a copy and ignoring it must not pollute
+        //     original request trailers/body or break `request.path = "/local-edit"`.
+        let mut req = neutral_request();
+        req.trailers.push(Header {
+            name: "X-Orig-Trailer".into(),
+            value: b"keep".to_vec(),
+        });
+        let mut record = FlowRecord {
+            summary: FlowSummary {
+                id: Uuid::new_v4(),
+                revision: 1,
+                source: TrafficSource::Proxy,
+                method: req.method.clone(),
+                url: req.url.clone(),
+                status: None,
+                state: FlowState::Pending,
+                request_bytes: req.body.len() as u64,
+                response_bytes: 0,
+                started_unix_ms: 0,
+                elapsed_ms: 0,
+            },
+            request: req.clone(),
+            response: None,
+        };
+        let (changed, applied_plugins) = execute_http_match_replace_script_detailed(
+            r#"
+            let probe = request;
+            let _alt = plugin_transform("lab.alt", probe);
+            request.path = "/local-edit";
+            request
+            "#,
+            &mut record,
+            false,
+            Some(ScriptTransformContext {
+                transformer: Some(&transformer),
+                source: TrafficSource::Proxy,
+                cancel: None,
+                deadline: None,
+            }),
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(
+            applied_plugins.is_empty(),
+            "ignored free-function copy transform must not mark plugin as applied: {applied_plugins:?}"
+        );
+        assert_eq!(
+            record.request.url, "https://api.example.invalid/local-edit?page=1",
+            "local path edit must not be dropped by copy transform"
+        );
+        assert_eq!(record.request.body, req.body);
+        assert_eq!(record.request.trailers, req.trailers);
+
+        // 2b. Custom action: ignored copy transform leaves updated_request as None.
+        let action_out = eval_custom_action_with_transformer(
+            r#"let _alt = plugin_transform("lab.alt", request); "peek""#,
+            &req,
+            None,
+            Some(&transformer),
+            None,
+        )
+        .unwrap();
+        assert_eq!(action_out.output, "peek");
+        assert!(
+            action_out.updated_request.is_none(),
+            "ignored free-function transform must not produce updated_request"
+        );
+
+        // 2c. >32 chained transforms followed by structured header edit preserves trailing edits.
+        let mut loop_rec = FlowRecord {
+            summary: record.summary.clone(),
+            request: req.clone(),
+            response: None,
+        };
+        let (loop_changed, loop_plugins) = execute_http_match_replace_script_detailed(
+            r#"
+            for i in 0..40 {
+                request.pluginTransform("lab.step", i.to_string());
+            }
+            request.setHeader("X-After-Loop", "kept");
+            request
+            "#,
+            &mut loop_rec,
+            false,
+            Some(ScriptTransformContext {
+                transformer: Some(&transformer),
+                source: TrafficSource::Proxy,
+                cancel: None,
+                deadline: None,
+            }),
+        )
+        .unwrap();
+        assert!(loop_changed);
+        assert_eq!(loop_plugins, vec!["lab.step".to_owned()]);
+        assert!(loop_rec.request.headers.iter().any(|h| {
+            h.name.eq_ignore_ascii_case("x-step") && h.value == b"39"
+        }));
+        assert!(loop_rec.request.headers.iter().any(|h| {
+            h.name.eq_ignore_ascii_case("x-after-loop") && h.value == b"kept"
+        }));
+
+        // 2d. Deadline shorter than 5s reports deadline wording, not "5 秒".
+        let mut dl_rec = FlowRecord {
+            summary: record.summary.clone(),
+            request: req.clone(),
+            response: None,
+        };
+        let dl_err = execute_http_match_replace_script_with_context(
+            r#"request.pluginTransform("lab.hang")"#,
+            &mut dl_rec,
+            false,
+            Some(ScriptTransformContext {
+                transformer: Some(&transformer),
+                source: TrafficSource::Proxy,
+                cancel: None,
+                deadline: Some(Instant::now() + Duration::from_millis(60)),
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            dl_err.contains("截止时间") && !dl_err.contains("5 秒"),
+            "deadline-bounded timeout should mention deadline, got: {dl_err}"
+        );
+
+        // 2e. hub.shutdown() permanently closes bridge even if runtime_cancel is NOT cancelled.
+        let calls_before_shutdown = dispatch_calls.load(Ordering::SeqCst);
+        hub.shutdown();
+        let after_shutdown_err = transform_request_sync(
+            Some(&transformer),
+            "lab.step",
+            &req,
+            TrafficSource::Proxy,
+            "after",
+            "",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            after_shutdown_err.contains("已停止"),
+            "shutdown hub must reject new calls without respawning: {after_shutdown_err}"
+        );
+        assert_eq!(dispatch_calls.load(Ordering::SeqCst), calls_before_shutdown);
+        runtime_cancel.cancel();
+    }
 }

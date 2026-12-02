@@ -11,13 +11,25 @@ type PluginTarget<'a> = (
 
 impl PluginState {
     pub(crate) fn with_preferences(prefs: PluginPreferencesStore) -> Self {
-        Self::with_stores(prefs, PluginRegistryStore::new(None))
+        Self::with_stores(
+            prefs,
+            PluginRegistryStore::new(None),
+            ProjectKey {
+                id: Uuid::nil(),
+                generation: 0,
+            },
+            CancellationToken::new(),
+        )
     }
 
     pub(crate) fn with_stores(
         prefs: PluginPreferencesStore,
         registry: PluginRegistryStore,
+        project: ProjectKey,
+        runtime_cancel: CancellationToken,
     ) -> Self {
+        let (transform_routes, transform_dedup, transform_hub) =
+            transforms::create_transform_state(project, runtime_cancel);
         Self {
             prefs,
             registry,
@@ -37,6 +49,9 @@ impl PluginState {
             workspace: HashMap::new(),
             stopping: false,
             cleanup_error: None,
+            transform_routes,
+            transform_dedup,
+            transform_hub,
         }
     }
 
@@ -641,6 +656,7 @@ impl State {
 
     pub(crate) async fn stop_plugins(&mut self) -> Result<()> {
         self.plugins.stopping = true;
+        self.sync_request_transform_routes();
         self.plugins.auto_reload_timer = None;
         self.plugins.inspections.clear();
         for operation in self.plugins.operations.values() {
@@ -675,6 +691,7 @@ impl State {
             self.plugin_signal(signal).await;
         }
         self.plugins.stopping = false;
+        self.sync_request_transform_routes();
         if let Some(error) = self.plugins.cleanup_error.take() {
             anyhow::bail!(error);
         }
