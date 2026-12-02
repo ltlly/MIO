@@ -1,4 +1,4 @@
-# MIO Native Plugin API Specification (`v1.6` & `mio-plugin-sdk`)
+# MIO Native Plugin API Specification (`v1.8` & `mio-plugin-sdk`)
 
 Authoritative specification matching `crates/mio-plugin-api/src/`, `crates/mio-plugin-sdk/src/`, and `crates/mio-core/src/plugins/`.
 
@@ -32,8 +32,8 @@ Manifest validation (`PluginManifest`, `#[serde(deny_unknown_fields)]` in `crate
 - `entry`: relative non-escaping path inside package directory (`0o111` executable with valid Mach-O/ELF/PE magic).
 - `permissions` (unique subset from **9** exact strings):
   `"traffic.read"` (`TrafficRead`), `"draft.write"` (`DraftWrite`), `"repeater.open"` (`RepeaterOpen`), `"network.send"` (`NetworkSend`), `"traffic.modify"` (`TrafficModify`), `"session.hook"` (`SessionHook`), `"payload.process"` (`PayloadProcess`), `"storage.kv"` (`Storage`), `"audit.write"` (`AuditWrite`).
-- `contributions` (non-empty subset from **11** exact strings):
-  `"suite_panel"`, `"message_editor"`, `"message_response_editor"`, `"context_menu"`, `"http_hook"`, `"ws_hook"`, `"session_action"`, `"payload_generator"`, `"payload_processor"`, `"passive_check"`, `"active_check"`.
+- `contributions` (non-empty subset from **12** exact strings):
+  `"suite_panel"`, `"message_editor"`, `"message_response_editor"`, `"context_menu"`, `"http_hook"`, `"ws_hook"`, `"session_action"`, `"payload_generator"`, `"payload_processor"`, `"passive_check"`, `"active_check"`, `"request_transform"` (`"request_transform"` requires `"traffic.modify"` in `permissions` and protocol `v1.8`).
 
 CLI helper (`crates/mio-core/examples/mio_plugin_cli.rs`):
 ```sh
@@ -44,18 +44,20 @@ CARGO_INCREMENTAL=0 cargo run --release --locked -p mio-core --example mio_plugi
 
 ---
 
-## 3. Wire Framing, Limits, Backpressure & Lifecycle (`v1.6`)
+## 3. Wire Framing, Limits, Backpressure & Lifecycle (`v1.8`)
 
 - **Framing**: `[u32 big-endian length][Protobuf Envelope bytes]`.
-- **Protocol Negotiation**: Host attempts `PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 6`; if startup fails and manifest does not require `audit.write`, `passive_check`, or `active_check`, host automatically falls back once to `LEGACY_COMPAT_MINOR = 5`.
+- **Protocol Negotiation**: Host attempts `PROTOCOL_MAJOR = 1`, `PROTOCOL_MINOR = 8`. If startup fails and manifest does **not** declare `"request_transform"`, host automatically falls back in order to `V17_COMPAT_MINOR = 7`, then `V16_COMPAT_MINOR = 6`, and finally (when manifest/grants do not require `audit.write`, `passive_check`, `active_check`, or `request_transform`) to `LEGACY_COMPAT_MINOR = 5`.
 - **Size Limits**:
   - `MAX_FRAME_BYTES = 1 MiB` (`1024 * 1024`) — total encoded `Envelope` limit verified during `WorkerSession::accept` (`limits.max_frame_bytes == MAX_FRAME_BYTES`).
   - `MAX_INLINE_BODY = 512 KiB` (`512 * 1024`) per `RequestDto`/`ResponseDto` body, WS payload, `ContextMenuCall.selected_bytes`, `ContextMenuResult.replace_request`, or `PayloadCall`/`PayloadResult` batch total.
   - `MAX_EDITOR_BYTES = 256 KiB`, `MAX_NODES = 512`, `MAX_DEPTH = 24`, `MAX_TABLE_ROWS = 128`, `MAX_DRAW_COMMANDS = 2048`.
   - `MAX_STORAGE_KEY_BYTES = 256`, `MAX_STORAGE_VALUE_BYTES = 64 KiB`.
   - HTTP DTOs: `<= 512` headers/trailers, header name `1..=256B`, header value `<= 64 KiB`, method `1..=32B`, URL `1..=16 KiB`.
-- **Overflow Handling (Critical Distinction)**:
-  - **Live/background hooks (`http_hook`, `ws_hook`, pre-send `session_action`/`http_hook`, `passive_check`, `active_check`)**: Host runs O(1) pre-checks (`http_request_fits_inline_fast` / `http_response_fits_inline_fast`) plus worst-case `Envelope` validation via `protocol::try_into_wire_body` before dispatch. Payloads `> 512 KiB`, header/URL overflows, or combined frames `> 1 MiB` **cleanly bypass (`Pass`)** that plugin hook without failing traffic.
+  - `RequestTransformCall`: `transform_id` `0..=256` bytes (empty string `""` selects the plugin's default transform), `config` `<= 16 KiB`, inline `request` (`<= 512 KiB` body, external spill files disallowed). `RequestTransformResult`: `status_message` and `log_line` `<= 4096` bytes each; `modified == true` requires a valid inline `request`, `modified == false` requires `request == None`.
+- **Overflow & Failure Handling (Critical Distinction)**:
+  - **Live/background hooks (`http_hook`, `ws_hook`, pre-send `session_action`/`http_hook`, `passive_check`, `active_check`)**: Workers on `v1.7+` setting `Register.supports_large_body = true` receive `body_omitted` + private spill files for `> 512 KiB` payloads; legacy workers cleanly bypass (`Pass`) oversized payloads.
+  - **Script-invoked request transforms (`request_transform`, `v1.8+`)**: Strictly **Fail-Closed**. Missing/disabled plugin, missing `"request_transform"` contribution or `"traffic.modify"` grant, worker error, timeout (`5s`), cancellation, oversized inline body, external spill body, invalid returned HTTP request, or recursive invocation aborts script execution and blocks request forwarding without leaking stale or partially modified requests. On Proxy flows where a plugin modifies a request via `request_transform`, the host skips that same plugin's request-stage `http_hook` for the same flow to prevent redundant double-application.
   - **Explicit RPCs (`OpenRequest`, `OpenResponse`, `CommitEditor`, `CommitResponseEditor`, `ContextMenuCall`, `ReadFlow`, `NetworkSend` response)**: Rejected items return a correlated error without truncating payloads (exception: `CollaboratorInteractions` truncates individual `raw_request` captures at `MAX_INLINE_BODY`).
 - **Concurrency & Rate Limits**:
   - Control queue `QUEUE_CAPACITY = 128`, with **`HOOK_CONCURRENCY_LIMIT = 96`** semaphore backpressure in `PluginHandle` (reserves 32 slots for interactive UI/Open/Commit/Close).
@@ -69,7 +71,7 @@ CARGO_INCREMENTAL=0 cargo run --release --locked -p mio-core --example mio_plugi
 
 ---
 
-## 4. Extension Hooks (`envelope::Body` Tags 20–53)
+## 4. Extension Hooks (`envelope::Body` Tags 20–55)
 
 | Hook Contribution | Host Request (`Body` & tag) | Worker Reply (`Body` & tag) | Exact Semantics |
 |---|---|---|---|
@@ -85,6 +87,7 @@ CARGO_INCREMENTAL=0 cargo run --release --locked -p mio-core --example mio_plugi
 | `payload_processor` | `PayloadCall(Process)`(43) | `PayloadResult`(44) | `config`, `inputs` -> `outputs` |
 | `passive_check` | `PassiveCheckCall`(50) | `PassiveCheckResult`(51) | Returns `findings: Vec<PluginFindingDto>` (`<= 64`) + `log_line`; skipped if `> 512 KiB` / `> 1 MiB` frame |
 | `active_check` | `ActiveCheckCall`(52) | `ActiveCheckResult`(53) | Receives `flow_id`, `base_request`, `base_response`, `parameter_name`, `parameter_value`; skipped if `> 512 KiB` / `> 1 MiB` frame |
+| `request_transform` (`v1.8+`) | `RequestTransformCall`(54) | `RequestTransformResult`(55) | Invoked explicitly from MioScript (`plugin_transform` / `request.pluginTransform`); passes `source`, `transform_id` (`""` = plugin default, `<= 256B`), `config` (`<= 16 KiB`), and inline `request`. Requires `"traffic.modify"`. Strictly Fail-Closed; host syncs `Content-Length` on modification. |
 
 Core DTOs (`crates/mio-plugin-api/src/protocol/dto.rs`, `hooks.rs`):
 - `RequestDto` (`HttpRequestDto`): `{ method, url, version: HttpVersionDto (0=Http10,1=Http11,2=Http2), headers: [HeaderDto { name, value: bytes }], body: bytes, trailers: [HeaderDto] }`

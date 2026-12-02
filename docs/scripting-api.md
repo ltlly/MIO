@@ -25,8 +25,8 @@ Authoritative specification matching `crates/mio-core/src/http/mio_script/`.
 |---|---|---|---|
 | **HTTP History / Logger Filter** | `eval_http_filter_script*` | `request`, `response`, `requestResponse`, `annotations`, `utilities`, `search_text`, `notes`, `highlighted`, `listener_port`, `in_scope`, `parameterized`, `has_response`, `mime_index` | Must return **`bool`**. Cancellable via `CancellationToken`. AST cached (`128`). |
 | **WebSocket History Filter** | `eval_ws_filter_script*` | `message`, `in_scope` | Must return **`bool`**. `message.direction` is `"c2s"` or `"s2c"`. |
-| **Match & Replace (`RequestScript` / `ResponseScript`)** | `execute_http_match_replace_script` | `request`, `response` | Mutate `request`/`response` in place or return modified `Map`, raw HTTP `String`, or `()` (`unit`). Syncs changes into `FlowRecord` + `Content-Length`. |
-| **Repeater Custom Actions** | `eval_custom_action_with_mutation` | `request`, `response`, `requestResponse`, `utilities` | Captures up to `256` `print(...)` lines + non-unit/non-request return value into `outcome.output`. If `request` map (or returned request map) differs from initial snapshot, applies diff via `apply_request_map` and sets `outcome.updated_request = Some(...)` (synced live into active Repeater editor). |
+| **Match & Replace (`RequestScript` / `ResponseScript`)** | `execute_http_match_replace_script*` | `request`, `response` | Mutate `request`/`response` in place or return modified `Map`, raw HTTP `String`, or `()` (`unit`). Syncs changes into `FlowRecord` + `Content-Length`. In live Proxy/runtime `RequestScript` contexts, may call `plugin_transform` / `request.pluginTransform(...)` to invoke loaded `v1.8` `request_transform` plugins (Fail-Closed). |
+| **Repeater Custom Actions** | `eval_custom_action_with_mutation` / `eval_custom_action_with_transformer` | `request`, `response`, `requestResponse`, `utilities` | Captures up to `256` `print(...)` lines + non-unit/non-request return value into `outcome.output`. If `request` map (or returned request map) differs from initial snapshot, applies diff and sets `outcome.updated_request = Some(...)` (synced live into active Repeater editor). Supports `plugin_transform` / `request.pluginTransform(...)` when run against a live project runtime. |
 | **Custom Scan Checks** | `eval_custom_scan_check_script` | `request`, `response`, `requestResponse`, `utilities` | Hit if return value is: `true`, non-empty `String` (used as evidence), `#{ matched: true, evidence: "..." }` (supports `hit`/`detail` aliases), or non-empty non-`"false"`/`"0"` value. `()` or `false` = miss. |
 
 ---
@@ -113,6 +113,23 @@ All header, cookie, query, and form mutations automatically keep URL / `path` / 
 | `setFormParam` / `set_form_param` | `(map, name, value) -> ()` | Upserts `application/x-www-form-urlencoded` body parameter |
 | `removeFormParam` / `remove_form_param` | `(map, name) -> ()` | Removes `application/x-www-form-urlencoded` body parameter |
 
+### Plugin Request Transforms (`v1.8+`)
+
+Available in live request-rewriting script contexts (Proxy Match & Replace `RequestScript` and live Repeater Custom Actions). Offline evaluations (`test_match_and_replace_rule` or calls without a live project runtime) and non-request contexts (`ResponseScript`, filters, scan checks) return a clear error.
+
+| Form | Signature | Behavior |
+|---|---|---|
+| Free function | `plugin_transform(plugin_id, request)` | Invokes `plugin_id`'s default transform (`transform_id = ""`, `config = ""`) and returns the updated request `Map`. |
+| Free function | `plugin_transform(plugin_id, request, transform_id)` | Invokes named `transform_id` (`0..=256` bytes; `""` = plugin default) with empty config and returns the updated request `Map`. |
+| Free function | `plugin_transform(plugin_id, request, transform_id, config)` | Passes `config` (`String` or Rhai `Map` serialized to JSON, `<= 16 KiB`) and returns the updated request `Map`. |
+| Method style | `request.plugin_transform(plugin_id [, transform_id [, config]])` | Mutates `request` in place (`method`, `url`, `path`, `path_with_query`, `query`, `host`, `version`, `headers`, `body`, `raw`) and returns the updated `Map`. |
+| Method alias | `request.pluginTransform(plugin_id [, transform_id [, config]])` | CamelCase alias of `request.plugin_transform(...)` (1, 2, or 3 arguments). |
+
+**Semantics & Fail-Closed Guarantees**:
+- Target plugin must be loaded and enabled in the current project (with `Disable extensions` off), declare `"request_transform"` in `manifest.json`, be granted `"traffic.modify"`, and speak protocol `v1.8`.
+- Bounded by a `5s` per-call timeout (and active Proxy request deadline / cancellation). Unknown plugin, disabled extensions, missing permission/contribution, plugin error, timeout, cancellation, invalid returned request, external spill body, or recursive plugin invocation aborts script execution and blocks Proxy forwarding.
+- If a plugin modifies a Proxy flow via `plugin_transform`, that same plugin's automatic request-stage `http_hook` is skipped for the same flow to avoid double transformation.
+
 ### Encoding, Crypto, JSON, JWT & Regex Utilities
 
 Available as both free `snake_case(...)` functions AND `utilities.camelCase(...)` methods:
@@ -173,6 +190,12 @@ message.direction == "s2c" && message.payload.contains("\"token\"")
 let ts = unix_timestamp().to_string();
 request.setHeader("X-Timestamp", ts);
 request.setHeader("X-Sig", hmac_sha256_hex("secret-key", ts + ":" + request.body));
+
+// 3b. Match & Replace (RequestScript): delegate request transform to a loaded v1.8 plugin
+if request.path.starts_with("/api/") {
+    request.pluginTransform("org.example.request-signer", "default_transform", #{ mode: "strict" });
+}
+request
 
 // 4. Repeater Custom Action: strip auth & elevate JSON field
 request.removeAllCookies();
