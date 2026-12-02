@@ -411,12 +411,56 @@ pub(in crate::workbench) struct HttpMatchReplaceEditor {
     pub(in crate::workbench) test_original: Entity<EditorState>,
     pub(in crate::workbench) test_modified: Entity<EditorState>,
     error: Option<String>,
+    testing: bool,
+    test_generation: u64,
+    test_cancel: Option<CancellationToken>,
     focus: FocusHandle,
 }
 
 impl HttpMatchReplaceEditor {
     fn id(&self, suffix: &str) -> SharedString {
         format!("{}-{suffix}", self.prefix).into()
+    }
+
+    fn cancel_pending_test(&mut self) {
+        if let Some(cancel) = self.test_cancel.take() {
+            cancel.cancel();
+        }
+        self.testing = false;
+        self.test_generation = self.test_generation.wrapping_add(1);
+    }
+
+    fn resolve_test_runtime(
+        owner: &WeakEntity<Workbench>,
+        project: ProjectKey,
+        cx: &mut App,
+    ) -> Result<(Option<mio_core::PluginRequestTransformer>, CancellationToken), String> {
+        owner
+            .update(cx, |view, _| {
+                let transformer = view
+                    .request_transforms
+                    .as_ref()
+                    .map(|hub| hub.for_project(project));
+                (transformer, view.shutdown.clone())
+            })
+            .map_err(|_| "工作台已关闭；无法测试规则。".to_owned())
+    }
+
+    fn run_rule_test(
+        rule: &MatchAndReplaceRule,
+        original: &[u8],
+        transformer: Option<&mio_core::PluginRequestTransformer>,
+        cancel: &CancellationToken,
+    ) -> Result<String, String> {
+        let bytes = mio_core::test_match_and_replace_rule_with_transformer(
+            rule,
+            original,
+            rule.item_type.is_response(),
+            transformer,
+            Some(cancel),
+        )
+        .map_err(|error| error.to_string())?;
+        String::from_utf8(bytes).map_err(|error| error.to_string())
     }
 
     fn new(owner: WeakEntity<Workbench>, owner_window: gpui_kit::AnyWindowHandle,
@@ -432,6 +476,7 @@ impl HttpMatchReplaceEditor {
         for selector in [&target_select, &script_select] {
             cx.subscribe_in(selector, window, |this, _, event, window, cx| {
                 let SelectEvent::Confirm(Some(label)) = event else { return };
+                this.cancel_pending_test();
                 let was_response = this.rule.item_type.is_response();
                 this.rule.item_type = mr_target_from_label(label);
                 this.update_placeholders(window, cx);
@@ -440,17 +485,39 @@ impl HttpMatchReplaceEditor {
                 cx.notify();
             }).detach();
         }
+        let match_input = cx.new(|cx| InputState::new(window, cx).default_value(rule.match_pattern.clone()));
+        let replace_input = cx.new(|cx| InputState::new(window, cx).default_value(rule.replace_with.clone()));
+        for field in [&match_input, &replace_input] {
+            cx.subscribe(field, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && this.testing {
+                    this.cancel_pending_test();
+                    cx.notify();
+                }
+            }).detach();
+        }
         let script = editing::new_plain_editor(window, cx);
         script.update(cx, |state, cx| state.set_value(rule.filter_script.clone(), window, cx));
-        cx.subscribe(&script, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        cx.subscribe(&script, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.testing {
+                this.cancel_pending_test();
+            }
+            cx.notify();
+        }).detach();
         let test_original = editing::new_editor(window, cx);
         let test_modified = editing::new_editor(window, cx);
         test_original.update(cx, |state, cx| state.set_value(if rule.item_type.is_response() { MR_TEST_RESPONSE } else { MR_TEST_REQUEST }, window, cx));
+        cx.subscribe(&test_original, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.testing {
+                this.cancel_pending_test();
+                cx.notify();
+            }
+        }).detach();
         let dialog_handle = window.window_handle();
         let rel_owner = owner.clone();
         let rel_owner_window = owner_window;
         let rel_prefix = prefix;
-        cx.on_release(move |_, cx| {
+        cx.on_release(move |this, cx| {
+            this.cancel_pending_test();
             if rel_prefix == "mr" {
                 let owner = rel_owner.clone();
                 cx.defer(move |cx| {
@@ -471,11 +538,11 @@ impl HttpMatchReplaceEditor {
         window.set_window_title(if original.is_some() { "编辑匹配与替换规则" } else { "添加匹配与替换规则" });
         let mut editor = Self {
             owner, owner_window, project, original,
-            match_input: cx.new(|cx| InputState::new(window, cx).default_value(rule.match_pattern.clone())),
-            replace_input: cx.new(|cx| InputState::new(window, cx).default_value(rule.replace_with.clone())),
+            match_input, replace_input,
             comment: cx.new(|cx| InputState::new(window, cx).default_value(rule.comment.clone())),
             script_name: cx.new(|cx| InputState::new(window, cx).default_value(rule.script_name.clone()).placeholder("如：签名请求头")),
-            rule, prefix, target_select, script_select, script, test_original, test_modified, error: None, focus,
+            rule, prefix, target_select, script_select, script, test_original, test_modified,
+            error: None, testing: false, test_generation: 0, test_cancel: None, focus,
         };
         editor.update_placeholders(window, cx);
         editor
@@ -488,6 +555,7 @@ impl HttpMatchReplaceEditor {
     }
 
     fn restore_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_test();
         self.test_original.update(cx, |state, cx| state.set_value(if self.rule.item_type.is_response() { MR_TEST_RESPONSE } else { MR_TEST_REQUEST }, window, cx));
         self.test_modified.update(cx, |state, cx| state.set_value("", window, cx));
         self.error = None;
@@ -495,6 +563,7 @@ impl HttpMatchReplaceEditor {
     }
 
     fn switch_mode(&mut self, script: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_test();
         let response = self.rule.item_type.is_response();
         self.rule.item_type = match (script, response) {
             (true, false) => MatchReplaceTarget::RequestScript,
@@ -526,19 +595,71 @@ impl HttpMatchReplaceEditor {
     }
 
     fn test_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = self.snapshot(window, cx).and_then(|rule| {
-            let original = editing::snapshot(&self.test_original, window, cx).map_err(str::to_owned)?;
-            let bytes = mio_core::test_match_and_replace_rule(&rule, original.as_bytes(), rule.item_type.is_response()).map_err(|error| error.to_string())?;
-            String::from_utf8(bytes).map_err(|error| error.to_string())
-        });
-        match result {
-            Ok(text) => { self.test_modified.update(cx, |state, cx| state.set_value(text, window, cx)); self.error = None; }
-            Err(error) => { self.test_modified.update(cx, |state, cx| state.set_value("", window, cx)); self.error = Some(error); }
+        if self.testing {
+            return;
         }
+        let (rule, original) = match self.snapshot(window, cx).and_then(|rule| {
+            let original = editing::snapshot(&self.test_original, window, cx)
+                .map_err(str::to_owned)?
+                .to_string();
+            Ok((rule, original))
+        }) {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.test_modified.update(cx, |state, cx| state.set_value("", window, cx));
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let (transformer, shutdown) = match Self::resolve_test_runtime(&self.owner, self.project, cx) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                self.test_modified.update(cx, |state, cx| state.set_value("", window, cx));
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.testing = true;
+        self.test_generation = self.test_generation.wrapping_add(1);
+        let generation = self.test_generation;
+        let cancel = shutdown.child_token();
+        self.test_cancel = Some(cancel.clone());
+        self.error = None;
         cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    Self::run_rule_test(&rule, original.as_bytes(), transformer.as_ref(), &cancel)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.test_generation != generation {
+                    return;
+                }
+                this.testing = false;
+                this.test_cancel = None;
+                match result {
+                    Ok(text) => {
+                        this.test_modified.update(cx, |state, cx| state.set_value(text, window, cx));
+                        this.error = None;
+                    }
+                    Err(error) => {
+                        this.test_modified.update(cx, |state, cx| state.set_value("", window, cx));
+                        this.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_test();
         if self.prefix == "mr" {
             let owner = self.owner.clone();
             let _ = self.owner_window.update(cx, |_, _, cx| {
@@ -563,7 +684,10 @@ impl HttpMatchReplaceEditor {
             view.save_http_match_replace_draft(project, original.as_ref(), rule, cx)
         }));
         match result {
-            Ok(Ok(Ok(()))) => window.remove_window(),
+            Ok(Ok(Ok(()))) => {
+                self.cancel_pending_test();
+                window.remove_window();
+            }
             Ok(Ok(Err(error))) => self.error = Some(error),
             _ => self.error = Some("工作台已关闭；规则未保存。".into()),
         }
@@ -581,6 +705,7 @@ impl Render for HttpMatchReplaceEditor {
                 .child(button(self.id("mode-settings"), "配置模式").selected(!script_mode).on_click(cx.listener(|this, _, window, cx| this.switch_mode(false, window, cx))))
                 .child(button(self.id("mode-script"), "脚本模式 (MioScript)").selected(script_mode).on_click(cx.listener(|this, _, window, cx| this.switch_mode(true, window, cx))))
                 .when(script_mode, |row| row.child(button(self.id("load-template"), "载入模板").on_click(cx.listener(|this, _, window, cx| {
+                    this.cancel_pending_test();
                     let template = if this.rule.item_type.is_response() { mio_core::DEFAULT_RESPONSE_SCRIPT_TEMPLATE } else { mio_core::DEFAULT_REQUEST_SCRIPT_TEMPLATE };
                     this.script.update(cx, |state, cx| state.set_value(template, window, cx));
                     this.error = None; cx.notify();
@@ -609,6 +734,7 @@ impl Render for HttpMatchReplaceEditor {
                             let entity = cx.entity();
                             move |state, _, _, cx| {
                                 entity.update(cx, |this, cx| {
+                                    this.cancel_pending_test();
                                     this.rule.regex = state == CheckboxState::Checked;
                                     cx.notify();
                                 });
@@ -622,7 +748,7 @@ impl Render for HttpMatchReplaceEditor {
                 .child(div().flex().justify_between().items_center().child(if response { "原始响应" } else { "原始请求" })
                     .child(button(self.id("test-restore"), "恢复默认").on_click(cx.listener(|this, _, window, cx| this.restore_test(window, cx)))))
                 .child(div().id(self.id("test-original")).test_support().flex_1().min_h_0().child(Editor::new(&self.test_original).aria_label("原始 HTTP 消息").size_full())))
-            .child(div().flex().items_center().child(button(self.id("test-btn"), "测试").on_click(cx.listener(|this, _, window, cx| this.test_rule(window, cx)))))
+            .child(div().flex().items_center().child(button(self.id("test-btn"), if self.testing { "测试中..." } else { "测试" }).disabled(self.testing).on_click(cx.listener(|this, _, window, cx| this.test_rule(window, cx)))))
             .child(div().flex_1().min_w_0().flex().flex_col().child(if response { "自动修改后的响应" } else { "自动修改后的请求" })
                 .child(div().id(self.id("test-modified")).test_support().flex_1().min_h_0().child(Editor::new(&self.test_modified).aria_label("自动修改后的 HTTP 消息").readonly(true).size_full())));
         let close_owner = self.owner.clone();

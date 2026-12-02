@@ -197,3 +197,148 @@ fn repeater_custom_actions_sidebar_strips_cookie_and_persists_saved_scripts(
             .is_empty()
     );
 }
+
+#[gpui_kit::test]
+fn repeater_custom_action_runs_async_with_hub_and_guards_stale_mutations(
+    cx: &mut TestAppContext,
+) {
+    struct ResetPath;
+    impl Drop for ResetPath {
+        fn drop(&mut self) {
+            TEST_CUSTOM_ACTIONS_PATH.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("repeater-custom-actions.json");
+    save_custom_action_to_path(
+        Some(&lib_path),
+        &[],
+        "调用缺失插件",
+        r#"request.pluginTransform("lab.missing", "")"#,
+    )
+    .unwrap();
+    TEST_CUSTOM_ACTIONS_PATH.with(|cell| *cell.borrow_mut() = Some(lib_path));
+    let _reset = ResetPath;
+
+    let (runtime, mut core_client) = mio_core::Runtime::start().unwrap();
+    let rt_project = loop {
+        match core_client
+            .events
+            .blocking_recv()
+            .expect("isolated runtime must emit ProjectOpened")
+        {
+            mio_core::Event::ProjectOpened { project, .. } => break project,
+            _ => continue,
+        }
+    };
+
+    let mut wt = tab("AsyncCustomActions");
+    wt.draft.target = "https://api.example.invalid".into();
+    wt.draft.raw = b"GET /items HTTP/1.1\r\nHost: api.example.invalid\r\n\r\n".to_vec();
+    let tab_id = wt.id;
+
+    let mut f = fixture(cx, vec![wt], 64);
+    drain(&mut f.commands);
+    f.view.update(cx, |view, _| {
+        view.project = Some(rt_project);
+        view.request_transforms = core_client.request_transforms;
+        view.tool = Tool::Repeater;
+        view.repeater_custom_actions_open = true;
+    });
+
+    // 1. Run a saved script calling pluginTransform asynchronously through Workbench's live hub.
+    f.window
+        .update(cx, |_, window, cx| {
+            f.view.update(cx, |view, cx| {
+                view.sync_tab_editors(window, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.find("repeater-custom-actions-sidebar").visible());
+            assert!(window.find("repeater-custom-actions-saved-list").visible());
+            window.click("repeater-custom-action-saved-run-0", cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    f.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let error_el = window.find("repeater-custom-action-error");
+            assert!(error_el.visible());
+            let err = error_el
+                .label()
+                .expect("missing plugin must surface hub error text");
+            assert!(
+                err.contains("未找到已启用的请求变换插件：lab.missing"),
+                "expected live hub error instead of offline error, got: {err}"
+            );
+            assert_eq!(window.find("repeater-custom-action-run").disabled(), None);
+        })
+        .unwrap();
+
+    // 2. apply_custom_action_outcome rejects stale mutations after draft edit or project switch.
+    let updated_req = mio_core::HttpRequest {
+        method: "GET".into(),
+        url: "https://api.example.invalid/mutated".into(),
+        version: HttpVersion::Http11,
+        headers: vec![mio_core::Header {
+            name: "Host".into(),
+            value: b"api.example.invalid".to_vec(),
+        }],
+        body: Vec::new(),
+        trailers: Vec::new(),
+    };
+    f.window
+        .update(cx, |_, window, cx| {
+            f.view.update(cx, |view, cx| {
+                let stale_draft_err = view
+                    .apply_custom_action_outcome(
+                        Some(rt_project),
+                        tab_id,
+                        b"GET /different-before-edit HTTP/1.1\r\nHost: api.example.invalid\r\n\r\n",
+                        "https://api.example.invalid",
+                        mio_core::CustomActionOutcome {
+                            output: "ok".into(),
+                            updated_request: Some(updated_req.clone()),
+                        },
+                        window,
+                        cx,
+                    )
+                    .unwrap_err();
+                assert!(
+                    stale_draft_err.contains("草稿在脚本执行期间已修改"),
+                    "unexpected stale draft error: {stale_draft_err}"
+                );
+
+                let wrong_project = ProjectKey {
+                    id: Uuid::new_v4(),
+                    generation: rt_project.generation + 1,
+                };
+                let stale_project_err = view
+                    .apply_custom_action_outcome(
+                        Some(wrong_project),
+                        tab_id,
+                        b"GET /items HTTP/1.1\r\nHost: api.example.invalid\r\n\r\n",
+                        "https://api.example.invalid",
+                        mio_core::CustomActionOutcome {
+                            output: "ok".into(),
+                            updated_request: Some(updated_req.clone()),
+                        },
+                        window,
+                        cx,
+                    )
+                    .unwrap_err();
+                assert!(
+                    stale_project_err.contains("项目已切换"),
+                    "unexpected stale project error: {stale_project_err}"
+                );
+            });
+        })
+        .unwrap();
+
+    runtime.shutdown().unwrap();
+}

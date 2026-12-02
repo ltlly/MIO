@@ -25,6 +25,38 @@ struct CustomActionsUiState {
     output: String,
     error: Option<String>,
     saved_notice: Option<String>,
+    running: bool,
+    run_generation: u64,
+    run_cancel: Option<CancellationToken>,
+}
+
+impl CustomActionsUiState {
+    fn cancel_pending(&mut self) {
+        if let Some(cancel) = self.run_cancel.take() {
+            cancel.cancel();
+        }
+        self.running = false;
+        self.run_generation = self.run_generation.wrapping_add(1);
+    }
+}
+
+impl Drop for CustomActionsUiState {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.run_cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+struct PreparedCustomAction {
+    project: Option<ProjectKey>,
+    tab_id: Uuid,
+    original_raw: Vec<u8>,
+    target: String,
+    parsed_req: mio_core::HttpRequest,
+    parsed_resp: Option<mio_core::HttpResponse>,
+    transformer: Option<mio_core::PluginRequestTransformer>,
+    shutdown: CancellationToken,
 }
 
 fn fallback_target_from_raw(raw: &[u8]) -> String {
@@ -419,6 +451,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state_for_new = ui_state.clone();
+        let state_for_close = ui_state.clone();
         toolbar()
             .flex_nowrap()
             .gap(px(5.))
@@ -445,6 +478,7 @@ impl Workbench {
                     .tooltip("清空为自定义请求修改 + 日志输出示例模板")
                     .on_click(cx.listener(move |_, _, window, cx| {
                         state_for_new.update(cx, |st, cx| {
+                            st.cancel_pending();
                             st.active_preset = None;
                             st.selected_saved = None;
                             st.error = None;
@@ -470,7 +504,8 @@ impl Workbench {
                     .icon(IconName::Close)
                     .accessibility_label("关闭 Custom actions")
                     .tooltip("收起 Repeater Custom actions 侧栏")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        state_for_close.update(cx, |st, _| st.cancel_pending());
                         this.repeater_custom_actions_open = false;
                         cx.notify();
                     })),
@@ -486,6 +521,7 @@ impl Workbench {
         ui_state: &Entity<CustomActionsUiState>,
         active_preset: Option<usize>,
         has_http_tab: bool,
+        running: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut chips = div().flex().flex_wrap().items_center().gap(px(4.));
@@ -550,7 +586,7 @@ impl Workbench {
                             .border_l_1()
                             .border_color(theme::border())
                             .icon(IconName::Play)
-                            .disabled(!has_http_tab)
+                            .disabled(!has_http_tab || running)
                             .accessibility_label(format!("立即执行：{}", preset.label))
                             .tooltip(format!("载入并立即执行「{}」", preset.label))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -595,6 +631,7 @@ impl Workbench {
         saved_scripts: &[CustomActionScriptEntry],
         selected_saved: Option<&str>,
         has_http_tab: bool,
+        running: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut saved_section = div()
@@ -709,7 +746,7 @@ impl Workbench {
                             .w(theme::scaled_px(20.))
                             .h(theme::scaled_px(18.))
                             .icon(IconName::Play)
-                            .disabled(!has_http_tab)
+                            .disabled(!has_http_tab || running)
                             .accessibility_label("运行已保存脚本")
                             .tooltip("立即在当前请求上执行此自定义脚本")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -867,6 +904,7 @@ impl Workbench {
         has_http_tab: bool,
         has_output: bool,
         has_error: bool,
+        running: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state_for_run = ui_state.clone();
@@ -882,10 +920,13 @@ impl Workbench {
             .items_center()
             .gap(px(6.))
             .child(
-                button("repeater-custom-action-run", "运行 (Run)")
+                button(
+                    "repeater-custom-action-run",
+                    if running { "运行中..." } else { "运行 (Run)" },
+                )
                     .primary()
                     .icon(IconName::Play)
-                    .disabled(!has_http_tab)
+                    .disabled(!has_http_tab || running)
                     .tooltip("针对当前激活的 Repeater 请求与响应执行上方脚本（如修改 request 将直接更新当前请求）")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let editor_entity = state_for_run.read(cx).script_editor.clone();
@@ -924,14 +965,23 @@ impl Workbench {
                     .compact()
                     .h(theme::scaled_px(22.))
                     .px(px(6.))
-                    .label("清空")
-                    .disabled(!has_output && !has_error)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        state_for_clear.update(cx, |st, _| {
-                            st.output.clear();
-                            st.error = None;
-                            st.saved_notice = None;
+                    .label(if running { "取消" } else { "清空" })
+                    .disabled(!has_output && !has_error && !running)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let was_running = state_for_clear.update(cx, |st, _| {
+                            let was = st.running;
+                            if was {
+                                st.cancel_pending();
+                            } else {
+                                st.output.clear();
+                                st.error = None;
+                                st.saved_notice = None;
+                            }
+                            was
                         });
+                        if was_running {
+                            this.status = "已取消 Repeater Custom action 执行".into();
+                        }
                         cx.notify();
                     })),
             )
@@ -974,6 +1024,9 @@ impl Workbench {
                 output: String::new(),
                 error: None,
                 saved_notice: None,
+                running: false,
+                run_generation: 0,
+                run_cancel: None,
             }
         });
 
@@ -986,6 +1039,7 @@ impl Workbench {
             output,
             error,
             saved_notice,
+            running,
         ) = {
             let st = ui_state.read(cx);
             (
@@ -997,6 +1051,7 @@ impl Workbench {
                 st.output.clone(),
                 st.error.clone(),
                 st.saved_notice.clone(),
+                st.running,
             )
         };
         let has_http_tab = self
@@ -1022,6 +1077,7 @@ impl Workbench {
                 &ui_state,
                 active_preset,
                 has_http_tab,
+                running,
                 cx,
             ))
             .child(self.render_custom_actions_preset_group(
@@ -1030,6 +1086,7 @@ impl Workbench {
                 &ui_state,
                 active_preset,
                 has_http_tab,
+                running,
                 cx,
             ));
         let saved_section = self.render_custom_actions_saved_section(
@@ -1037,6 +1094,7 @@ impl Workbench {
             &saved_scripts,
             selected_saved.as_deref(),
             has_http_tab,
+            running,
             cx,
         );
         let name_bar = self.render_custom_actions_name_bar(&ui_state, &script_name, cx);
@@ -1045,6 +1103,7 @@ impl Workbench {
             has_http_tab,
             !output.is_empty(),
             error.is_some(),
+            running,
             cx,
         );
 
@@ -1083,6 +1142,7 @@ impl Workbench {
                     div()
                         .id("repeater-custom-action-error")
                         .test_support()
+                        .aria_label(err.clone())
                         .px(px(8.))
                         .py(px(5.))
                         .bg(theme::danger_bg())
@@ -1124,7 +1184,9 @@ impl Workbench {
                         theme::foreground()
                     })
                     .child(if output.is_empty() {
-                        if has_http_tab {
+                        if running {
+                            "正在后台执行 Custom actions 脚本...".to_owned()
+                        } else if has_http_tab {
                             "点击模板「▶」或下方「运行 (Run)」执行 Rhai 脚本；若修改 request（如去除 Cookie）将同步更新当前请求草稿。"
                                 .to_owned()
                         } else {
@@ -1145,35 +1207,107 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.run_custom_action_on_active_tab(script, window, cx) {
-            Ok((out, mutated)) => {
-                ui_state.update(cx, |st, _| {
-                    st.output = out;
-                    st.error = None;
-                    st.saved_notice = None;
-                });
-                self.status = if mutated {
-                    "已应用 Custom action 并更新当前 Repeater 请求".into()
-                } else {
-                    "Repeater Custom actions 脚本执行完成".into()
-                };
-            }
+        if ui_state.read(cx).running {
+            return;
+        }
+        let prepared = match self.prepare_custom_action_run(window, cx) {
+            Ok(prepared) => prepared,
             Err(err) => {
                 ui_state.update(cx, |st, _| {
                     st.error = Some(err);
                     st.saved_notice = None;
                 });
+                cx.notify();
+                return;
             }
-        }
+        };
+        let cancel = prepared.shutdown.child_token();
+        let generation = ui_state.update(cx, |st, _| {
+            st.running = true;
+            st.run_generation = st.run_generation.wrapping_add(1);
+            st.run_cancel = Some(cancel.clone());
+            st.error = None;
+            st.saved_notice = None;
+            st.run_generation
+        });
         cx.notify();
+
+        let script_owned = script.to_owned();
+        let ui_state_done = ui_state.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let PreparedCustomAction {
+                project,
+                tab_id,
+                original_raw,
+                target,
+                parsed_req,
+                parsed_resp,
+                transformer,
+                ..
+            } = prepared;
+            let eval_res = cx
+                .background_executor()
+                .spawn(async move {
+                    mio_core::eval_custom_action_with_transformer(
+                        &script_owned,
+                        &parsed_req,
+                        parsed_resp.as_ref(),
+                        transformer.as_ref(),
+                        Some(&cancel),
+                    )
+                    .map_err(|err| format!("{err:#}"))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if ui_state_done.read(cx).run_generation != generation {
+                    return;
+                }
+                ui_state_done.update(cx, |st, _| {
+                    st.running = false;
+                    st.run_cancel = None;
+                });
+                let applied = eval_res.and_then(|outcome| {
+                    this.apply_custom_action_outcome(
+                        project,
+                        tab_id,
+                        &original_raw,
+                        &target,
+                        outcome,
+                        window,
+                        cx,
+                    )
+                });
+                match applied {
+                    Ok((out, mutated)) => {
+                        ui_state_done.update(cx, |st, _| {
+                            st.output = out;
+                            st.error = None;
+                            st.saved_notice = None;
+                        });
+                        this.status = if mutated {
+                            "已应用 Custom action 并更新当前 Repeater 请求".into()
+                        } else {
+                            "Repeater Custom actions 脚本执行完成".into()
+                        };
+                    }
+                    Err(err) => {
+                        ui_state_done.update(cx, |st, _| {
+                            st.error = Some(err);
+                            st.saved_notice = None;
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn run_custom_action_on_active_tab(
-        &mut self,
-        script: &str,
+    fn prepare_custom_action_run(
+        &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(String, bool), String> {
+    ) -> Result<PreparedCustomAction, String> {
         let tab_id = self
             .workspace
             .active
@@ -1211,16 +1345,51 @@ impl Workbench {
                 .as_ref()
                 .and_then(|flow| flow.response.clone())
         };
-        let outcome = mio_core::eval_custom_action_with_mutation(
-            script,
-            &parsed_req,
-            parsed_resp.as_ref(),
-        )
-        .map_err(|err| format!("{err:#}"))?;
+        let transformer = self.project.and_then(|project| {
+            self.request_transforms
+                .as_ref()
+                .map(|hub| hub.for_project(project))
+        });
+        Ok(PreparedCustomAction {
+            project: self.project,
+            tab_id,
+            original_raw: raw_req,
+            target,
+            parsed_req,
+            parsed_resp,
+            transformer,
+            shutdown: self.shutdown.clone(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_custom_action_outcome(
+        &mut self,
+        expected_project: Option<ProjectKey>,
+        tab_id: Uuid,
+        original_raw: &[u8],
+        target: &str,
+        outcome: mio_core::CustomActionOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(String, bool), String> {
+        if self.project != expected_project {
+            return Err("项目已切换；自定义动作结果已忽略。".into());
+        }
         let mutated = outcome.updated_request.is_some();
         if let Some(updated) = outcome.updated_request {
+            if self.workspace.active != Some(tab_id) || !self.tab_editors.contains_key(&tab_id) {
+                return Err("目标 Repeater 标签页已切换或关闭，未应用请求修改。".into());
+            }
             if !self.can_send(tab_id) || self.extensions.active_messages.contains_key(&tab_id) {
                 return Err("当前标签正在发送请求或由扩展消息编辑器接管，无法修改请求报文。".into());
+            }
+            let current_raw = self.tab_editors[&tab_id]
+                .request
+                .bytes(window, cx)
+                .map_err(|e| format!("读取当前请求草稿失败：{e}"))?;
+            if current_raw.as_slice() != original_raw {
+                return Err("请求草稿在脚本执行期间已修改，未覆盖当前内容。".into());
             }
             let next_raw = mio_core::request_to_raw(&updated);
             if let Some(editors) = self.tab_editors.get_mut(&tab_id) {
