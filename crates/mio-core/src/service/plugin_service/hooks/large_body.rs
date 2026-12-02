@@ -210,7 +210,7 @@ impl HookSpillScope {
 }
 
 fn can_use_v17_spill(protocol_minor: u32, supports_large_body: bool) -> bool {
-    protocol_minor >= protocol::PROTOCOL_MINOR && supports_large_body
+    protocol_minor >= protocol::V17_COMPAT_MINOR && supports_large_body
 }
 
 pub(in crate::service) fn request_structure_valid(request: &HttpRequest) -> bool {

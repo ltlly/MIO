@@ -246,7 +246,7 @@ pub(super) fn validate_omitted_fields(
     original_len: u64,
     file_path: &str,
 ) -> Result<(), String> {
-    if minor < PROTOCOL_MINOR {
+    if minor < V17_COMPAT_MINOR {
         if omitted || original_len != 0 || !file_path.is_empty() {
             return Err("当前兼容协议版本不支持大报文省略/共享文件字段，请升级插件至协议 v1.7".into());
         }

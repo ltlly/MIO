@@ -1967,6 +1967,18 @@ impl Running {
                 .and_then(|h| std::str::from_utf8(&h.value).ok())
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .unwrap_or(0),
+            envelope::Body::RequestTransformCall(call) => call
+                .request
+                .as_ref()
+                .and_then(|req| {
+                    req.headers
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case("x-mio-plugin-depth"))
+                })
+                .and_then(|h| std::str::from_utf8(&h.value).ok())
+                .and_then(|v| v.trim().parse::<u8>().ok())
+                .unwrap_or(0)
+                .max(1),
             _ => 0,
         };
         let env = self.preview_envelope_for(PANEL_ID, body, 0)?;

@@ -14,7 +14,7 @@ impl Workbench {
         let header_fg: gpui_kit::Hsla = rgb(if dark { 0xd4d4d4 } else { 0x141414 }).into();
         let zebra_bg: gpui_kit::Hsla = rgb(if dark { 0x25272b } else { 0xfafafa }).into();
 
-        let api_rows: [(&str, &str); 19] = [
+        let api_rows: [(&str, &str); 20] = [
             ("Engine: native", "本地 Native worker 进程（不受 OS 沙箱限制，需用户显式信任）"),
             ("Contribution: suite_panel", "在顶部工具栏注册独立扩展标签页视图"),
             ("Contribution: message_editor", "在 Repeater / Proxy Intercept / History 注册自定义请求编辑器"),
@@ -23,6 +23,7 @@ impl Workbench {
             ("Contribution: http_hook", "在 Proxy / Repeater / Intruder 收发阶段读写或改写 HTTP 请求/响应"),
             ("Contribution: ws_hook", "在 Proxy WebSocket 收发阶段读写、篡改或拦截帧载荷"),
             ("Contribution: session_action", "在会话规则链执行请求预处理/签名脚本"),
+            ("Contribution: request_transform", "在 Match & Replace / Custom Action 脚本中通过 plugin_transform 按需同步调用插件改写请求（v1.8+，需 traffic.modify）"),
             ("Contribution: payload_generator / processor", "为 Intruder 提供自定义载荷生成与处理规则"),
             ("Contribution: passive_check / active_check", "参与实时被动审计与主动扫描并上报漏洞发现"),
             ("Protocol v1.5+: panel_multiplexing", "在单个 worker 进程内按 Envelope.panel_id (>= 2) 复用多个子编辑器标签（需在 Register 设置 supports_panel_multiplexing）"),
@@ -187,7 +188,7 @@ pub(in crate::workbench::plugins) fn build_mio_plugin_api_json() -> Result<Vec<u
         "protocol": {
             "major": PROTOCOL_MAJOR,
             "minor": PROTOCOL_MINOR,
-            "compat_minors": [6, 5],
+            "compat_minors": [7, 6, 5],
             "default_panel_id": PANEL_ID,
             "framing": "4-byte big-endian length prefix + Protobuf Envelope",
             "max_frame_bytes": MAX_FRAME_BYTES,
@@ -267,7 +268,8 @@ pub(in crate::workbench::plugins) fn build_mio_plugin_api_json() -> Result<Vec<u
                             "payload_generator",
                             "payload_processor",
                             "passive_check",
-                            "active_check"
+                            "active_check",
+                            "request_transform"
                         ]
                     }
                 }
@@ -296,7 +298,8 @@ pub(in crate::workbench::plugins) fn build_mio_plugin_api_json() -> Result<Vec<u
             "SessionActionCall", "SessionActionResult", "PayloadCall", "PayloadResult",
             "OpenResponse", "CommitResponseEditor", "ResponseCommitted",
             "ContextMenuCall", "ContextMenuResult",
-            "PassiveCheckCall", "PassiveCheckResult", "ActiveCheckCall", "ActiveCheckResult"
+            "PassiveCheckCall", "PassiveCheckResult", "ActiveCheckCall", "ActiveCheckResult",
+            "RequestTransformCall", "RequestTransformResult"
         ],
         "host_calls": [
             "QueryHistory", "ReadFlow", "UpdateDraft", "OpenRepeater", "NetworkSend",
@@ -349,7 +352,7 @@ pub(in crate::workbench::plugins) fn build_mio_plugin_api_markdown() -> String {
          - `audit.write`: {}\n\n\
          ## Contribution Points\n\
          `suite_panel`, `message_editor`, `message_response_editor`, `context_menu`, `http_hook`, `ws_hook`, \
-         `session_action`, `payload_generator`, `payload_processor`, `passive_check`, `active_check`\n\n\
+         `session_action`, `payload_generator`, `payload_processor`, `passive_check`, `active_check`, `request_transform`\n\n\
          ## HostCall Operations (v{PROTOCOL_MAJOR}.{PROTOCOL_MINOR})\n\
          `QueryHistory`, `ReadFlow`, `UpdateDraft`, `OpenRepeater`, `OpenIntruder`, `NetworkSend`, \
          `StorageGet`, `StorageSet`, `PreferencesGet`, `PreferencesSet`, \

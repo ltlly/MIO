@@ -3,6 +3,30 @@ use prost::{Enumeration, Message, Oneof};
 use crate::FlowSummary;
 
 use super::*;
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RequestTransformCall {
+    #[prost(enumeration = "SourceDto", tag = "1")]
+    pub source: i32,
+    #[prost(string, tag = "2")]
+    pub transform_id: String,
+    #[prost(string, tag = "3")]
+    pub config: String,
+    #[prost(message, optional, tag = "4")]
+    pub request: Option<RequestDto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RequestTransformResult {
+    #[prost(bool, tag = "1")]
+    pub modified: bool,
+    #[prost(message, optional, tag = "2")]
+    pub request: Option<RequestDto>,
+    #[prost(string, tag = "3")]
+    pub status_message: String,
+    #[prost(string, tag = "4")]
+    pub log_line: String,
+}
 #[derive(Clone, PartialEq, Message)]
 pub struct Hello {
     #[prost(uint32, tag = "1")]

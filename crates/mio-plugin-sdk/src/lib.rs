@@ -15,7 +15,7 @@ use mio_plugin_api::{
         ErrorCode, Failure, HookAction, HostResult, HttpHookCall, HttpHookResult, OpenRequest,
         OpenResponse, PANEL_ID, PassiveCheckCall, PassiveCheckResult, PayloadCall, PayloadResult,
         Register, ResponseCommitted, SessionActionCall, SessionActionResult, WebSocketHookCall,
-        WebSocketHookResult, WorkerSession, envelope,
+        WebSocketHookResult, WorkerSession, RequestTransformCall, RequestTransformResult, envelope,
     },
 };
 
@@ -182,6 +182,14 @@ pub trait MioPlugin {
             request: None,
             response: None,
         })
+    }
+
+    fn on_request_transform(
+        &mut self,
+        _ctx: &mut dyn HostClient,
+        _call: RequestTransformCall,
+    ) -> Result<RequestTransformResult, String> {
+        Err("plugin does not support request transforms".into())
     }
 
     fn on_ws_hook(
@@ -617,6 +625,16 @@ pub(crate) fn run_with_io_bounded<R: Read, W: Write>(
                     envelope::Body::HttpHookResult,
                 )?;
             }
+            envelope::Body::RequestTransformCall(call) => {
+                runner.dispatch_typed(
+                    PANEL_ID,
+                    runner.initial_rev,
+                    reply_to,
+                    ErrorCode::Invalid,
+                    |ctx| plugin.on_request_transform(ctx, call),
+                    envelope::Body::RequestTransformResult,
+                )?;
+            }
             envelope::Body::WebSocketHookCall(call) => {
                 runner.dispatch_typed(
                     PANEL_ID,
@@ -826,6 +844,13 @@ impl<T: MioPlugin + ?Sized> MioPlugin for &mut T {
         call: HttpHookCall,
     ) -> Result<HttpHookResult, String> {
         (**self).on_http_hook(ctx, call)
+    }
+    fn on_request_transform(
+        &mut self,
+        ctx: &mut dyn HostClient,
+        call: RequestTransformCall,
+    ) -> Result<RequestTransformResult, String> {
+        (**self).on_request_transform(ctx, call)
     }
     fn on_ws_hook(
         &mut self,

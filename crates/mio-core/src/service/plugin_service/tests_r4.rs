@@ -243,8 +243,10 @@ fn main() -> io::Result<()> {
         5
     } else if plugin_version.starts_with("0.0.0-v16") {
         6
-    } else {
+    } else if plugin_version.starts_with("0.0.0-v17") {
         7
+    } else {
+        8
     };
 
     let mut stdin = io::stdin().lock();
@@ -1310,6 +1312,94 @@ fn supervisor_recovers_from_handshake_zombie_eperm_and_falls_back_to_v15_when_sa
         };
         assert!(updated_rev16 >= 2);
         sup16.stop().await.unwrap();
+
+        // 5. Existing v1.7 workers (without request_transform) must automatically fall back from
+        // v1.8 to minor=7 and complete handshake + UiEvent cleanly.
+        let v17_dir = temp.path().join("v17-compat-worker");
+        fs::create_dir_all(&v17_dir).unwrap();
+        write_native_package(
+            &v17_dir,
+            "lab.v17_compat",
+            "0.0.0-v17",
+            &["storage.kv", "traffic.read", "traffic.modify"],
+            &["suite_panel", "http_hook"],
+        );
+        let v17_pkg = VerifiedPackage::read(&v17_dir).unwrap();
+        let v17_trust = NativeTrust::confirmed(
+            &v17_pkg,
+            [
+                Permission::Storage,
+                Permission::TrafficRead,
+                Permission::TrafficModify,
+            ],
+        )
+        .unwrap();
+        let (srv_tx5, mut srv_rx5) = mpsc::channel(8);
+        let mut sup17 = PluginSupervisor::start(v17_pkg, project, v17_trust, srv_tx5)
+            .await
+            .expect("compatible v1.7 plugin should fall back cleanly from v1.8");
+        assert_eq!(sup17.protocol_minor, mio_plugin_api::protocol::V17_COMPAT_MINOR);
+        let handle17 = sup17.handle();
+        assert_eq!(
+            handle17.protocol_minor(),
+            mio_plugin_api::protocol::V17_COMPAT_MINOR
+        );
+        handle17
+            .try_event(UiEvent {
+                node_id: 10,
+                event: Some(ui_event::Event::Click(Empty {})),
+                editors: vec![],
+            })
+            .unwrap();
+        let req17 = srv_rx5.recv().await.expect("expected HostCall on v1.7 fallback");
+        let _ = req17.reply.send(Ok(ServiceResult::Done));
+        let updated_rev17 = loop {
+            match sup17.events.recv().await.expect("expected plugin event") {
+                PluginEvent::Panel { snapshot, .. } if snapshot.revision >= 2 => {
+                    break snapshot.revision;
+                }
+                _ => {}
+            }
+        };
+        assert!(updated_rev17 >= 2);
+        sup17.stop().await.unwrap();
+
+        // 6. Manifest declaring request_transform without traffic.modify must fail package read,
+        // and a v1.7-only worker declaring request_transform must NOT fall back to v1.7.
+        let missing_perm_dir = temp.path().join("req-transform-no-perm");
+        fs::create_dir_all(&missing_perm_dir).unwrap();
+        write_native_package(
+            &missing_perm_dir,
+            "lab.transform_no_perm",
+            "0.0.0-v18",
+            &["traffic.read"],
+            &["request_transform"],
+        );
+        assert!(
+            VerifiedPackage::read(&missing_perm_dir)
+                .unwrap_err()
+                .to_string()
+                .contains("traffic.modify")
+        );
+
+        let v17_rt_dir = temp.path().join("v17-req-transform-worker");
+        fs::create_dir_all(&v17_rt_dir).unwrap();
+        write_native_package(
+            &v17_rt_dir,
+            "lab.v17_transform",
+            "0.0.0-v17-transform",
+            &["traffic.modify"],
+            &["request_transform"],
+        );
+        let v17_rt_pkg = VerifiedPackage::read(&v17_rt_dir).unwrap();
+        let v17_rt_trust =
+            NativeTrust::confirmed(&v17_rt_pkg, [Permission::TrafficModify]).unwrap();
+        let (srv_tx6, _srv_rx6) = mpsc::channel(8);
+        let v17_rt_err = PluginSupervisor::start(v17_rt_pkg, project, v17_rt_trust, srv_tx6)
+            .await
+            .err()
+            .expect("v1.7 worker declaring request_transform must not fall back");
+        assert!(format!("{v17_rt_err:#}").contains("v1.8"));
         })
         .await
         .expect("supervisor v1.5 fallback test timed out");

@@ -323,6 +323,27 @@ impl PluginHandle {
         }
     }
 
+    pub async fn call_request_transform(
+        &self,
+        call: protocol::RequestTransformCall,
+        cancel: CancellationToken,
+    ) -> Result<protocol::RequestTransformResult> {
+        match send_hook(
+            &self.control,
+            &self.control_order,
+            &self.hook_slots,
+            &self.cancel,
+            cancel,
+            Permission::TrafficModify,
+            envelope::Body::RequestTransformCall(call),
+        )
+        .await?
+        {
+            HookReply::RequestTransform(res) => Ok(res),
+            _ => bail!("插件返回了不匹配的请求变换结果类型"),
+        }
+    }
+
     pub async fn call_session_action(
         &self,
         call: protocol::SessionActionCall,

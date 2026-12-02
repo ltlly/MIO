@@ -346,6 +346,7 @@ impl Running {
                     | envelope::Body::ContextMenuResult(_)
                     | envelope::Body::PassiveCheckResult(_)
                     | envelope::Body::ActiveCheckResult(_)
+                    | envelope::Body::RequestTransformResult(_)
             )
         );
         if envelope.in_reply_to == 0
@@ -889,6 +890,22 @@ impl Running {
                     envelope.in_reply_to,
                     HookAction::Pass,
                     HookReply::ActiveCheck(result),
+                    now,
+                )
+                .await?;
+                Ok(FrameFlow::Flush)
+            }
+            envelope::Body::RequestTransformResult(result) => {
+                self.settle_request_deadline_before_reply(envelope.in_reply_to, outgoing)?;
+                let action = if result.modified {
+                    HookAction::Modify
+                } else {
+                    HookAction::Pass
+                };
+                self.accept_hook_result(
+                    envelope.in_reply_to,
+                    action,
+                    HookReply::RequestTransform(result),
                     now,
                 )
                 .await?;

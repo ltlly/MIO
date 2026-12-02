@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::{ProjectKey, Uuid, panel::*};
 
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 7;
+pub const PROTOCOL_MINOR: u32 = 8;
+pub const V17_COMPAT_MINOR: u32 = 7;
 pub const V16_COMPAT_MINOR: u32 = 6;
 pub const LEGACY_COMPAT_MINOR: u32 = 5;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -94,7 +95,7 @@ pub struct Envelope {
     pub in_reply_to: u64,
     #[prost(
         oneof = "envelope::Body",
-        tags = "20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53"
+        tags = "20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55"
     )]
     pub body: Option<envelope::Body>,
 }
@@ -172,6 +173,10 @@ pub mod envelope {
         ActiveCheckCall(ActiveCheckCall),
         #[prost(message, tag = "53")]
         ActiveCheckResult(ActiveCheckResult),
+        #[prost(message, tag = "54")]
+        RequestTransformCall(RequestTransformCall),
+        #[prost(message, tag = "55")]
+        RequestTransformResult(RequestTransformResult),
     }
 }
 

@@ -122,7 +122,7 @@ fn envelope_checks_forgery_generation_and_replay() {
 
 #[test]
 fn v13_preferences_response_editor_and_context_menu_frames_validate_limits() {
-    assert_eq!(PROTOCOL_MINOR, 7);
+    assert_eq!(PROTOCOL_MINOR, 8);
     let identity = ChannelIdentity {
         instance_id: Uuid::new_v4(),
         project: ProjectKey {
@@ -993,4 +993,214 @@ fn v16_compat_minor_allows_audit_checks_and_rejects_v17_large_body_fields() {
     )
     .with_minor(V16_COMPAT_MINOR);
     assert!(v17_register.validate_for_minor(V16_COMPAT_MINOR).is_err());
+}
+
+#[test]
+fn v18_request_transform_frames_validate_limits_and_v17_compat_preserves_large_body() {
+    assert_eq!(PROTOCOL_MINOR, 8);
+    assert_eq!(V17_COMPAT_MINOR, 7);
+    assert_eq!(V16_COMPAT_MINOR, 6);
+    assert_eq!(LEGACY_COMPAT_MINOR, 5);
+
+    let identity = ChannelIdentity {
+        instance_id: Uuid::new_v4(),
+        project: ProjectKey {
+            id: Uuid::new_v4(),
+            generation: 1,
+        },
+    };
+    let dur = Duration::from_secs(5);
+    let base_req = RequestDto {
+        method: "POST".into(),
+        url: "https://api.example.invalid/v1/transform".into(),
+        version: HttpVersionDto::Http11 as i32,
+        headers: vec![HeaderDto {
+            name: "Content-Type".into(),
+            value: b"application/json".to_vec(),
+        }],
+        body: br#"{"k":"v"}"#.to_vec(),
+        ..Default::default()
+    };
+
+    // 1. Valid v1.8 call with empty transform_id (plugin default) and config round-trips cleanly.
+    let call_env = Envelope::new(
+        identity,
+        1,
+        1,
+        envelope::Body::RequestTransformCall(RequestTransformCall {
+            source: SourceDto::Proxy as i32,
+            transform_id: String::new(),
+            config: r#"{"mode":"default"}"#.into(),
+            request: Some(base_req.clone()),
+        }),
+        dur,
+    );
+    let raw = encode_frame(&call_env).unwrap();
+    assert_eq!(read_frame(&mut raw.as_slice()).unwrap(), call_env);
+
+    // 2. Transform ID up to 256B and config up to 16 KiB succeed; +1 fails.
+    let mut max_call = call_env.clone();
+    if let Some(envelope::Body::RequestTransformCall(call)) = &mut max_call.body {
+        call.transform_id = "a".repeat(256);
+        call.config = "c".repeat(16 * 1024);
+    }
+    max_call.validate().unwrap();
+    let mut over_id = max_call.clone();
+    if let Some(envelope::Body::RequestTransformCall(call)) = &mut over_id.body {
+        call.transform_id.push('x');
+    }
+    assert!(over_id.validate().is_err());
+    let mut over_cfg = max_call;
+    if let Some(envelope::Body::RequestTransformCall(call)) = &mut over_cfg.body {
+        call.config.push('x');
+    }
+    assert!(over_cfg.validate().is_err());
+
+    // 3. External spill bodies are rejected on both RequestTransformCall and RequestTransformResult.
+    let mut spilled_req = base_req.clone();
+    spilled_req.body.clear();
+    spilled_req.body_omitted = true;
+    spilled_req.original_body_len = (MAX_INLINE_BODY + 16) as u64;
+    spilled_req.body_file_path = "/tmp/spill.bin".into();
+    let spilled_call = Envelope::new(
+        identity,
+        2,
+        1,
+        envelope::Body::RequestTransformCall(RequestTransformCall {
+            source: SourceDto::Proxy as i32,
+            transform_id: "default".into(),
+            config: String::new(),
+            request: Some(spilled_req.clone()),
+        }),
+        dur,
+    );
+    assert!(spilled_call.validate().is_err());
+
+    // 4. RequestTransformResult validation: unmodified vs modified vs text limits vs spill.
+    let unmodified = Envelope::new(
+        identity,
+        3,
+        1,
+        envelope::Body::RequestTransformResult(RequestTransformResult {
+            modified: false,
+            request: None,
+            status_message: "skipped".into(),
+            log_line: "ok".into(),
+        }),
+        dur,
+    );
+    unmodified.validate().unwrap();
+
+    let unmodified_with_req = Envelope::new(
+        identity,
+        4,
+        1,
+        envelope::Body::RequestTransformResult(RequestTransformResult {
+            modified: false,
+            request: Some(base_req.clone()),
+            status_message: String::new(),
+            log_line: String::new(),
+        }),
+        dur,
+    );
+    assert!(unmodified_with_req.validate().is_err());
+
+    let modified_without_req = Envelope::new(
+        identity,
+        5,
+        1,
+        envelope::Body::RequestTransformResult(RequestTransformResult {
+            modified: true,
+            request: None,
+            status_message: String::new(),
+            log_line: String::new(),
+        }),
+        dur,
+    );
+    assert!(modified_without_req.validate().is_err());
+
+    let modified_with_spill = Envelope::new(
+        identity,
+        6,
+        1,
+        envelope::Body::RequestTransformResult(RequestTransformResult {
+            modified: true,
+            request: Some(spilled_req.clone()),
+            status_message: String::new(),
+            log_line: String::new(),
+        }),
+        dur,
+    );
+    assert!(modified_with_spill.validate().is_err());
+
+    let over_status = Envelope::new(
+        identity,
+        7,
+        1,
+        envelope::Body::RequestTransformResult(RequestTransformResult {
+            modified: false,
+            request: None,
+            status_message: "s".repeat(4097),
+            log_line: String::new(),
+        }),
+        dur,
+    );
+    assert!(over_status.validate().is_err());
+
+    let valid_res = Envelope::new(
+        identity,
+        8,
+        1,
+        envelope::Body::RequestTransformResult(RequestTransformResult {
+            modified: true,
+            request: Some(base_req),
+            status_message: "updated".into(),
+            log_line: "transformed".into(),
+        }),
+        dur,
+    );
+    let raw_res = encode_frame(&valid_res).unwrap();
+    assert_eq!(read_frame(&mut raw_res.as_slice()).unwrap(), valid_res);
+
+    // 5. RequestTransformCall/Result rejected on v1.7, v1.6, v1.5.
+    for older in [V17_COMPAT_MINOR, V16_COMPAT_MINOR, LEGACY_COMPAT_MINOR] {
+        assert!(call_env.clone().with_minor(older).validate_for_minor(older).is_err());
+        assert!(valid_res.clone().with_minor(older).validate_for_minor(older).is_err());
+    }
+
+    // 6. V17_COMPAT_MINOR = 7 MUST continue allowing supports_large_body & body_omitted spill!
+    let v17_register = Envelope::new(
+        identity,
+        9,
+        1,
+        envelope::Body::Register(Register {
+            plugin_id: "lab.v17".into(),
+            plugin_version: "1.7.0".into(),
+            required_components: vec![],
+            panel: None,
+            supports_panel_multiplexing: false,
+            supports_large_body: true,
+        }),
+        dur,
+    )
+    .with_minor(V17_COMPAT_MINOR);
+    v17_register.validate_for_minor(V17_COMPAT_MINOR).unwrap();
+
+    let v17_spill_hook = Envelope::new(
+        identity,
+        10,
+        1,
+        envelope::Body::HttpHookCall(HttpHookCall {
+            flow_id: Uuid::new_v4().as_bytes().to_vec(),
+            source: SourceDto::Proxy as i32,
+            plugin_id: String::new(),
+            response_stage: false,
+            response_head_only: false,
+            request: Some(spilled_req),
+            response: None,
+        }),
+        dur,
+    )
+    .with_minor(V17_COMPAT_MINOR);
+    v17_spill_hook.validate_for_minor(V17_COMPAT_MINOR).unwrap();
 }

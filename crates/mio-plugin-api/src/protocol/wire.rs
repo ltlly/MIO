@@ -70,7 +70,7 @@ impl Envelope {
         if self.major != PROTOCOL_MAJOR
             || !matches!(
                 expected_minor,
-                LEGACY_COMPAT_MINOR | V16_COMPAT_MINOR | PROTOCOL_MINOR
+                LEGACY_COMPAT_MINOR | V16_COMPAT_MINOR | V17_COMPAT_MINOR | PROTOCOL_MINOR
             )
             || self.minor != expected_minor
         {
@@ -105,7 +105,7 @@ impl Envelope {
         }
         match body {
             envelope::Body::Register(register) => {
-                if expected_minor < PROTOCOL_MINOR && register.supports_large_body {
+                if expected_minor < V17_COMPAT_MINOR && register.supports_large_body {
                     return Err(
                         "当前兼容协议版本不支持 supports_large_body，请升级宿主协议至 v1.7".into(),
                     );
@@ -310,6 +310,39 @@ impl Envelope {
                     return Err("主动检查返回结果超过限额".into());
                 }
                 validate_findings(&res.findings)?;
+            }
+            envelope::Body::RequestTransformCall(call) => {
+                if expected_minor < PROTOCOL_MINOR {
+                    return Err("当前兼容协议版本不支持请求变换，请升级插件至协议 v1.8".into());
+                }
+                SourceDto::try_from(call.source).map_err(|_| "未知流量来源")?;
+                if call.transform_id.len() > 256 || call.config.len() > 16 * 1024 {
+                    return Err("请求变换参数超过限额".into());
+                }
+                let req = call.request.as_ref().ok_or("缺少请求")?;
+                req.validate_for_minor(expected_minor)?;
+                if req.body_omitted || !req.body_file_path.is_empty() {
+                    return Err("请求变换不支持外部正文".into());
+                }
+            }
+            envelope::Body::RequestTransformResult(res) => {
+                if expected_minor < PROTOCOL_MINOR {
+                    return Err("当前兼容协议版本不支持请求变换，请升级插件至协议 v1.8".into());
+                }
+                if res.status_message.len() > 4096 || res.log_line.len() > 4096 {
+                    return Err("请求变换返回文本超过限额".into());
+                }
+                if let Some(req) = &res.request {
+                    if !res.modified {
+                        return Err("未修改的请求变换不得返回请求".into());
+                    }
+                    req.validate_for_minor(expected_minor)?;
+                    if req.body_omitted || !req.body_file_path.is_empty() {
+                        return Err("请求变换不支持外部正文".into());
+                    }
+                } else if res.modified {
+                    return Err("请求变换声明修改但缺少请求".into());
+                }
             }
             _ => {}
         }

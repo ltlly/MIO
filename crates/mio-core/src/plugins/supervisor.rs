@@ -271,12 +271,22 @@ pub(crate) fn test_supervisor(
         events,
     )
 }
-pub(super) fn supports_v15_compat_fallback(manifest: &PluginManifest, grants: &BTreeSet<Permission>) -> bool {
+pub(super) fn supports_v17_compat_fallback(manifest: &PluginManifest) -> bool {
+    !manifest
+        .contributions
+        .iter()
+        .any(|c| c == "request_transform")
+}
+
+pub(super) fn supports_v15_compat_fallback(
+    manifest: &PluginManifest,
+    grants: &BTreeSet<Permission>,
+) -> bool {
     !grants.contains(&Permission::AuditWrite)
         && !manifest
             .contributions
             .iter()
-            .any(|c| matches!(c.as_str(), "passive_check" | "active_check"))
+            .any(|c| matches!(c.as_str(), "passive_check" | "active_check" | "request_transform"))
 }
 
 enum SpawnAttemptError {
@@ -607,44 +617,54 @@ impl PluginSupervisor {
         ) = match spawn_native_attempt(&package, &trust, identity, protocol::PROTOCOL_MINOR).await
         {
             Ok(ok) => (ok, protocol::PROTOCOL_MINOR),
-            Err(SpawnAttemptError::Failed(err_v17)) => {
-                match spawn_native_attempt(
-                    &package,
-                    &trust,
-                    identity,
-                    protocol::V16_COMPAT_MINOR,
-                )
-                .await
+            Err(SpawnAttemptError::Failed(err_v18)) => {
+                if !supports_v17_compat_fallback(&package.manifest) {
+                    return Err(err_v18.context(
+                        "插件声明了 request_transform 贡献，需要协议 v1.8，无法降级兼容握手",
+                    ));
+                }
+                match spawn_native_attempt(&package, &trust, identity, protocol::V17_COMPAT_MINOR)
+                    .await
                 {
-                    Ok(ok) => (ok, protocol::V16_COMPAT_MINOR),
-                    Err(SpawnAttemptError::Failed(err_v16))
-                        if supports_v15_compat_fallback(&package.manifest, &trust.grants) =>
+                    Ok(ok) => (ok, protocol::V17_COMPAT_MINOR),
+                    Err(SpawnAttemptError::TimedOut(error)) => return Err(error),
+                    Err(SpawnAttemptError::Failed(err_v17)) => match spawn_native_attempt(
+                        &package,
+                        &trust,
+                        identity,
+                        protocol::V16_COMPAT_MINOR,
+                    )
+                    .await
                     {
-                        match spawn_native_attempt(
-                            &package,
-                            &trust,
-                            identity,
-                            protocol::LEGACY_COMPAT_MINOR,
-                        )
-                        .await
-                        {
-                            Ok(ok) => (ok, protocol::LEGACY_COMPAT_MINOR),
-                            Err(
-                                SpawnAttemptError::Failed(fallback_err)
-                                | SpawnAttemptError::TimedOut(fallback_err),
-                            ) => {
-                                return Err(fallback_err.context(format!(
-                                    "{err_v17:#}；v1.6 兼容尝试失败：{err_v16:#}；尝试协议 v1.5 兼容握手失败"
+                        Ok(ok) => (ok, protocol::V16_COMPAT_MINOR),
+                        Err(SpawnAttemptError::TimedOut(error)) => return Err(error),
+                        Err(SpawnAttemptError::Failed(err_v16)) => {
+                            if supports_v15_compat_fallback(&package.manifest, &trust.grants) {
+                                match spawn_native_attempt(
+                                    &package,
+                                    &trust,
+                                    identity,
+                                    protocol::LEGACY_COMPAT_MINOR,
+                                )
+                                .await
+                                {
+                                    Ok(ok) => (ok, protocol::LEGACY_COMPAT_MINOR),
+                                    Err(
+                                        SpawnAttemptError::Failed(fallback_err)
+                                        | SpawnAttemptError::TimedOut(fallback_err),
+                                    ) => {
+                                        return Err(fallback_err.context(format!(
+                                            "{err_v18:#}；v1.7 兼容尝试失败：{err_v17:#}；v1.6 兼容尝试失败：{err_v16:#}；尝试协议 v1.5 兼容握手失败"
+                                        )));
+                                    }
+                                }
+                            } else {
+                                return Err(err_v16.context(format!(
+                                    "{err_v18:#}；v1.7 兼容尝试失败：{err_v17:#}；尝试协议 v1.6 兼容握手失败"
                                 )));
                             }
                         }
-                    }
-                    Err(SpawnAttemptError::Failed(err_v16)) => {
-                        return Err(
-                            err_v16.context(format!("{err_v17:#}；尝试协议 v1.6 兼容握手失败"))
-                        );
-                    }
-                    Err(SpawnAttemptError::TimedOut(timeout_err)) => return Err(timeout_err),
+                    },
                 }
             }
             Err(SpawnAttemptError::TimedOut(err)) => return Err(err),

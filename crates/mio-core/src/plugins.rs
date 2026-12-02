@@ -16,7 +16,7 @@ use mio_plugin_api::{
     protocol::{
         self, ChannelIdentity, CommitEditor, Envelope, ErrorCode, Failure, HookAction, HostCall,
         HostResult, HttpHookResult, PANEL_ID, PayloadResult, Permission, SessionActionResult,
-        WebSocketHookResult, envelope, host_call, host_result,
+        WebSocketHookResult, RequestTransformResult, envelope, host_call, host_result,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,7 @@ enum HookReply {
     ContextMenu(protocol::ContextMenuResult),
     PassiveCheck(protocol::PassiveCheckResult),
     ActiveCheck(protocol::ActiveCheckResult),
+    RequestTransform(RequestTransformResult),
 }
 
 #[cfg(windows)]

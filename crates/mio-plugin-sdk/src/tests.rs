@@ -2370,3 +2370,163 @@ fn sdk_registers_supports_large_body_and_handles_spilled_payloads() {
 
     let _ = std::fs::remove_dir_all(&spill_root);
 }
+
+#[test]
+fn sdk_dispatches_request_transform_default_error_and_custom_handler() {
+    struct DefaultTransformPlugin;
+    impl MioPlugin for DefaultTransformPlugin {
+        fn id(&self) -> &str {
+            "lab.default_transform"
+        }
+    }
+
+    struct CustomTransformPlugin;
+    impl MioPlugin for CustomTransformPlugin {
+        fn id(&self) -> &str {
+            "lab.custom_transform"
+        }
+
+        fn on_request_transform(
+            &mut self,
+            _ctx: &mut dyn HostClient,
+            call: RequestTransformCall,
+        ) -> Result<RequestTransformResult, String> {
+            let mut req = call.request.ok_or("missing request")?;
+            if call.transform_id == "noop" {
+                return Ok(RequestTransformResult {
+                    modified: false,
+                    request: None,
+                    status_message: "unchanged".into(),
+                    log_line: "noop".into(),
+                });
+            }
+            req.headers.push(mio_plugin_api::protocol::HeaderDto {
+                name: "X-Transform-Id".into(),
+                value: if call.transform_id.is_empty() {
+                    b"default".to_vec()
+                } else {
+                    call.transform_id.into_bytes()
+                },
+            });
+            if !call.config.is_empty() {
+                req.headers.push(mio_plugin_api::protocol::HeaderDto {
+                    name: "X-Transform-Cfg".into(),
+                    value: call.config.into_bytes(),
+                });
+            }
+            Ok(RequestTransformResult {
+                modified: true,
+                request: Some(req),
+                status_message: "transformed".into(),
+                log_line: "ok".into(),
+            })
+        }
+    }
+
+    let identity = ChannelIdentity {
+        instance_id: Uuid::new_v4(),
+        project: ProjectKey {
+            id: Uuid::new_v4(),
+            generation: 1,
+        },
+    };
+    let timeout = Duration::from_secs(5);
+    let build_stream = |calls: Vec<RequestTransformCall>| {
+        let mut bytes = Vec::new();
+        let mut push = |req_id: u64, in_reply_to: u64, body: envelope::Body| {
+            let mut env = Envelope::new(identity, req_id, 1, body, timeout);
+            env.in_reply_to = in_reply_to;
+            bytes.extend_from_slice(&encode_frame(&env).unwrap());
+        };
+        push(
+            1,
+            0,
+            envelope::Body::Hello(Hello {
+                max_frame_bytes: MAX_FRAME_BYTES as u32,
+                max_operation_ms: 5000,
+                granted_permissions: vec![Permission::TrafficModify as i32],
+                host_minor: mio_plugin_api::protocol::PROTOCOL_MINOR,
+            }),
+        );
+        push(2, 1, envelope::Body::Ready(Empty {}));
+        let mut next_id = 3;
+        for call in calls {
+            push(next_id, 0, envelope::Body::RequestTransformCall(call));
+            next_id += 1;
+        }
+        push(next_id, 0, envelope::Body::Shutdown(Empty {}));
+        bytes
+    };
+
+    let sample_req = HttpRequestDto {
+        method: "GET".into(),
+        url: "http://127.0.0.1/items".into(),
+        version: HttpVersionDto::Http11 as i32,
+        ..Default::default()
+    };
+
+    // 1. Default trait method returns Error frame.
+    let incoming_default = build_stream(vec![RequestTransformCall {
+        source: mio_plugin_api::protocol::SourceDto::Proxy as i32,
+        transform_id: String::new(),
+        config: String::new(),
+        request: Some(sample_req.clone()),
+    }]);
+    let mut out_default = Vec::new();
+    run_with_io(
+        incoming_default.as_slice(),
+        &mut out_default,
+        DefaultTransformPlugin,
+    )
+    .unwrap();
+    let mut cursor = out_default.as_slice();
+    let _reg = read_frame(&mut cursor).unwrap();
+    let err_frame = read_frame(&mut cursor).unwrap();
+    assert!(matches!(err_frame.body, Some(envelope::Body::Error(_))));
+
+    // 2. Overridden handler handles default empty transform_id, named transform_id, and unmodified.
+    let incoming_custom = build_stream(vec![
+        RequestTransformCall {
+            source: mio_plugin_api::protocol::SourceDto::Proxy as i32,
+            transform_id: String::new(),
+            config: r#"{"k":1}"#.into(),
+            request: Some(sample_req.clone()),
+        },
+        RequestTransformCall {
+            source: mio_plugin_api::protocol::SourceDto::Repeater as i32,
+            transform_id: "noop".into(),
+            config: String::new(),
+            request: Some(sample_req),
+        },
+    ]);
+    let mut out_custom = Vec::new();
+    run_with_io(
+        incoming_custom.as_slice(),
+        &mut out_custom,
+        CustomTransformPlugin,
+    )
+    .unwrap();
+    let mut cursor = out_custom.as_slice();
+    let _reg = read_frame(&mut cursor).unwrap();
+    let first = read_frame(&mut cursor).unwrap();
+    let Some(envelope::Body::RequestTransformResult(res1)) = first.body else {
+        panic!("expected RequestTransformResult");
+    };
+    assert!(res1.modified);
+    let out_req = res1.request.unwrap();
+    assert!(out_req
+        .headers
+        .iter()
+        .any(|h| h.name == "X-Transform-Id" && h.value == b"default"));
+    assert!(out_req
+        .headers
+        .iter()
+        .any(|h| h.name == "X-Transform-Cfg" && h.value == br#"{"k":1}"#));
+
+    let second = read_frame(&mut cursor).unwrap();
+    let Some(envelope::Body::RequestTransformResult(res2)) = second.body else {
+        panic!("expected RequestTransformResult");
+    };
+    assert!(!res2.modified);
+    assert!(res2.request.is_none());
+}

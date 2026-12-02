@@ -125,8 +125,14 @@ impl VerifiedPackage {
                     | "payload_processor"
                     | "passive_check"
                     | "active_check"
+                    | "request_transform"
             )),
             "包含当前协议未支持的必需贡献"
+        );
+        ensure!(
+            !manifest.contributions.iter().any(|c| c == "request_transform")
+                || permissions.contains(&Permission::TrafficModify),
+            "request_transform 需要 traffic.modify 权限"
         );
         ensure!(
             !manifest.contributions.is_empty(),
