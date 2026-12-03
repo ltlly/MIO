@@ -454,3 +454,83 @@ fn stale_draft_shows_sync_hint_on_plugin_toolbar_and_enables_rebind(cx: &mut Tes
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn update_draft_workspace_applied_clears_repeater_plugin_unsaved_edits(cx: &mut TestAppContext) {
+    let tab = tab("1");
+    let mut fixture = fixture(cx, vec![tab.clone()], 128);
+    let info = install_editor(&fixture, &tab, cx);
+    drain(&mut fixture.commands);
+
+    let edited = raw("written-back-via-update-draft");
+    input_plugin(&fixture, &edited, cx);
+    cx.run_until_parked();
+    drain(&mut fixture.commands);
+    cx.read(|cx| {
+        assert!(
+            fixture
+                .view
+                .read(cx)
+                .extensions
+                .instance(info.identity.instance_id)
+                .unwrap()
+                .panel
+                .read(cx)
+                .has_unsaved_edits(cx)
+        );
+    });
+
+    let request = PluginWorkspaceRequest {
+        identity: info.identity,
+        request_id: 99,
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: CancellationToken::new(),
+        edit: PluginWorkspaceEdit::UpdateDraft {
+            tab_id: tab.id,
+            expected_revision: tab.draft.revision,
+            request: parse_request(edited.as_bytes(), &tab.draft.target, tab.draft.version)
+                .unwrap(),
+        },
+    };
+    fixture
+        .events
+        .try_send(Event::PluginWorkspaceRequest(request))
+        .unwrap();
+    cx.run_until_parked();
+    let (op_id, proposed) = drain(&mut fixture.commands)
+        .into_iter()
+        .find_map(|c| match c {
+            Command::Plugin {
+                operation_id,
+                action: PluginAction::ApplyWorkspace { workspace, .. },
+                ..
+            } => Some((operation_id, workspace)),
+            _ => None,
+        })
+        .expect("UpdateDraft must dispatch ApplyWorkspace");
+    acknowledge(&fixture, proposed, cx);
+    fixture
+        .events
+        .try_send(Event::PluginOperation {
+            project: fixture.project,
+            operation_id: op_id,
+            result: Ok(PluginOutcome::WorkspaceApplied),
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        assert!(
+            !fixture
+                .view
+                .read(cx)
+                .extensions
+                .instance(info.identity.instance_id)
+                .unwrap()
+                .panel
+                .read(cx)
+                .has_unsaved_edits(cx),
+            "UpdateDraft + WorkspaceApplied must clear unsaved edits on the bound Repeater plugin editor"
+        );
+    });
+}

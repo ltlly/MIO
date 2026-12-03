@@ -1374,3 +1374,173 @@ fn auto_reload_unsolicited_outcome_replaces_persisted_instance_and_disable_block
         "re-checking Loaded after Disabled must dispatch EnableInstalled"
     );
 }
+
+#[gpui_kit::test]
+fn suite_panel_editor_ack_does_not_block_quit_or_leave_stale_row_on_reload(
+    cx: &mut TestAppContext,
+) {
+    let mut fixture = fixture(cx, vec![], 64);
+    let plugins_dir = std::path::PathBuf::from("/tmp/mio-test-suite-save-sync");
+    let plugin_dir = plugins_dir.join("packages/lab.config");
+    fixture
+        .events
+        .try_send(Event::InstalledPlugins {
+            project: fixture.project,
+            plugins_dir,
+            extensions_disabled: false,
+            plugins: vec![mio_core::InstalledPluginInfo {
+                id: "lab.config".into(),
+                version: "1.0.0".into(),
+                engine: "native".into(),
+                entry: PathBuf::from("worker"),
+                directory: plugin_dir.clone(),
+                grants: vec![Permission::Storage],
+                contributions: vec!["suite_panel".into()],
+                enabled: true,
+                auto_reload: true,
+                hook_filter: Default::default(),
+            }],
+        })
+        .unwrap();
+    let old_info = LoadedPlugin {
+        identity: ChannelIdentity {
+            instance_id: Uuid::new_v4(),
+            project: fixture.project,
+        },
+        directory: plugin_dir.clone(),
+        manifest: suite_manifest("lab.config", "native", &["suite_panel"]),
+        grants: vec![Permission::Storage],
+        tab_id: None,
+    };
+    let old_id = old_info.identity.instance_id;
+    fixture
+        .events
+        .try_send(Event::PluginAutoLoaded {
+            project: fixture.project,
+            info: old_info.clone(),
+            panel: panel(b"initial-config".to_vec()),
+            auto_reload: true,
+            hook_filter: Default::default(),
+            order: vec![old_id],
+        })
+        .unwrap();
+    cx.run_until_parked();
+    drain(&mut fixture.commands);
+
+    // Edit text in the suite panel's editor.
+    let panel_entity = cx.read(|cx| {
+        fixture
+            .view
+            .read(cx)
+            .extensions
+            .instance(old_id)
+            .unwrap()
+            .panel
+            .clone()
+    });
+    cx.update_window(fixture.window, |_, window, cx| {
+        fixture.view.update(cx, |view, cx| {
+            view.tool = Tool::Extensions;
+            view.extensions.active_top_suite_tab = Some(old_id);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click(("plugin-node", 101u64), cx);
+        window.press(crate::kbd!("a"), cx);
+        window.input("updated-config", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let editor_snapshot = drain(&mut fixture.commands)
+        .into_iter()
+        .find_map(|c| match c {
+            Command::Plugin {
+                action: PluginAction::Ui { event, .. },
+                ..
+            } => match event.event {
+                Some(ui_event::Event::EditorChanged(snap)) => Some(snap),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("editing suite panel must send EditorChanged");
+
+    // Before plugin acknowledges, unsaved protection is active.
+    cx.read(|cx| {
+        assert!(panel_entity.read(cx).has_unsaved_edits(cx));
+        assert!(fixture.view.read(cx).has_unsaved_plugin_edits(cx));
+    });
+
+    // Plugin acknowledges the edit (e.g. saved to plugin preferences/storage) with updated panel.
+    let mut ack_panel = panel(b"updated-config".to_vec());
+    let model = Arc::make_mut(&mut ack_panel);
+    model.revision = 2;
+    let node::Kind::Editor(ed) = model.root.as_mut().unwrap().kind.as_mut().unwrap() else {
+        unreachable!()
+    };
+    ed.revision = editor_snapshot.revision;
+    fixture
+        .events
+        .try_send(Event::PluginPanel {
+            identity: old_info.identity,
+            snapshot: ack_panel,
+            editor_bases: vec![editor_snapshot],
+            synced_ui_seq: None,
+            rejected_ui_seqs: vec![],
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // After plugin ack, has_unsaved_plugin_edits must be false so Quit/Update is NOT blocked.
+    cx.read(|cx| {
+        assert!(!panel_entity.read(cx).has_unsaved_edits(cx));
+        assert!(!fixture.view.read(cx).has_unsaved_plugin_edits(cx));
+    });
+
+    // Triggering Quit must NOT pop up the "插件仍有尚未回写的编辑内容" modal.
+    cx.update_window(fixture.window, |_, window, cx| {
+        assert!(
+            fixture
+                .view
+                .update(cx, |view, cx| view.plugins_before_quit(&AfterSave::Quit, window, cx)),
+            "acknowledged suite panel edits must not trigger quit confirmation"
+        );
+    })
+    .unwrap();
+    assert!(!cx.has_pending_prompt());
+
+    // Auto-reload must cleanly replace the old instance without leaving a ghost stopped row.
+    let new_info = LoadedPlugin {
+        identity: ChannelIdentity {
+            instance_id: Uuid::new_v4(),
+            project: fixture.project,
+        },
+        directory: plugin_dir,
+        manifest: suite_manifest("lab.config", "native", &["suite_panel"]),
+        grants: vec![Permission::Storage],
+        tab_id: None,
+    };
+    let new_id = new_info.identity.instance_id;
+    fixture
+        .events
+        .try_send(Event::PluginOperation {
+            project: fixture.project,
+            operation_id: Uuid::new_v4(),
+            result: Ok(PluginOutcome::Reloaded {
+                old_instance: old_id,
+                info: new_info,
+                panel: panel(b"updated-config".to_vec()),
+            }),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let view = fixture.view.read(cx);
+        assert!(
+            view.extensions.instance(old_id).is_none(),
+            "old suite instance with acknowledged edits must be cleaned up on reload"
+        );
+        assert!(view.extensions.instance(new_id).is_some_and(|i| i.live));
+    });
+}

@@ -354,6 +354,16 @@ impl Workbench {
                 continue;
             }
             let instance = request.identity.instance_id;
+            let saved_revisions = if matches!(request.edit, PluginWorkspaceEdit::UpdateDraft { .. })
+            {
+                self.extensions
+                    .instance(instance)
+                    .filter(|inst| inst.live && inst.info.tab_id == Some(tab_id))
+                    .map(|inst| inst.panel.read(cx).clean_document_revisions(cx))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             self.invalidate_plugin_commits(None, Some(tab_id), cx);
             let action = PluginAction::ApplyWorkspace {
                 instance_id: instance,
@@ -369,6 +379,7 @@ impl Workbench {
                         tab_id,
                         revision,
                         mutation: Box::new(mutation),
+                        saved_revisions,
                     },
                     cx,
                 )

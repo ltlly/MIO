@@ -1691,3 +1691,170 @@ fn vanished_split_and_revision_or_selection_boundaries_do_not_panic_or_wrap(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn plugin_managed_suite_panel_clears_unsaved_on_ack_and_host_commit_handles_revert_and_hex(
+    cx: &mut TestAppContext,
+) {
+    // 1. HostCommit: reverting back to initial saved text clears unsaved; equivalent binary hex
+    //    formatting and fixing incomplete hex back to original bytes also clear unsaved.
+    let host_fixture = fixture(cx, model());
+    let raw_state = cx.read(|cx| host_fixture.view.read(cx).documents[&401].state.clone());
+    let hex_state = cx.read(|cx| host_fixture.view.read(cx).documents[&902].state.clone());
+    cx.update_window(host_fixture.window, |_, window, cx| {
+        window.click(("input", raw_state.entity_id()), cx);
+        window.press(crate::kbd!("a"), cx);
+        window.input("temporary edit", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(host_fixture.view.read(cx).documents[&401].unsaved);
+        assert!(host_fixture.view.read(cx).has_unsaved_edits(cx));
+    });
+
+    // Reverting back to initial saved contents clears document.unsaved via accept_native.
+    cx.update_window(host_fixture.window, |_, window, cx| {
+        window.click(("input", raw_state.entity_id()), cx);
+        window.press(crate::kbd!("a"), cx);
+        window.input("initial", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(!host_fixture.view.read(cx).documents[&401].unsaved);
+        assert!(!host_fixture.view.read(cx).has_unsaved_edits(cx));
+    });
+
+    // Binary hex with equivalent bytes ("00FF" vs "00 ff") must not falsely report unsaved.
+    cx.update_window(host_fixture.window, |_, window, cx| {
+        window.click(("input", hex_state.entity_id()), cx);
+        window.press(crate::kbd!("a"), cx);
+        window.input("00FF", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| assert!(!host_fixture.view.read(cx).has_unsaved_edits(cx)));
+
+    // Incomplete odd hex marks unsaved, and restoring valid matching hex clears unsaved.
+    cx.update_window(host_fixture.window, |_, window, cx| {
+        window.click(("input", hex_state.entity_id()), cx);
+        window.press(crate::kbd!("a"), cx);
+        window.input("0", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(host_fixture.view.read(cx).documents[&902].unsaved);
+        assert!(host_fixture.view.read(cx).has_unsaved_edits(cx));
+    });
+    cx.update_window(host_fixture.window, |_, window, cx| {
+        window.click(("input", hex_state.entity_id()), cx);
+        window.press(crate::kbd!("a"), cx);
+        window.input("00 ff", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(!host_fixture.view.read(cx).documents[&902].unsaved);
+        assert!(!host_fixture.view.read(cx).has_unsaved_edits(cx));
+    });
+
+    // 2. PluginManaged (suite_panel): once the plugin acknowledges an edit (same echo, correlated
+    //    transform, or correlated editor removal), unsaved is cleared; unacknowledged edits remain
+    //    protected in the recovery buffer.
+    let window = cx.add_window(|window, cx| {
+        NativePanel::new_with_mode(Arc::new(model()), PanelSaveMode::PluginManaged, window, cx)
+            .unwrap()
+    });
+    let panel_view = window.entity(cx).unwrap();
+    let suite_raw = cx.read(|cx| panel_view.read(cx).documents[&401].state.clone());
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("input", suite_raw.entity_id()), cx);
+        window.press(crate::kbd!("a"), cx);
+        window.input("saved config v1", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(panel_view.read(cx).has_unsaved_edits(cx));
+        let ack_base = panel_view.update(cx, |panel, cx| {
+            let snap = panel.documents[&401].snapshot.clone();
+            assert_eq!(snap.contents, b"saved config v1");
+            panel
+                .replace(
+                    Arc::new(changed_raw(2, snap.revision, b"saved config v1")),
+                    std::slice::from_ref(&snap),
+                    window,
+                    cx,
+                )
+                .unwrap();
+            assert!(
+                !panel.has_unsaved_edits(cx),
+                "suite panel echo acknowledging edit must clear unsaved"
+            );
+            snap
+        });
+        assert_eq!(ack_base.contents, b"saved config v1");
+
+        // Next edit normalized/transformed by plugin with correlated editor_bases also clears unsaved.
+        window.click(("input", suite_raw.entity_id()), cx);
+        window.press(crate::kbd!("a"), cx);
+        window.input("  raw config v2  ", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(panel_view.read(cx).has_unsaved_edits(cx));
+        panel_view.update(cx, |panel, cx| {
+            let snap = panel.documents[&401].snapshot.clone();
+            panel
+                .replace(
+                    Arc::new(changed_raw(3, snap.revision + 1, b"normalized config v2")),
+                    &[snap],
+                    window,
+                    cx,
+                )
+                .unwrap();
+            assert!(!panel.has_unsaved_edits(cx));
+            assert_eq!(suite_raw.read(cx).value().as_ref(), "normalized config v2");
+        });
+
+        // Next edit followed by correlated form removal prunes cleanly with no zombie recovery button.
+        window.click(("input", suite_raw.entity_id()), cx);
+        window.press(crate::kbd!("a"), cx);
+        window.input("submitted form", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(panel_view.read(cx).has_unsaved_edits(cx));
+        panel_view.update(cx, |panel, cx| {
+            let snap = panel.documents[&401].snapshot.clone();
+            panel
+                .replace(
+                    Arc::new(PanelSnapshot {
+                        revision: 4,
+                        title: "Saved Form Closed".into(),
+                        root: Some(Node::new(
+                            1,
+                            "状态",
+                            node::Kind::Text(panel::Text {
+                                text: "saved".into(),
+                                tone: panel::Tone::Foreground as i32,
+                            }),
+                        )),
+                    }),
+                    &[snap],
+                    window,
+                    cx,
+                )
+                .unwrap();
+            assert!(!panel.documents.contains_key(&401));
+            assert!(!panel.has_unsaved_edits(cx));
+        });
+    })
+    .unwrap();
+}

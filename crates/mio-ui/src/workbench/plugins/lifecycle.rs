@@ -359,20 +359,35 @@ impl Workbench {
         if std::mem::take(&mut self.extensions.allow_quit) {
             return true;
         }
-        if !self
-            .extensions
-            .instances
-            .iter()
-            .any(|instance| instance.panel.read(cx).has_unsaved_edits(cx))
-        {
+        let mut has_writeback_unsaved = false;
+        let mut has_suite_unsaved = false;
+        for instance in &self.extensions.instances {
+            if instance.panel.read(cx).has_unsaved_edits(cx) {
+                if instance.info.tab_id.is_some() || instance.context_owner.is_some() {
+                    has_writeback_unsaved = true;
+                } else {
+                    has_suite_unsaved = true;
+                }
+            }
+        }
+        if !has_writeback_unsaved && !has_suite_unsaved {
             return true;
         }
+        let (title, detail) = if has_writeback_unsaved {
+            (
+                "插件仍有尚未回写的编辑内容",
+                "普通项目保存不包含插件临时编辑。请先回写到 Repeater 或复制；退出将丢弃这些文本。",
+            )
+        } else {
+            (
+                "插件面板仍有尚未同步的编辑内容",
+                "普通项目保存不包含插件临时编辑。请先复制需要保留的内容；退出将丢弃这些文本。",
+            )
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
-            "插件仍有尚未回写的编辑内容",
-            Some(
-                "普通项目保存不包含插件临时编辑。请先回写到 Repeater 或复制；退出将丢弃这些文本。",
-            ),
+            title,
+            Some(detail),
             &["返回保留内容", "放弃插件编辑并继续退出"],
             cx,
         );

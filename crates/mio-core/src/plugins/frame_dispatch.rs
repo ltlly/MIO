@@ -1361,6 +1361,7 @@ impl Running {
         self.sync_fatal_deadline_to_claims();
         match pending.kind {
             PendingKind::Event {
+                editor_bases,
                 resync_seq,
                 resync_revision,
                 resync_snapshot,
@@ -1451,7 +1452,7 @@ impl Running {
                 {
                     self.schedule_panel_semantic_resync(pending.panel_id);
                 }
-                if settled_optimistic || resync_terminated {
+                if settled_optimistic || resync_terminated || !editor_bases.is_empty() {
                     self.notify_panel_synced_nonblocking(pending.panel_id);
                 }
             }

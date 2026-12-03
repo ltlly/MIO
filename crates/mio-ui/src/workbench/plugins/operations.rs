@@ -287,6 +287,7 @@ impl Workbench {
                     instance,
                     tab_id,
                     mutation,
+                    saved_revisions,
                     ..
                 },
                 PluginOutcome::WorkspaceApplied,
@@ -298,10 +299,21 @@ impl Workbench {
                         .iter()
                         .find(|tab| tab.id == tab_id && tab.draft == proposed.draft)
                         .map(|tab| tab.draft.clone());
-                    if let Some(view) = self.extensions.instance_mut(instance)
+                    let panel = if let Some(view) = self.extensions.instance_mut(instance)
                         && view.info.tab_id == Some(tab_id)
                     {
+                        let applied = draft.is_some();
                         view.bound = draft;
+                        applied.then(|| view.panel.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(panel) = panel {
+                        panel.update(cx, |panel, cx| {
+                            for (doc_id, rev) in saved_revisions {
+                                panel.mark_saved(doc_id, rev, cx);
+                            }
+                        });
                     }
                 }
             }

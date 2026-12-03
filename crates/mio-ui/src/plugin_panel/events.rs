@@ -23,11 +23,10 @@ impl NativePanel {
             .documents
             .get_mut(&id)
             .expect("captured document remains");
-        if document.snapshot.contents != snapshot.contents {
-            document.unsaved = true;
-        }
         document.snapshot = snapshot.clone();
         document.pending_rebase = false;
+        document.unsaved = document.snapshot.contents != document.saved_contents.0
+            || document.format != document.saved_contents.1;
     }
 
     pub(in crate::plugin_panel) fn next_ui_seq(&mut self) -> u64 {
@@ -122,6 +121,11 @@ impl NativePanel {
                         self.emit(node_id, ui_event::Event::EditorChanged(snapshot), cx);
                         cx.emit(PanelEvent::Edited);
                     }
+                    Ok(snapshot) => {
+                        self.accept_native(id, &snapshot);
+                        cx.emit(PanelEvent::Edited);
+                        cx.notify();
+                    }
                     Err(_) => {
                         if let Some(document) = self.documents.get_mut(&id) {
                             document.unsaved = true;
@@ -129,7 +133,6 @@ impl NativePanel {
                         cx.emit(PanelEvent::Edited);
                         cx.notify();
                     }
-                    _ => {}
                 }
             }
             _ => {}

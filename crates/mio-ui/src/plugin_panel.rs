@@ -44,11 +44,23 @@ pub(crate) enum PanelEvent {
     Error(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PanelSaveMode {
+    /// Host-managed writeback editors (Repeater / Intercept viewers) stay unsaved until the host
+    /// commits the change back to MIO and calls `mark_saved`, or the user reverts to saved bytes.
+    #[default]
+    HostCommit,
+    /// Standalone plugin suite panels manage their own persistence; once the plugin acknowledges
+    /// an editor update via a synchronized panel snapshot/patch/ack, the edit is no longer dirty.
+    PluginManaged,
+}
+
 pub(in crate::plugin_panel) struct Document {
     node_id: u64,
     label: String,
     state: Entity<EditorState>,
     snapshot: EditorSnapshot,
+    saved_contents: (Vec<u8>, EditorFormat),
     format: EditorFormat,
     read_only: bool,
     live: bool,
@@ -461,6 +473,7 @@ pub(in crate::plugin_panel) struct Resize {
 
 pub(crate) struct NativePanel {
     snapshot: Arc<PanelSnapshot>,
+    save_mode: PanelSaveMode,
     documents: HashMap<u64, Document>,
     tables: HashMap<u64, Table>,
     drawings: HashMap<u64, Drawing>,
@@ -479,14 +492,25 @@ pub(crate) struct NativePanel {
 impl EventEmitter<PanelEvent> for NativePanel {}
 
 impl NativePanel {
+    #[cfg(test)]
     pub(crate) fn new(
         snapshot: Arc<PanelSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, String> {
+        Self::new_with_mode(snapshot, PanelSaveMode::HostCommit, window, cx)
+    }
+
+    pub(crate) fn new_with_mode(
+        snapshot: Arc<PanelSnapshot>,
+        save_mode: PanelSaveMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self, String> {
         snapshot.validate()?;
         let mut panel = Self {
             snapshot: snapshot.clone(),
+            save_mode,
             documents: HashMap::new(),
             tables: HashMap::new(),
             drawings: HashMap::new(),
@@ -569,10 +593,34 @@ impl NativePanel {
 
     pub(crate) fn has_unsaved_edits(&self, cx: &App) -> bool {
         self.documents.values().any(|document| {
+            let state = document.state.read(cx);
             document.unsaved
-                || document.state.read(cx).value().as_ref()
-                    != display_bytes(&document.snapshot.contents, document.format)
+                || state.has_marked_text()
+                || !value_matches_bytes(
+                    state.value().as_ref(),
+                    &document.snapshot.contents,
+                    document.format,
+                )
         })
+    }
+
+    pub(crate) fn clean_document_revisions(&self, cx: &App) -> Vec<(u64, u64)> {
+        self.documents
+            .iter()
+            .filter_map(|(&id, document)| {
+                let state = document.state.read(cx);
+                let synced = document.live
+                    && !document.read_only
+                    && !document.pending_rebase
+                    && !state.has_marked_text()
+                    && value_matches_bytes(
+                        state.value().as_ref(),
+                        &document.snapshot.contents,
+                        document.format,
+                    );
+                synced.then_some((id, document.snapshot.revision))
+            })
+            .collect()
     }
 
     pub(crate) fn writable_documents(&self) -> Vec<(u64, String)> {
@@ -843,6 +891,7 @@ impl NativePanel {
             && document.snapshot.revision == revision
             && !document.pending_rebase
         {
+            document.saved_contents = (document.snapshot.contents.clone(), document.format);
             document.unsaved = false;
         }
         cx.notify();
@@ -890,6 +939,17 @@ pub(in crate::plugin_panel) fn display_bytes(bytes: &[u8], format: EditorFormat)
     match format {
         EditorFormat::Utf8 => String::from_utf8(bytes.to_vec()).expect("validated UTF-8 editor"),
         EditorFormat::Binary => editing::hex_encode(bytes),
+    }
+}
+
+pub(in crate::plugin_panel) fn value_matches_bytes(
+    value: &str,
+    bytes: &[u8],
+    format: EditorFormat,
+) -> bool {
+    match format {
+        EditorFormat::Utf8 => value.as_bytes() == bytes,
+        EditorFormat::Binary => editing::hex_decode(value).is_ok_and(|decoded| decoded == bytes),
     }
 }
 

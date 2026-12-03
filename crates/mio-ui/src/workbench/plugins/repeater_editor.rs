@@ -7,7 +7,7 @@ use mio_core::{
     protocol::{ChannelIdentity, PROTOCOL_MAJOR},
 };
 
-use crate::plugin_panel::{NativePanel, PanelEvent};
+use crate::plugin_panel::{NativePanel, PanelEvent, PanelSaveMode};
 
 use super::*;
 
@@ -331,8 +331,15 @@ impl Workbench {
             );
             return false;
         }
+        let is_suite = info.tab_id.is_none() && context_owner.is_none();
+        let save_mode = if is_suite {
+            PanelSaveMode::PluginManaged
+        } else {
+            PanelSaveMode::HostCommit
+        };
         let panel = cx.new(|cx| {
-            NativePanel::new(snapshot, window, cx).expect("same immutable snapshot was validated")
+            NativePanel::new_with_mode(snapshot, save_mode, window, cx)
+                .expect("same immutable snapshot was validated")
         });
         let subscription =
             cx.subscribe_in(&panel, window, move |this, _, event, _, cx| match event {
@@ -364,7 +371,6 @@ impl Workbench {
                 PanelEvent::Error(error) => this.fail(error.clone(), cx),
             });
         let status = "已加载 · native worker 未受 OS 沙箱限制".into();
-        let is_suite = info.tab_id.is_none() && context_owner.is_none();
         self.extensions.instances.push(Instance {
             info,
             panel,
@@ -621,7 +627,7 @@ impl Workbench {
                 continue;
             }
             let panel = cx.new(|cx| {
-                NativePanel::new(snapshot, window, cx)
+                NativePanel::new_with_mode(snapshot, PanelSaveMode::PluginManaged, window, cx)
                     .expect("same immutable snapshot was validated")
             });
             panel.update(cx, |panel, cx| panel.set_enabled(false, cx));

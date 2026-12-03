@@ -187,6 +187,7 @@ pub(in crate::workbench) enum Operation {
         tab_id: TabId,
         revision: u64,
         mutation: Box<WorkspaceMutation>,
+        saved_revisions: Vec<(u64, u64)>,
     },
     Reorder,
     OpenContext {

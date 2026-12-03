@@ -42,10 +42,13 @@ impl NativePanel {
                     .state
                     .update(cx, |state, cx| {
                         state.marked_text_range(window, cx).is_some()
-                            || state.value().as_ref()
-                                != display_bytes(&document.snapshot.contents, document.format)
+                            || !value_matches_bytes(
+                                state.value().as_ref(),
+                                &document.snapshot.contents,
+                                document.format,
+                            )
                     })
-                .then_some(*id)
+                    .then_some(*id)
             })
             .collect();
         let mut rebased = Vec::new();
@@ -90,6 +93,21 @@ impl NativePanel {
                             document.format = format;
                             document.snapshot = initial_snapshot(editor);
                             document.pending_rebase = false;
+                            match self.save_mode {
+                                PanelSaveMode::PluginManaged => {
+                                    document.saved_contents = (editor.contents.clone(), format);
+                                    document.unsaved = false;
+                                }
+                                PanelSaveMode::HostCommit => {
+                                    if !document.unsaved {
+                                        document.saved_contents = (editor.contents.clone(), format);
+                                    } else {
+                                        document.unsaved = document.snapshot.contents
+                                            != document.saved_contents.0
+                                            || document.format != document.saved_contents.1;
+                                    }
+                                }
+                            }
                         } else if retain && editor.revision >= document.snapshot.revision {
                             if unharvested {
                                 // Marked text and partial Hex stay native until a safe capture.
@@ -144,6 +162,7 @@ impl NativePanel {
                                 label: node.accessibility_label.clone(),
                                 state,
                                 snapshot: initial_snapshot(editor),
+                                saved_contents: (editor.contents.clone(), format),
                                 format,
                                 read_only: editor.read_only,
                                 live: true,
@@ -274,6 +293,20 @@ impl NativePanel {
         self.tables.retain(|id, _| ids.contains(id));
         self.drawings.retain(|id, _| ids.contains(id));
         self.geometry.retain(|id, _| ids.contains(id));
+        if self.save_mode == PanelSaveMode::PluginManaged {
+            for (id, document) in &mut self.documents {
+                if !document.live
+                    && !pending_input.contains(id)
+                    && editor_bases.iter().any(|base| {
+                        base.document_id == document.snapshot.document_id
+                            && base.revision == document.snapshot.revision
+                            && base.contents == document.snapshot.contents
+                    })
+                {
+                    document.unsaved = false;
+                }
+            }
+        }
         self.documents
             .retain(|_, document| document.live || document.unsaved);
         if self
