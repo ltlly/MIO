@@ -349,6 +349,8 @@ impl Workbench {
             quitting: false,
             update_status: mio_core::UpdateStatus::Idle,
             last_available_update: None,
+            ready_update: None,
+            apply_update_on_exit: false,
             #[cfg(not(test))]
             startup_update_checked: false,
             _subscriptions: vec![

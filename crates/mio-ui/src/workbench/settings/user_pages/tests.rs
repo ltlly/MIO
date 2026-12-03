@@ -1215,4 +1215,72 @@ fn software_update_settings_check_install_and_top_badge_flow(cx: &mut TestAppCon
         retry_cmds.as_slice(),
         [Command::InstallUpdate { info }] if info == &available
     ));
+
+    // When download+verify completes (ReadyToInstall auto_restart=true) and quit is subsequently
+    // interrupted/cancelled (e.g. by an unsaved prompt), the UI must retain ReadyToInstall
+    // without clearing the cached update or forcing a fresh download.
+    fixture
+        .events
+        .try_send(Event::UpdateStatus(
+            mio_core::UpdateStatus::ReadyToInstall {
+                info: available.clone(),
+                auto_restart: true,
+            },
+        ))
+        .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let view = fixture.view.read(cx);
+        assert_eq!(view.ready_update.as_ref(), Some(&available));
+        assert!(view.apply_update_on_exit);
+    });
+
+    // Simulate user cancelling quit from an exit confirmation prompt.
+    fixture.view.update(cx, |view, cx| {
+        view.reject_quit(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let view = fixture.view.read(cx);
+        assert!(!view.apply_update_on_exit);
+        assert_eq!(view.ready_update.as_ref(), Some(&available));
+        assert_eq!(
+            view.update_status,
+            mio_core::UpdateStatus::ReadyToInstall {
+                info: available.clone(),
+                auto_restart: false,
+            }
+        );
+    });
+    cx.update_window(settings, |_, window, cx| {
+        window.render_frame(cx);
+        let status_el = window.find("settings-user-update-status");
+        let status_label = status_el.label().unwrap_or("");
+        assert!(
+            status_label.contains("无需重新下载"),
+            "cancelled update exit must show cached ready status: {status_label}"
+        );
+        let install_btn = window.find("settings-user-install-update");
+        assert!(install_btn.visible());
+        assert_ne!(install_btn.disabled(), Some(true));
+        window.click("settings-user-install-update", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let resume_cmds = drain(&mut fixture.commands);
+    assert!(matches!(
+        resume_cmds.as_slice(),
+        [Command::InstallUpdate { info }] if info == &available
+    ));
+    cx.read(|cx| {
+        assert!(
+            matches!(
+                fixture.view.read(cx).update_status,
+                mio_core::UpdateStatus::Verifying { .. }
+            ),
+            "re-triggering cached ReadyToInstall must enter Verifying rather than Downloading 0%"
+        );
+    });
 }

@@ -1,8 +1,9 @@
 use std::{
     cmp::Ordering,
     fs,
-    io::{BufWriter, Seek as _, SeekFrom, Write as _},
+    io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 
@@ -21,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub const DEFAULT_RELEASES_API_URL: &str =
     "https://api.github.com/repos/ltlly/MIO/releases/latest";
 pub const ENV_UPDATE_API_URL: &str = "MIO_UPDATE_API_URL";
+pub const ENV_UPDATE_CACHE_DIR: &str = "MIO_UPDATE_CACHE_DIR";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
@@ -65,6 +67,11 @@ pub enum UpdateStatus {
     },
     Installing {
         version: String,
+    },
+    ReadyToInstall {
+        info: UpdateInfo,
+        #[serde(default)]
+        auto_restart: bool,
     },
     RestartRequired {
         version: String,
@@ -1252,6 +1259,288 @@ pub fn parse_release_response(
     }))
 }
 
+/// Resolves the local update cache directory without mutating the user's home directory
+/// when running in an isolated test runtime (`user_preferences_path == None`).
+pub fn resolve_update_cache_dir(user_preferences_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os(ENV_UPDATE_CACHE_DIR).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(custom));
+    }
+    user_preferences_path
+        .and_then(Path::parent)
+        .map(|dir| dir.join("updates"))
+}
+
+fn sanitized_cache_filename(asset_name: &str, expected_sha256: &str) -> Result<String> {
+    let digest = expected_sha256.trim().to_ascii_lowercase();
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "更新包 SHA-256 校验和格式无效"
+    );
+    let base = Path::new(asset_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let safe_name: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    ensure!(
+        !safe_name.is_empty() && safe_name != "." && safe_name != "..",
+        "更新包文件名无效"
+    );
+    Ok(format!("{digest}-{safe_name}"))
+}
+
+fn sha256_file_hex(path: &Path, max_bytes: usize) -> Result<(String, u64)> {
+    let meta = fs::symlink_metadata(path).context("读取缓存更新包元数据失败")?;
+    ensure!(
+        meta.file_type().is_file() && !meta.file_type().is_symlink(),
+        "缓存更新包不是普通文件"
+    );
+    let size = meta.len();
+    ensure!(
+        size <= max_bytes as u64,
+        "缓存更新包体积超过安全上限"
+    );
+    let mut file = fs::File::open(path).context("打开缓存更新包失败")?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).context("读取缓存更新包失败")?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        ensure!(total <= max_bytes as u64, "缓存更新包体积超过安全上限");
+        hasher.update(&buf[..n]);
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+fn find_verified_cached_archive(
+    cache_dir: &Path,
+    asset_name: &str,
+    expected_sha256: &str,
+) -> Option<(PathBuf, u64)> {
+    let filename = sanitized_cache_filename(asset_name, expected_sha256).ok()?;
+    let path = cache_dir.join(filename);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    match sha256_file_hex(&path, ASSET_MAX_BYTES) {
+        Ok((actual, size)) if actual.eq_ignore_ascii_case(expected_sha256) => Some((path, size)),
+        _ => {
+            let _ = fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+fn store_verified_cached_archive(
+    cache_dir: &Path,
+    asset_name: &str,
+    expected_sha256: &str,
+    src_path: &Path,
+) -> Result<PathBuf> {
+    let filename = sanitized_cache_filename(asset_name, expected_sha256)?;
+    fs::create_dir_all(cache_dir).context("创建更新缓存目录失败")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700));
+    }
+    let dst_path = cache_dir.join(&filename);
+    let mut temp = tempfile::Builder::new()
+        .prefix(".tmp-mio-update-")
+        .tempfile_in(cache_dir)
+        .context("创建更新缓存临时文件失败")?;
+    {
+        let mut src = fs::File::open(src_path).context("打开已下载更新包失败")?;
+        std::io::copy(&mut src, temp.as_file_mut()).context("写入更新缓存文件失败")?;
+        temp.as_file_mut().sync_all().context("刷新更新缓存文件失败")?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600));
+    }
+    temp.persist(&dst_path)
+        .map_err(|err| anyhow!("保存更新缓存文件失败：{}", err.error))?;
+    if let Ok(entries) = fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let entry_name = entry.file_name();
+            let name = entry_name.to_string_lossy();
+            if name == filename || name.starts_with(".tmp-mio-update-") {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    Ok(dst_path)
+}
+
+fn clear_cached_updates(cache_dir: &Path) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(".tmp-mio-update-") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn copy_file_to_temp(path: &Path) -> Result<NamedTempFile> {
+    let mut temp = NamedTempFile::new().context("无法创建更新临时副本")?;
+    let mut src = fs::File::open(path).context("无法读取缓存更新包")?;
+    std::io::copy(&mut src, temp.as_file_mut()).context("复制缓存更新包失败")?;
+    temp.as_file_mut().flush()?;
+    temp.as_file_mut().seek(SeekFrom::Start(0))?;
+    Ok(temp)
+}
+
+#[derive(Clone, Debug)]
+struct PreparedUpdate {
+    version: String,
+    asset_name: String,
+    sha256_hex: String,
+    staging_dir: PathBuf,
+    platform: PlatformPreparedUpdate,
+}
+
+#[derive(Clone, Debug)]
+enum PlatformPreparedUpdate {
+    #[cfg(target_os = "macos")]
+    MacOs {
+        src: PathBuf,
+        dst: PathBuf,
+        relaunch: PathBuf,
+        use_open: &'static str,
+    },
+    #[cfg(target_os = "linux")]
+    Linux {
+        new_bin: PathBuf,
+        current_exe: PathBuf,
+    },
+    #[cfg(target_os = "windows")]
+    Windows {
+        new_exe: PathBuf,
+        current_exe: PathBuf,
+    },
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    Unsupported,
+}
+
+impl PreparedUpdate {
+    fn matches_info(&self, info: &UpdateInfo) -> bool {
+        if self.version != info.latest_version || self.asset_name != info.asset_name {
+            return false;
+        }
+        match info.asset_sha256.as_deref() {
+            Some(expected) => self.sha256_hex.eq_ignore_ascii_case(expected),
+            None => true,
+        }
+    }
+
+    fn payload_exists(&self) -> bool {
+        if !self.staging_dir.is_dir() {
+            return false;
+        }
+        match &self.platform {
+            #[cfg(target_os = "macos")]
+            PlatformPreparedUpdate::MacOs { src, .. } => src.exists(),
+            #[cfg(target_os = "linux")]
+            PlatformPreparedUpdate::Linux { new_bin, .. } => new_bin.is_file(),
+            #[cfg(target_os = "windows")]
+            PlatformPreparedUpdate::Windows { new_exe, .. } => new_exe.is_file(),
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            PlatformPreparedUpdate::Unsupported => false,
+        }
+    }
+}
+
+static PREPARED_UPDATE: OnceLock<Mutex<Option<PreparedUpdate>>> = OnceLock::new();
+
+fn prepared_update_slot() -> &'static Mutex<Option<PreparedUpdate>> {
+    PREPARED_UPDATE.get_or_init(|| Mutex::new(None))
+}
+
+fn store_prepared_update(next: PreparedUpdate) {
+    let mut guard = prepared_update_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(prev) = guard.replace(next) {
+        let _ = fs::remove_dir_all(&prev.staging_dir);
+    }
+}
+
+/// Clears any staged update directory held in memory.
+pub fn clear_prepared_update() {
+    let mut guard = prepared_update_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(prev) = guard.take() {
+        let _ = fs::remove_dir_all(&prev.staging_dir);
+    }
+}
+
+/// Returns `true` when `info` already has an extracted, verified staged update ready to apply on exit.
+pub fn has_prepared_update(info: &UpdateInfo) -> bool {
+    let guard = prepared_update_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .as_ref()
+        .is_some_and(|prepared| prepared.matches_info(info) && prepared.payload_exists())
+}
+
+/// Verifies that the staged update matching `info` is still present and ready to apply.
+pub fn verify_prepared_update(info: &UpdateInfo) -> Result<()> {
+    ensure!(
+        has_prepared_update(info),
+        "已暂存的更新包已被外部清理，请重新点击安装（缓存安装包会自动复用）"
+    );
+    Ok(())
+}
+
+/// Applies the staged update for `info` and schedules relaunch; intended to be called once exit is committed.
+pub fn apply_prepared_update(info: &UpdateInfo) -> Result<bool> {
+    let prepared = {
+        let mut guard = prepared_update_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
+            Some(p) if p.matches_info(info) && p.payload_exists() => guard.take().unwrap(),
+            _ => bail!("已暂存的更新包不可用，请重试安装"),
+        }
+    };
+    apply_prepared_update_inner(prepared)
+}
+
 /// Queries the GitHub Releases API (or `api_url`) and reports update status.
 pub async fn check_for_updates(
     api_url: &str,
@@ -1266,6 +1555,18 @@ pub async fn check_for_updates_with_route(
     api_url: &str,
     current_version: &str,
     fallback_route: UpstreamRoute,
+    cancel: &CancellationToken,
+) -> UpdateStatus {
+    check_for_updates_with_route_and_cache(api_url, current_version, fallback_route, None, cancel)
+        .await
+}
+
+/// Queries the GitHub Releases API using `fallback_route` and detects already-cached verified packages in `cache_dir`.
+pub async fn check_for_updates_with_route_and_cache(
+    api_url: &str,
+    current_version: &str,
+    fallback_route: UpstreamRoute,
+    cache_dir: Option<&Path>,
     cancel: &CancellationToken,
 ) -> UpdateStatus {
     let suffixes = current_platform_asset_suffixes();
@@ -1294,22 +1595,54 @@ pub async fn check_for_updates_with_route(
         Ok(status) => status,
         Err(err) => return UpdateStatus::Error(err.to_string()),
     };
-    if let UpdateStatus::Available(ref mut info) = status
-        && let Some(sums_url) = info.checksums_url.clone()
-        && let Ok(sums_bytes) = http_get_bytes(
-            &sums_url,
-            "text/plain, */*",
-            Duration::from_secs(15),
-            API_MAX_BYTES,
-            &mut route_ctx,
-            cancel,
-        )
-        .await
-    {
-        let sums_text = String::from_utf8_lossy(&sums_bytes);
-        info.asset_sha256 = parse_sha256_sums(&sums_text, &info.asset_name);
+    match status {
+        UpdateStatus::UpToDate { .. } => {
+            clear_prepared_update();
+            if let Some(dir) = cache_dir.map(Path::to_path_buf) {
+                let _ = tokio::task::spawn_blocking(move || clear_cached_updates(&dir)).await;
+            }
+            status
+        }
+        UpdateStatus::Available(ref mut info) => {
+            if let Some(sums_url) = info.checksums_url.clone()
+                && let Ok(sums_bytes) = http_get_bytes(
+                    &sums_url,
+                    "text/plain, */*",
+                    Duration::from_secs(15),
+                    API_MAX_BYTES,
+                    &mut route_ctx,
+                    cancel,
+                )
+                .await
+            {
+                let sums_text = String::from_utf8_lossy(&sums_bytes);
+                info.asset_sha256 = parse_sha256_sums(&sums_text, &info.asset_name);
+            }
+            let already_ready = if has_prepared_update(info) {
+                true
+            } else if let (Some(dir), Some(expected)) =
+                (cache_dir.map(Path::to_path_buf), info.asset_sha256.clone())
+            {
+                let asset_name = info.asset_name.clone();
+                tokio::task::spawn_blocking(move || {
+                    find_verified_cached_archive(&dir, &asset_name, &expected).is_some()
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            if already_ready {
+                UpdateStatus::ReadyToInstall {
+                    info: info.clone(),
+                    auto_restart: false,
+                }
+            } else {
+                status
+            }
+        }
+        _ => status,
     }
-    status
 }
 
 /// Verifies `archive_bytes` against either cached hash or downloaded `SHA256SUMS.txt`.
@@ -1323,9 +1656,8 @@ pub async fn verify_archive_checksum(
     verify_digest_with_route(info, &actual, &mut route_ctx, cancel).await
 }
 
-async fn verify_digest_with_route(
+async fn resolve_expected_sha256_with_route(
     info: &UpdateInfo,
-    actual_sha256: &str,
     route_ctx: &mut UpdateRouteContext,
     cancel: &CancellationToken,
 ) -> Result<String> {
@@ -1349,11 +1681,202 @@ async fn verify_digest_with_route(
     } else {
         bail!("Release 缺少 SHA256SUMS.txt 校验文件，已拒绝安装未校验的更新包");
     };
+    let normalized = expected.trim().to_ascii_lowercase();
+    ensure!(
+        normalized.len() == 64 && normalized.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Release 校验和格式无效"
+    );
+    Ok(normalized)
+}
+
+async fn verify_digest_with_route(
+    info: &UpdateInfo,
+    actual_sha256: &str,
+    route_ctx: &mut UpdateRouteContext,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let expected = resolve_expected_sha256_with_route(info, route_ctx, cancel).await?;
     ensure!(
         actual_sha256.eq_ignore_ascii_case(&expected),
         "安装包 SHA-256 校验失败：期望 {expected}，实际 {actual_sha256}"
     );
     Ok(actual_sha256.to_owned())
+}
+
+struct VerifiedUpdateArchive {
+    file: NamedTempFile,
+    sha256_hex: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    from_cache: bool,
+}
+
+async fn download_or_load_cached_archive_with_route<F>(
+    info: &UpdateInfo,
+    route_ctx: &mut UpdateRouteContext,
+    cache_dir: Option<&Path>,
+    mut on_status: F,
+    cancel: &CancellationToken,
+) -> Result<VerifiedUpdateArchive>
+where
+    F: FnMut(UpdateStatus) + Send,
+{
+    let version = info.latest_version.clone();
+    let expected_sha256 = resolve_expected_sha256_with_route(info, route_ctx, cancel).await?;
+
+    if let Some(dir) = cache_dir {
+        let dir_owned = dir.to_path_buf();
+        let asset_name = info.asset_name.clone();
+        let expected_owned = expected_sha256.clone();
+        on_status(UpdateStatus::Verifying {
+            version: version.clone(),
+        });
+        let cached = tokio::task::spawn_blocking(move || -> Result<Option<NamedTempFile>> {
+            let Some((cached_path, _)) =
+                find_verified_cached_archive(&dir_owned, &asset_name, &expected_owned)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(copy_file_to_temp(&cached_path)?))
+        })
+        .await
+        .map_err(|e| anyhow!("校验本地缓存更新包任务异常中止：{e}"))??;
+        if let Some(file) = cached {
+            return Ok(VerifiedUpdateArchive {
+                file,
+                sha256_hex: expected_sha256,
+                from_cache: true,
+            });
+        }
+    }
+
+    let hint_total = (info.asset_size > 0).then_some(info.asset_size);
+    on_status(UpdateStatus::Downloading {
+        version: version.clone(),
+        received_bytes: 0,
+        total_bytes: hint_total,
+        attempt: 1,
+        max_attempts: DownloadRetryPolicy::DEFAULT.max_attempts,
+    });
+
+    let downloaded = http_download_to_temp_file(
+        &info.asset_url,
+        "application/octet-stream, */*",
+        Duration::from_secs(300),
+        ASSET_MAX_BYTES,
+        hint_total,
+        route_ctx,
+        |received_bytes, total_bytes, attempt, max_attempts| {
+            on_status(UpdateStatus::Downloading {
+                version: version.clone(),
+                received_bytes,
+                total_bytes,
+                attempt,
+                max_attempts,
+            });
+        },
+        cancel,
+    )
+    .await?;
+
+    on_status(UpdateStatus::Downloading {
+        version: version.clone(),
+        received_bytes: downloaded.received_bytes,
+        total_bytes: Some(downloaded.received_bytes),
+        attempt: 1,
+        max_attempts: DownloadRetryPolicy::DEFAULT.max_attempts,
+    });
+    on_status(UpdateStatus::Verifying {
+        version: version.clone(),
+    });
+
+    ensure!(
+        downloaded.sha256_hex.eq_ignore_ascii_case(&expected_sha256),
+        "安装包 SHA-256 校验失败：期望 {expected_sha256}，实际 {}",
+        downloaded.sha256_hex
+    );
+
+    if let Some(dir) = cache_dir {
+        let dir_owned = dir.to_path_buf();
+        let asset_name = info.asset_name.clone();
+        let expected_owned = expected_sha256.clone();
+        let src_path = downloaded.file.path().to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store_verified_cached_archive(&dir_owned, &asset_name, &expected_owned, &src_path);
+        })
+        .await;
+    }
+
+    Ok(VerifiedUpdateArchive {
+        file: downloaded.file,
+        sha256_hex: expected_sha256,
+        from_cache: false,
+    })
+}
+
+/// Downloads (or reuses verified local cache), verifies SHA-256, extracts and validates the
+/// update bundle, and stages it so the UI can safely prompt for unsaved changes before applying.
+pub async fn download_and_prepare_update_with_route_and_cache<F>(
+    info: &UpdateInfo,
+    fallback_route: UpstreamRoute,
+    cache_dir: Option<&Path>,
+    mut on_status: F,
+    cancel: &CancellationToken,
+) -> UpdateStatus
+where
+    F: FnMut(UpdateStatus) + Send,
+{
+    let mut resolved_info = info.clone();
+    let version = resolved_info.latest_version.clone();
+    let mut route_ctx = UpdateRouteContext::new(fallback_route);
+
+    let expected_sha256 = match resolve_expected_sha256_with_route(&resolved_info, &mut route_ctx, cancel).await {
+        Ok(hash) => hash,
+        Err(err) => return UpdateStatus::Error(err.to_string()),
+    };
+    resolved_info.asset_sha256 = Some(expected_sha256.clone());
+
+    if has_prepared_update(&resolved_info) {
+        return UpdateStatus::ReadyToInstall {
+            info: resolved_info,
+            auto_restart: true,
+        };
+    }
+
+    let archive = match download_or_load_cached_archive_with_route(
+        &resolved_info,
+        &mut route_ctx,
+        cache_dir,
+        &mut on_status,
+        cancel,
+    )
+    .await
+    {
+        Ok(asset) => asset,
+        Err(err) => return UpdateStatus::Error(err.to_string()),
+    };
+
+    on_status(UpdateStatus::Installing {
+        version: version.clone(),
+    });
+
+    let info_for_stage = resolved_info.clone();
+    let prepare_result = tokio::task::spawn_blocking(move || {
+        prepare_staged_update_from_file(archive.file, &info_for_stage, &archive.sha256_hex)
+    })
+    .await
+    .map_err(|e| anyhow!("暂存更新任务异常中止：{e}"))
+    .and_then(|res| res);
+
+    match prepare_result {
+        Ok(prepared) => {
+            store_prepared_update(prepared);
+            UpdateStatus::ReadyToInstall {
+                info: resolved_info,
+                auto_restart: true,
+            }
+        }
+        Err(err) => UpdateStatus::Error(err.to_string()),
+    }
 }
 
 /// Downloads, verifies SHA-256, extracts, swaps, and schedules relaunch.
@@ -1378,75 +1901,30 @@ pub async fn download_and_install_update_with_route<F>(
 where
     F: FnMut(UpdateStatus) + Send,
 {
-    let version = info.latest_version.clone();
-    let hint_total = (info.asset_size > 0).then_some(info.asset_size);
-    on_status(UpdateStatus::Downloading {
-        version: version.clone(),
-        received_bytes: 0,
-        total_bytes: hint_total,
-        attempt: 1,
-        max_attempts: DownloadRetryPolicy::DEFAULT.max_attempts,
-    });
-
-    let mut route_ctx = UpdateRouteContext::new(fallback_route);
-    let downloaded = match http_download_to_temp_file(
-        &info.asset_url,
-        "application/octet-stream, */*",
-        Duration::from_secs(300),
-        ASSET_MAX_BYTES,
-        hint_total,
-        &mut route_ctx,
-        |received_bytes, total_bytes, attempt, max_attempts| {
-            on_status(UpdateStatus::Downloading {
-                version: version.clone(),
-                received_bytes,
-                total_bytes,
-                attempt,
-                max_attempts,
-            });
-        },
+    let prepared_status = download_and_prepare_update_with_route_and_cache(
+        info,
+        fallback_route,
+        None,
+        &mut on_status,
         cancel,
     )
-    .await
-    {
-        Ok(asset) => asset,
-        Err(err) => return UpdateStatus::Error(err.to_string()),
-    };
-
-    on_status(UpdateStatus::Downloading {
-        version: version.clone(),
-        received_bytes: downloaded.received_bytes,
-        total_bytes: Some(downloaded.received_bytes),
-        attempt: 1,
-        max_attempts: DownloadRetryPolicy::DEFAULT.max_attempts,
-    });
-    on_status(UpdateStatus::Verifying {
-        version: version.clone(),
-    });
-
-    if let Err(err) =
-        verify_digest_with_route(info, &downloaded.sha256_hex, &mut route_ctx, cancel).await
-    {
-        return UpdateStatus::Error(err.to_string());
-    }
-
-    on_status(UpdateStatus::Installing {
-        version: version.clone(),
-    });
-
-    let archive = downloaded.file;
-    let install_result =
-        tokio::task::spawn_blocking(move || install_archive_and_relaunch_from_file(archive))
-            .await
-            .map_err(|e| anyhow!("安装更新任务异常中止：{e}"))
-            .and_then(|res| res);
-
-    match install_result {
-        Ok(relaunched) => UpdateStatus::RestartRequired {
-            version,
-            relaunched,
-        },
-        Err(err) => UpdateStatus::Error(err.to_string()),
+    .await;
+    match prepared_status {
+        UpdateStatus::ReadyToInstall { info, .. } => {
+            let version = info.latest_version.clone();
+            let apply_result = tokio::task::spawn_blocking(move || apply_prepared_update(&info))
+                .await
+                .map_err(|e| anyhow!("安装更新任务异常中止：{e}"))
+                .and_then(|res| res);
+            match apply_result {
+                Ok(relaunched) => UpdateStatus::RestartRequired {
+                    version,
+                    relaunched,
+                },
+                Err(err) => UpdateStatus::Error(err.to_string()),
+            }
+        }
+        other => other,
     }
 }
 
@@ -1559,15 +2037,18 @@ where
 }
 
 #[cfg(target_os = "macos")]
-fn install_archive_and_relaunch_from_file(archive: NamedTempFile) -> Result<bool> {
+fn prepare_staged_update_from_file(
+    archive: NamedTempFile,
+    info: &UpdateInfo,
+    sha256_hex: &str,
+) -> Result<PreparedUpdate> {
     let current_exe = std::env::current_exe().context("无法定位当前可执行文件路径")?;
-    let staging = tempfile::Builder::new()
+    let staging_dir = tempfile::Builder::new()
         .prefix("mio-update-")
         .tempdir()
-        .context("无法创建更新临时目录")?
-        .keep();
-    let zip_path = staging.join("update.zip");
-    let extract_dir = staging.join("extracted");
+        .context("无法创建更新临时目录")?;
+    let zip_path = staging_dir.path().join("update.zip");
+    let extract_dir = staging_dir.path().join("extracted");
     fs::create_dir_all(&extract_dir)?;
     stage_archive_file(archive, &zip_path)?;
 
@@ -1578,11 +2059,15 @@ fn install_archive_and_relaunch_from_file(archive: NamedTempFile) -> Result<bool
         .status()
         .context("无法执行 /usr/bin/ditto 解压更新包")?;
     ensure!(status.success(), "/usr/bin/ditto 解压失败：{status}");
+    let _ = fs::remove_file(&zip_path);
 
     let new_app = find_named_entry_recursive(&extract_dir, "MIO.app", true)
         .context("更新包中缺少 MIO.app")?;
     let new_exe = new_app.join("Contents/MacOS/mio");
-    ensure!(new_exe.is_file(), "更新包中的 MIO.app 缺少可执行文件 Contents/MacOS/mio");
+    ensure!(
+        new_exe.is_file(),
+        "更新包中的 MIO.app 缺少可执行文件 Contents/MacOS/mio"
+    );
 
     let verify_sig = std::process::Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict"])
@@ -1600,6 +2085,36 @@ fn install_archive_and_relaunch_from_file(archive: NamedTempFile) -> Result<bool
     } else {
         (new_exe, current_exe.clone(), current_exe, "0")
     };
+    let parent = dst.parent().context("无法确定更新目标所在目录")?;
+    let probe = tempfile::NamedTempFile::new_in(parent)
+        .context("更新目标目录不可写，无法安装更新（请检查权限或应用位置）")?;
+    drop(probe);
+
+    let kept_staging = staging_dir.keep();
+    Ok(PreparedUpdate {
+        version: info.latest_version.clone(),
+        asset_name: info.asset_name.clone(),
+        sha256_hex: sha256_hex.to_owned(),
+        staging_dir: kept_staging,
+        platform: PlatformPreparedUpdate::MacOs {
+            src,
+            dst,
+            relaunch,
+            use_open,
+        },
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn apply_prepared_update_inner(prepared: PreparedUpdate) -> Result<bool> {
+    let PlatformPreparedUpdate::MacOs {
+        src,
+        dst,
+        relaunch,
+        use_open,
+    } = prepared.platform;
+    let staging = prepared.staging_dir;
+    ensure!(src.exists(), "暂存的更新包已被移除，请重试安装");
     let parent = dst.parent().context("无法确定更新目标所在目录")?;
     let probe = tempfile::NamedTempFile::new_in(parent)
         .context("更新目标目录不可写，无法安装更新（请检查权限或应用位置）")?;
@@ -1680,15 +2195,19 @@ rm -rf "$bak" "$stage"
 }
 
 #[cfg(target_os = "linux")]
-fn install_archive_and_relaunch_from_file(archive: NamedTempFile) -> Result<bool> {
+fn prepare_staged_update_from_file(
+    archive: NamedTempFile,
+    info: &UpdateInfo,
+    sha256_hex: &str,
+) -> Result<PreparedUpdate> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let current_exe = std::env::current_exe().context("无法定位当前可执行文件路径")?;
-    let staging = tempfile::Builder::new()
+    let staging_dir = tempfile::Builder::new()
         .prefix("mio-update-")
         .tempdir()
         .context("无法创建更新临时目录")?;
-    let extract_dir = staging.path().join("extracted");
+    let extract_dir = staging_dir.path().join("extracted");
     fs::create_dir_all(&extract_dir)?;
 
     let status = std::process::Command::new("tar")
@@ -1712,6 +2231,35 @@ fn install_archive_and_relaunch_from_file(archive: NamedTempFile) -> Result<bool
     fs::set_permissions(&new_bin, perms)?;
 
     let parent = current_exe.parent().context("无法确定可执行文件目录")?;
+    let probe = tempfile::NamedTempFile::new_in(parent)
+        .context("安装目录不可写，无法安装更新（请确认安装目录具有写权限）")?;
+    drop(probe);
+
+    let kept_staging = staging_dir.keep();
+    Ok(PreparedUpdate {
+        version: info.latest_version.clone(),
+        asset_name: info.asset_name.clone(),
+        sha256_hex: sha256_hex.to_owned(),
+        staging_dir: kept_staging,
+        platform: PlatformPreparedUpdate::Linux {
+            new_bin,
+            current_exe,
+        },
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn apply_prepared_update_inner(prepared: PreparedUpdate) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let PlatformPreparedUpdate::Linux {
+        new_bin,
+        current_exe,
+    } = prepared.platform;
+    let staging_dir = prepared.staging_dir;
+    ensure!(new_bin.is_file(), "暂存的更新二进制已被移除，请重试安装");
+
+    let parent = current_exe.parent().context("无法确定可执行文件目录")?;
     let staged_new = parent.join(".mio-update-new");
     remove_path_if_exists(&staged_new)?;
 
@@ -1720,7 +2268,7 @@ fn install_archive_and_relaunch_from_file(archive: NamedTempFile) -> Result<bool
     dst_perms.set_mode(0o755);
     fs::set_permissions(&staged_new, dst_perms)?;
 
-    swap_path_with_rollback(&staged_new, &current_exe, |installed| {
+    let swap_res = swap_path_with_rollback(&staged_new, &current_exe, |installed| {
         std::process::Command::new(installed)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1728,24 +2276,29 @@ fn install_archive_and_relaunch_from_file(archive: NamedTempFile) -> Result<bool
             .spawn()
             .context("无法重启更新后的 MIO 进程")?;
         Ok(())
-    })?;
+    });
+    let _ = fs::remove_dir_all(&staging_dir);
+    swap_res?;
     Ok(true)
 }
 
 #[cfg(target_os = "windows")]
-fn install_archive_and_relaunch_from_file(archive: NamedTempFile) -> Result<bool> {
+fn prepare_staged_update_from_file(
+    archive: NamedTempFile,
+    info: &UpdateInfo,
+    sha256_hex: &str,
+) -> Result<PreparedUpdate> {
     let current_exe = std::env::current_exe().context("无法定位当前可执行文件路径")?;
-    let staging = tempfile::Builder::new()
+    let staging_dir = tempfile::Builder::new()
         .prefix("mio-update-")
         .tempdir()
-        .context("无法创建更新临时目录")?
-        .keep();
-    let zip_path = staging.join("update.zip");
-    let extract_dir = staging.join("extracted");
+        .context("无法创建更新临时目录")?;
+    let zip_path = staging_dir.path().join("update.zip");
+    let extract_dir = staging_dir.path().join("extracted");
     fs::create_dir_all(&extract_dir)?;
     stage_archive_file(archive, &zip_path)?;
 
-    let expand_script = staging.join("expand.ps1");
+    let expand_script = staging_dir.path().join("expand.ps1");
     fs::write(
         &expand_script,
         "param([string]$Zip, [string]$Dest)\nExpand-Archive -LiteralPath $Zip -DestinationPath $Dest -Force\n",
@@ -1766,8 +2319,36 @@ fn install_archive_and_relaunch_from_file(archive: NamedTempFile) -> Result<bool
         .status()
         .context("无法调用 PowerShell 解压更新包")?;
     ensure!(status.success(), "PowerShell 解压失败：{status}");
+    let _ = fs::remove_file(&zip_path);
+
     let new_exe = find_named_entry_recursive(&extract_dir, "mio.exe", false)
         .context("更新包中缺少 mio.exe")?;
+    let parent = current_exe.parent().context("无法确定更新目标所在目录")?;
+    let probe = tempfile::NamedTempFile::new_in(parent)
+        .context("更新目标目录不可写，无法安装更新（请检查权限或应用位置）")?;
+    drop(probe);
+
+    let kept_staging = staging_dir.keep();
+    Ok(PreparedUpdate {
+        version: info.latest_version.clone(),
+        asset_name: info.asset_name.clone(),
+        sha256_hex: sha256_hex.to_owned(),
+        staging_dir: kept_staging,
+        platform: PlatformPreparedUpdate::Windows {
+            new_exe,
+            current_exe,
+        },
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn apply_prepared_update_inner(prepared: PreparedUpdate) -> Result<bool> {
+    let PlatformPreparedUpdate::Windows {
+        new_exe,
+        current_exe,
+    } = prepared.platform;
+    let staging = prepared.staging_dir;
+    ensure!(new_exe.is_file(), "暂存的更新可执行文件已被移除，请重试安装");
     let parent = current_exe.parent().context("无法确定更新目标所在目录")?;
     let bak = parent.join(format!("mio.exe.update-backup-{}", std::process::id()));
     let ps_script = staging.join("apply-update.ps1");
@@ -1841,7 +2422,16 @@ try {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn install_archive_and_relaunch_from_file(_archive: NamedTempFile) -> Result<bool> {
+fn prepare_staged_update_from_file(
+    _archive: NamedTempFile,
+    _info: &UpdateInfo,
+    _sha256_hex: &str,
+) -> Result<PreparedUpdate> {
+    bail!("当前操作系统暂不支持自动安装更新")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn apply_prepared_update_inner(_prepared: PreparedUpdate) -> Result<bool> {
     bail!("当前操作系统暂不支持自动安装更新")
 }
 
@@ -2296,5 +2886,191 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"new-binary-v3");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn updater_reuses_verified_cached_archive_without_redownloading_and_recovers_corrupt_cache() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let suffixes = current_platform_asset_suffixes();
+        if suffixes.is_empty() {
+            return;
+        }
+        let asset_name = format!("MIO-v9.9.9-{}", suffixes[0]);
+        let payload = b"synthetic-verified-update-archive-payload-v9.9.9".to_vec();
+        let expected_sha = sha256_hex(&payload);
+        let sums_body = format!("{expected_sha}  {asset_name}\n");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release_json = serde_json::json!({
+            "tag_name": "v9.9.9",
+            "body": "Synthetic release",
+            "html_url": format!("http://{addr}/releases/v9.9.9"),
+            "draft": false,
+            "assets": [
+                {
+                    "name": asset_name,
+                    "browser_download_url": format!("http://{addr}/download/{asset_name}"),
+                    "size": payload.len()
+                },
+                {
+                    "name": CHECKSUMS_ASSET_NAME,
+                    "browser_download_url": format!("http://{addr}/download/{CHECKSUMS_ASSET_NAME}"),
+                    "size": sums_body.len()
+                }
+            ]
+        })
+        .to_string();
+
+        let download_hits = Arc::new(AtomicUsize::new(0));
+        let download_hits_srv = Arc::clone(&download_hits);
+        let server_payload = payload.clone();
+        let server_sums = sums_body.clone();
+        let server_release = release_json.clone();
+        let asset_path = format!("/download/{asset_name}");
+        let sums_path = format!("/download/{CHECKSUMS_ASSET_NAME}");
+        let stop = CancellationToken::new();
+        let stop_srv = stop.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_srv.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut sock, _)) = accepted else { break };
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let target = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let (content_type, body): (&str, &[u8]) = if target == "/release" {
+                            ("application/json", server_release.as_bytes())
+                        } else if target == sums_path {
+                            ("text/plain", server_sums.as_bytes())
+                        } else if target == asset_path {
+                            download_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            ("application/octet-stream", &server_payload)
+                        } else {
+                            ("text/plain", b"not found")
+                        };
+                        let status = if target == "/release" || target == sums_path || target == asset_path {
+                            "200 OK"
+                        } else {
+                            "404 Not Found"
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        let _ = sock.flush().await;
+                    }
+                }
+            }
+        });
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let api_url = format!("http://{addr}/release");
+
+        // 1. Initial check finds Available (not yet cached).
+        let first_check = check_for_updates_with_route_and_cache(
+            &api_url,
+            "0.3.14",
+            UpstreamRoute::Direct,
+            Some(cache_dir.path()),
+            &cancel,
+        )
+        .await;
+        let UpdateStatus::Available(info) = first_check else {
+            panic!("expected Available before caching, got {first_check:?}");
+        };
+        assert_eq!(info.asset_sha256.as_deref(), Some(expected_sha.as_str()));
+
+        // 2. First download fetches from server once and populates verified cache.
+        let mut route_ctx = UpdateRouteContext::new(UpstreamRoute::Direct);
+        let first_dl = download_or_load_cached_archive_with_route(
+            &info,
+            &mut route_ctx,
+            Some(cache_dir.path()),
+            |_| {},
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(!first_dl.from_cache);
+        assert_eq!(download_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(first_dl.file.path()).unwrap(), payload);
+
+        // 3. Re-checking updates after an interrupted exit reports ReadyToInstall without downloading.
+        let second_check = check_for_updates_with_route_and_cache(
+            &api_url,
+            "0.3.14",
+            UpstreamRoute::Direct,
+            Some(cache_dir.path()),
+            &cancel,
+        )
+        .await;
+        assert!(
+            matches!(
+                second_check,
+                UpdateStatus::ReadyToInstall {
+                    info: ref ready_info,
+                    auto_restart: false,
+                } if ready_info == &info
+            ),
+            "re-checking updates with verified cache must return ReadyToInstall(auto_restart=false), got {second_check:?}"
+        );
+
+        // 4. Retrying install hits verified local cache with zero network downloads.
+        let mut saw_downloading = false;
+        let second_dl = download_or_load_cached_archive_with_route(
+            &info,
+            &mut route_ctx,
+            Some(cache_dir.path()),
+            |status| {
+                if matches!(status, UpdateStatus::Downloading { .. }) {
+                    saw_downloading = true;
+                }
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(second_dl.from_cache);
+        assert!(!saw_downloading, "cache hit must not emit Downloading");
+        assert_eq!(
+            download_hits.load(Ordering::SeqCst),
+            1,
+            "cache hit must not hit the download server again"
+        );
+        assert_eq!(fs::read(second_dl.file.path()).unwrap(), payload);
+
+        // 5. Corrupting the cached file invalidates it and safely re-downloads.
+        let cached_name = sanitized_cache_filename(&info.asset_name, &expected_sha).unwrap();
+        fs::write(cache_dir.path().join(&cached_name), b"corrupted-bytes").unwrap();
+        let third_dl = download_or_load_cached_archive_with_route(
+            &info,
+            &mut route_ctx,
+            Some(cache_dir.path()),
+            |_| {},
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(!third_dl.from_cache);
+        assert_eq!(download_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(fs::read(third_dl.file.path()).unwrap(), payload);
+
+        stop.cancel();
+        server.await.unwrap();
     }
 }

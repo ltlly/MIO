@@ -262,6 +262,10 @@ impl Workbench {
                 match &status {
                     mio_core::UpdateStatus::Available(info) => {
                         self.last_available_update = Some(info.clone());
+                        if self.ready_update.as_ref() != Some(info) {
+                            self.ready_update = None;
+                            self.apply_update_on_exit = false;
+                        }
                         self.status = format!(
                             "发现新版本 v{}（可在设置 > Suite > Updates 中下载安装）",
                             info.latest_version
@@ -269,34 +273,38 @@ impl Workbench {
                     }
                     mio_core::UpdateStatus::UpToDate { current_version } => {
                         self.last_available_update = None;
+                        self.ready_update = None;
+                        self.apply_update_on_exit = false;
                         self.status = format!("当前已是最新版本 v{current_version}");
+                    }
+                    mio_core::UpdateStatus::ReadyToInstall { info, auto_restart } => {
+                        let version = info.latest_version.clone();
+                        self.last_available_update = Some(info.clone());
+                        self.ready_update = Some(info.clone());
+                        if *auto_restart {
+                            self.apply_update_on_exit = true;
+                            self.status = format!("v{version} 已准备就绪，正在退出并安装更新…");
+                            self.update_status = status;
+                            cx.notify();
+                            self.request_update_restart(cx);
+                            return ControlFlow::Continue(());
+                        }
+                        self.apply_update_on_exit = false;
+                        self.status = format!(
+                            "v{version} 更新包已下载并校验完成（无需重新下载，可在设置 > Suite > Updates 中直接安装并重启）"
+                        );
                     }
                     mio_core::UpdateStatus::RestartRequired {
                         version,
                         relaunched: true,
                     } => {
                         self.last_available_update = None;
+                        self.ready_update = None;
+                        self.apply_update_on_exit = false;
                         self.status = format!("v{version} 安装完成，正在重启…");
                         self.update_status = status;
                         cx.notify();
-                        #[cfg(not(test))]
-                        {
-                            let owner = cx.weak_entity();
-                            cx.defer(move |cx| {
-                                let should_quit = owner
-                                    .update(cx, |view, _| !view.shutdown_requested)
-                                    .unwrap_or(true);
-                                if should_quit {
-                                    if let Some(native) =
-                                        cx.try_global::<crate::native_terminate::NativeTerminate>()
-                                    {
-                                        native.request();
-                                    } else {
-                                        cx.quit();
-                                    }
-                                }
-                            });
-                        }
+                        self.request_update_restart(cx);
                         return ControlFlow::Continue(());
                     }
                     mio_core::UpdateStatus::RestartRequired {
@@ -304,9 +312,12 @@ impl Workbench {
                         relaunched: false,
                     } => {
                         self.last_available_update = None;
+                        self.ready_update = None;
+                        self.apply_update_on_exit = false;
                         self.status = format!("v{version} 已就绪，请重启 MIO 完成更新");
                     }
                     mio_core::UpdateStatus::Error(err) => {
+                        self.apply_update_on_exit = false;
                         self.status = format!("检查或安装更新失败：{err}");
                     }
                     _ => {}

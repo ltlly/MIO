@@ -100,9 +100,48 @@ impl Workbench {
             || (self.quit_attempt == attempt && !cx.global::<NativeTerminate>().rejected())
     }
 
+    pub(in crate::workbench) fn request_update_restart(&self, cx: &mut Context<Self>) {
+        #[cfg(not(test))]
+        {
+            let owner = cx.weak_entity();
+            cx.defer(move |cx| {
+                let should_quit = owner
+                    .update(cx, |view, _| !view.shutdown_requested)
+                    .unwrap_or(true);
+                if should_quit {
+                    if let Some(native) =
+                        cx.try_global::<crate::native_terminate::NativeTerminate>()
+                    {
+                        native.request();
+                    } else {
+                        cx.quit();
+                    }
+                }
+            });
+        }
+        #[cfg(test)]
+        {
+            let _ = cx;
+        }
+    }
+
     pub(in crate::workbench) fn reject_quit(&mut self, cx: &App) {
         self.quit_attempt = None;
         self.quitting = false;
+        if self.apply_update_on_exit {
+            self.apply_update_on_exit = false;
+            if let Some(info) = self.ready_update.clone() {
+                self.last_available_update = Some(info.clone());
+                self.status = format!(
+                    "已取消退出，v{} 更新包已缓存就绪；处理未保存更改后可直接点击“立即安装并重启”完成更新",
+                    info.latest_version
+                );
+                self.update_status = mio_core::UpdateStatus::ReadyToInstall {
+                    info,
+                    auto_restart: false,
+                };
+            }
+        }
         cx.global::<NativeTerminate>().reject();
     }
 
@@ -216,8 +255,38 @@ impl Workbench {
         {
             return false;
         }
+        let pending_update = if self.apply_update_on_exit {
+            self.ready_update.clone()
+        } else {
+            None
+        };
+        #[cfg(not(test))]
+        if let Some(info) = pending_update.as_ref()
+            && let Err(err) = mio_core::updater::verify_prepared_update(info)
+        {
+            self.apply_update_on_exit = false;
+            self.ready_update = None;
+            self.update_status = mio_core::UpdateStatus::Error(err.to_string());
+            self.fail(format!("安装更新失败：{err}"), cx);
+            self.reject_quit(cx);
+            cx.notify();
+            return false;
+        }
         if cx.global::<NativeTerminate>().permit_exit().is_err() {
             return false;
+        }
+        if let Some(info) = pending_update {
+            self.apply_update_on_exit = false;
+            self.ready_update = None;
+            self.update_status = mio_core::UpdateStatus::RestartRequired {
+                version: info.latest_version.clone(),
+                relaunched: true,
+            };
+            #[cfg(not(test))]
+            if let Err(err) = mio_core::updater::apply_prepared_update(&info) {
+                self.update_status = mio_core::UpdateStatus::Error(err.to_string());
+                self.fail(format!("安装更新失败：{err}"), cx);
+            }
         }
         self.quitting = true;
         #[cfg(all(not(target_os = "macos"), not(test)))]

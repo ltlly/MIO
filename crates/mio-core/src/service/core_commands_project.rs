@@ -388,6 +388,8 @@ impl State {
                         return Err(err);
                     }
                 };
+                let cache_dir =
+                    crate::updater::resolve_update_cache_dir(self.preferences.path());
                 let events = self.events.clone();
                 let cancel = self.cancel.child_token();
                 tokio::spawn(async move {
@@ -395,14 +397,20 @@ impl State {
                         let _ = events.send(Event::UpdateStatus(UpdateStatus::Checking)).await;
                     }
                     let api_url = crate::updater::resolved_api_url();
-                    let status = crate::updater::check_for_updates_with_route(
+                    let status = crate::updater::check_for_updates_with_route_and_cache(
                         &api_url,
                         crate::updater::CURRENT_VERSION,
                         fallback_route,
+                        cache_dir.as_deref(),
                         &cancel,
                     )
                     .await;
-                    if manual || matches!(status, UpdateStatus::Available(_)) {
+                    if manual
+                        || matches!(
+                            status,
+                            UpdateStatus::Available(_) | UpdateStatus::ReadyToInstall { .. }
+                        )
+                    {
                         let _ = events.send(Event::UpdateStatus(status)).await;
                     }
                 });
@@ -418,19 +426,23 @@ impl State {
                         return Err(err);
                     }
                 };
+                let cache_dir =
+                    crate::updater::resolve_update_cache_dir(self.preferences.path());
                 let events = self.events.clone();
                 let cancel = self.cancel.child_token();
                 tokio::spawn(async move {
                     let tx = events.clone();
-                    let terminal = crate::updater::download_and_install_update_with_route(
-                        &info,
-                        fallback_route,
-                        move |progress| {
-                            let _ = tx.try_send(Event::UpdateStatus(progress));
-                        },
-                        &cancel,
-                    )
-                    .await;
+                    let terminal =
+                        crate::updater::download_and_prepare_update_with_route_and_cache(
+                            &info,
+                            fallback_route,
+                            cache_dir.as_deref(),
+                            move |progress| {
+                                let _ = tx.try_send(Event::UpdateStatus(progress));
+                            },
+                            &cancel,
+                        )
+                        .await;
                     let _ = events.send(Event::UpdateStatus(terminal)).await;
                 });
             }

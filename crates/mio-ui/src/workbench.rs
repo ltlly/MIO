@@ -415,6 +415,8 @@ pub(crate) struct Workbench {
     pub(in crate::workbench) quitting: bool,
     pub(in crate::workbench) update_status: mio_core::UpdateStatus,
     pub(in crate::workbench) last_available_update: Option<mio_core::UpdateInfo>,
+    pub(in crate::workbench) ready_update: Option<mio_core::UpdateInfo>,
+    pub(in crate::workbench) apply_update_on_exit: bool,
     #[cfg(not(test))]
     pub(in crate::workbench) startup_update_checked: bool,
     pub(in crate::workbench) _subscriptions: Vec<Subscription>,

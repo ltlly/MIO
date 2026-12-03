@@ -548,13 +548,31 @@ impl Settings {
         self.user_pages.local_error = None;
         let version = info.latest_version.clone();
         let _ = self.owner.update(cx, |view, cx| {
-            view.update_status = mio_core::UpdateStatus::Downloading {
-                version,
-                received_bytes: 0,
-                total_bytes: (info.asset_size > 0).then_some(info.asset_size),
-                attempt: 1,
-                max_attempts: 4,
-            };
+            if view.ready_update.as_ref() == Some(&info)
+                && mio_core::updater::has_prepared_update(&info)
+            {
+                view.last_available_update = Some(info.clone());
+                view.apply_update_on_exit = true;
+                view.status = format!("v{version} 已准备就绪，正在退出并安装更新…");
+                view.update_status = mio_core::UpdateStatus::ReadyToInstall {
+                    info,
+                    auto_restart: true,
+                };
+                cx.notify();
+                view.request_update_restart(cx);
+                return;
+            }
+            if matches!(view.update_status, mio_core::UpdateStatus::ReadyToInstall { .. }) {
+                view.update_status = mio_core::UpdateStatus::Verifying { version };
+            } else {
+                view.update_status = mio_core::UpdateStatus::Downloading {
+                    version,
+                    received_bytes: 0,
+                    total_bytes: (info.asset_size > 0).then_some(info.asset_size),
+                    attempt: 1,
+                    max_attempts: 4,
+                };
+            }
             view.enqueue(mio_core::Command::InstallUpdate { info }, cx);
             cx.notify();
         });

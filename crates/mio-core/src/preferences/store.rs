@@ -49,6 +49,10 @@ fn read_file_stamp(path: &Path) -> Option<PreferencesFileStamp> {
 }
 
 impl PreferencesStore {
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub(crate) fn is_isolated(&self) -> bool {
         self.path.is_none()
     }

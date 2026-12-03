@@ -233,11 +233,18 @@ impl Workbench {
         dark: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let latest = match &self.update_status {
-            mio_core::UpdateStatus::Available(info) => info.latest_version.clone(),
+        let (latest, ready_cached) = match &self.update_status {
+            mio_core::UpdateStatus::Available(info) => (info.latest_version.clone(), false),
+            mio_core::UpdateStatus::ReadyToInstall { info, .. } => {
+                (info.latest_version.clone(), true)
+            }
             _ => return None,
         };
-        let label = format!("更新 v{latest}");
+        let label = if ready_cached {
+            format!("安装 v{latest}")
+        } else {
+            format!("更新 v{latest}")
+        };
         Some(
             Button::new("suiteUpdateBadge")
                 .ghost()

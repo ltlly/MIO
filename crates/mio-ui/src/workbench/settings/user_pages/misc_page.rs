@@ -1230,6 +1230,16 @@ impl Settings {
             mio_core::UpdateStatus::Installing { version } => {
                 format!("正在安装 v{version} 并准备重启…")
             }
+            mio_core::UpdateStatus::ReadyToInstall { info, auto_restart } => {
+                if *auto_restart {
+                    format!("v{} 已准备就绪，正在退出并安装更新…", info.latest_version)
+                } else {
+                    format!(
+                        "v{} 更新包已下载并校验完成（{}，无需重新下载）",
+                        info.latest_version, info.asset_name
+                    )
+                }
+            }
             mio_core::UpdateStatus::RestartRequired {
                 version,
                 relaunched,
@@ -1243,7 +1253,11 @@ impl Settings {
             mio_core::UpdateStatus::Error(err) => format!("更新失败：{err}"),
         };
         let available_update = match &self.state.update_status {
-            mio_core::UpdateStatus::Available(info) => Some(info.clone()),
+            mio_core::UpdateStatus::Available(info) => Some((info.clone(), false)),
+            mio_core::UpdateStatus::ReadyToInstall {
+                info,
+                auto_restart: false,
+            } => Some((info.clone(), true)),
             _ => None,
         };
         let retry_update = match &self.state.update_status {
@@ -1267,7 +1281,7 @@ impl Settings {
                 Some((100.0, "正在校验安装包 SHA-256…".into()))
             }
             mio_core::UpdateStatus::Installing { .. } => {
-                Some((100.0, "正在安装新版本…".into()))
+                Some((100.0, "正在准备安装新版本…".into()))
             }
             _ => None,
         };
@@ -1277,6 +1291,10 @@ impl Settings {
                 | mio_core::UpdateStatus::Downloading { .. }
                 | mio_core::UpdateStatus::Verifying { .. }
                 | mio_core::UpdateStatus::Installing { .. }
+                | mio_core::UpdateStatus::ReadyToInstall {
+                    auto_restart: true,
+                    ..
+                }
         );
         let weak_auto_upd = cx.weak_entity();
         let auto_check_cb = settings_checkbox(
@@ -1402,8 +1420,17 @@ impl Settings {
                                     this.check_for_updates(cx);
                                 })),
                             )
-                            .when_some(available_update, |row, info| {
-                                let label = format!("立即下载并更新 (v{})", info.latest_version);
+                            .when_some(available_update, |row, (info, ready_cached)| {
+                                let label = if ready_cached {
+                                    format!("立即安装并重启 (v{})", info.latest_version)
+                                } else {
+                                    format!("立即下载并更新 (v{})", info.latest_version)
+                                };
+                                let tip = if ready_cached {
+                                    "使用已缓存并校验通过的安装包直接安装并重启，无需重新下载"
+                                } else {
+                                    "下载最新安装包、校验 SHA-256 并自动替换重启"
+                                };
                                 row.child(
                                     button("settings-user-install-update", label)
                                         .primary()
@@ -1411,7 +1438,7 @@ impl Settings {
                                         .h(theme::scaled_px(24.).max(px(24.)))
                                         .px(px(12.))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .tooltip("下载最新安装包、校验 SHA-256 并自动替换重启")
+                                        .tooltip(tip)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.install_available_update(info.clone(), cx);
                                         })),
