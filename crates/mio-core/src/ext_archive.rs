@@ -1,5 +1,7 @@
-//! External project archive detection and direct streaming import.
+//! External project and session archive detection and direct streaming import.
 
+pub(crate) mod chlz;
+mod chlz_zip;
 pub(crate) mod direct_import;
 pub(crate) mod import;
 
@@ -8,19 +10,33 @@ pub(crate) use direct_import::MAX_REPEATER_TITLE_UNITS;
 pub(crate) const HEADER_SIZE: u64 = 72;
 pub(crate) const MAGIC: [u8; 4] = [0x66, 0x85, 0x82, 0x80];
 
-/// Returns `true` when `path` is a regular file beginning with the 4-byte external archive magic.
-pub fn is_external_archive_file(path: &std::path::Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalArchiveKind {
+    BinaryProject,
+    ChlzSession,
+}
+
+/// Detects whether `path` is a supported external archive (binary project archive or `.chlz` ZIP session archive).
+pub(crate) fn detect_external_archive_kind(path: &std::path::Path) -> Option<ExternalArchiveKind> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
-        return false;
+        return None;
     }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
+    let mut file = std::fs::File::open(path).ok()?;
     let mut header = [0u8; 4];
-    std::io::Read::read_exact(&mut file, &mut header).is_ok() && header == MAGIC
+    std::io::Read::read_exact(&mut file, &mut header).ok()?;
+    if header == MAGIC {
+        return Some(ExternalArchiveKind::BinaryProject);
+    }
+    if header == chlz_zip::ZIP_LOCAL_MAGIC && chlz_zip::is_chlz_zip_file(path) {
+        return Some(ExternalArchiveKind::ChlzSession);
+    }
+    None
+}
+
+/// Returns `true` when `path` is a regular file matching a supported external archive format.
+pub fn is_external_archive_file(path: &std::path::Path) -> bool {
+    detect_external_archive_kind(path).is_some()
 }
 
 #[cfg(test)]

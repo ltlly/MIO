@@ -17,7 +17,7 @@ impl Workbench {
             .gap(px(12.))
             .p(px(16.))
             .child(div().text_size(theme::scaled_px(18.)).child("外部归档项目导入"))
-            .child("仅导入 Proxy 历史抓包与 Repeater 标签和历史记录，源 外部归档文件保持只读。");
+            .child("仅导入 Proxy 历史抓包与 Repeater 标签和历史记录（支持外部归档项目及 .chlz 会话归档），源文件保持只读。");
 
         content = self.append_ext_import_job_section(content, cx);
         content = self.append_ext_import_outcome_section(content, busy, cx);

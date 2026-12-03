@@ -1,13 +1,26 @@
-use crate::{ExtCategory, ExtCategoryCoverage, ExtCollectionReport, ExtImportReport};
+use crate::{
+    ExtCategory, ExtCategoryCoverage, ExtCollectionReport, ExtImportReport,
+    ext_archive::chlz::{CHLZ_HTTP_HISTORY_PATH, CHLZ_SCHEMA_FLOOR, CHLZ_SCHEMA_REVISION},
+};
 
 use super::project_config::EMBEDDED_CONFIG_PREFIX;
 
-const HTTP_HISTORY_PATHS: [&str; 2] = ["root.f1.f0", "root.f1.f1"];
+const HTTP_HISTORY_PATHS: [&str; 3] = ["root.f1.f0", "root.f1.f1", CHLZ_HTTP_HISTORY_PATH];
 const WEBSOCKET_HISTORY_PATHS: [&str; 2] = ["root.f1.f2", "root.f1.f3"];
 const REPEATER_TAB_PATH: &str = "root.f2.f1";
 const REPEATER_GROUP_PATH: &str = "root.f2.f4";
 const MAPPED_HTTP_FIELDS_228: [&str; 2] = ["f15", "f18"];
 const MAPPED_HTTP_FIELDS_229: [&str; 8] = ["f2", "f11", "f13", "f15", "f17", "f18", "f20", "f27"];
+const MAPPED_HTTP_FIELDS_CHLZ: [&str; 8] = [
+    "method",
+    "url",
+    "headers",
+    "body",
+    "status",
+    "time",
+    "remote_ip",
+    "notes",
+];
 const MAPPED_WEBSOCKET_FIELDS: [&str; 9] =
     ["f1", "f2", "f3", "f4", "f5", "f6", "f11", "f13", "f27"];
 const RESERVED_GAP_HINTS: [&str; 3] = [
@@ -132,21 +145,40 @@ fn finish(coverage: &mut ExtCategoryCoverage, mapped_fields: &[&str]) {
 pub(crate) fn category_coverage(report: &ExtImportReport) -> Vec<ExtCategoryCoverage> {
     let is_228 = (report.schema_floor, report.schema_revision) == (228, 228);
     let is_229 = (report.schema_floor, report.schema_revision) == (229, 229);
+    let is_chlz = (report.schema_floor, report.schema_revision)
+        == (CHLZ_SCHEMA_FLOOR, CHLZ_SCHEMA_REVISION);
     let mut coverage = ExtCategory::ALL.map(|category| {
         let paths = match category {
-            ExtCategory::ProxyHttpHistory => HTTP_HISTORY_PATHS
-                .iter()
-                .map(|path| (*path).to_owned())
-                .collect(),
-            ExtCategory::ProxyWebSocketHistory => WEBSOCKET_HISTORY_PATHS
-                .iter()
-                .map(|path| (*path).to_owned())
-                .collect(),
+            ExtCategory::ProxyHttpHistory => {
+                if is_chlz {
+                    vec![CHLZ_HTTP_HISTORY_PATH.to_owned()]
+                } else {
+                    vec!["root.f1.f0".into(), "root.f1.f1".into()]
+                }
+            }
+            ExtCategory::ProxyWebSocketHistory => {
+                if is_chlz {
+                    Vec::new()
+                } else {
+                    WEBSOCKET_HISTORY_PATHS
+                        .iter()
+                        .map(|path| (*path).to_owned())
+                        .collect()
+                }
+            }
             ExtCategory::RepeaterWorkspaceAndHistory => {
-                vec![REPEATER_TAB_PATH.to_owned(), REPEATER_GROUP_PATH.to_owned()]
+                if is_chlz {
+                    Vec::new()
+                } else {
+                    vec![REPEATER_TAB_PATH.to_owned(), REPEATER_GROUP_PATH.to_owned()]
+                }
             }
             ExtCategory::EmbeddedProjectConfig => {
-                vec!["root.f4.f0".into(), "root.f4.f2.f1".into()]
+                if is_chlz {
+                    Vec::new()
+                } else {
+                    vec!["root.f4.f0".into(), "root.f4.f2.f1".into()]
+                }
             }
             _ => Vec::new(),
         };
@@ -175,14 +207,18 @@ pub(crate) fn category_coverage(report: &ExtImportReport) -> Vec<ExtCategoryCove
         extend_collection(unmapped, collection);
     }
 
-    if is_228 {
+    if is_chlz {
+        finish(http, &MAPPED_HTTP_FIELDS_CHLZ);
+    } else if is_228 {
         finish(http, &MAPPED_HTTP_FIELDS_228);
         http.unmapped_fields = vec!["f16".into(), "f17".into(), "f19".into(), "f20".into()];
     } else {
         finish(http, &MAPPED_HTTP_FIELDS_229);
         http.unmapped_fields = vec!["f16".into(), "f19".into()];
     }
-    finish(websocket, &MAPPED_WEBSOCKET_FIELDS);
+    if !is_chlz {
+        finish(websocket, &MAPPED_WEBSOCKET_FIELDS);
+    }
     for gap in &report.gaps {
         if gap.contains("WebSocket") && !websocket.unmapped_reasons.contains(gap) {
             websocket.unmapped_reasons.push(gap.clone());
@@ -212,31 +248,35 @@ pub(crate) fn category_coverage(report: &ExtImportReport) -> Vec<ExtCategoryCove
             "notes".into(),
         ]
     };
-    site_map.unmapped_reasons.push(
-        "Site Map 由已验证 HTTP 请求源条目派生；原生 External 二进制站图树节点与被动问题未映射。"
-            .into(),
-    );
+    if !is_chlz {
+        site_map.unmapped_reasons.push(
+            "Site Map 由已验证 HTTP 请求源条目派生；原生 External 二进制站图树节点与被动问题未映射。"
+                .into(),
+        );
+    }
 
-    if report.repeater_active_tab.is_some() {
-        repeater.mapped_fields.push("active_tab".into());
-    } else if is_229 {
-        repeater
-            .unmapped_reasons
-            .push("root.f2.f0 活动标签未映射或越界".into());
+    if !is_chlz {
+        if report.repeater_active_tab.is_some() {
+            repeater.mapped_fields.push("active_tab".into());
+        } else if is_229 {
+            repeater
+                .unmapped_reasons
+                .push("root.f2.f0 活动标签未映射或越界".into());
+        }
+        if !is_229 {
+            repeater
+                .unmapped_reasons
+                .push("schema 228 分组与标题布局未验证".into());
+        }
+        finish(
+            repeater,
+            if is_229 {
+                &["f0", "f1", "f2", "f3", "f4", "f32", "f33"]
+            } else {
+                &["f2", "f4"]
+            },
+        );
     }
-    if !is_229 {
-        repeater
-            .unmapped_reasons
-            .push("schema 228 分组与标题布局未验证".into());
-    }
-    finish(
-        repeater,
-        if is_229 {
-            &["f0", "f1", "f2", "f3", "f4", "f32", "f33"]
-        } else {
-            &["f2", "f4"]
-        },
-    );
     for gap in &report.gaps {
         if (gap.starts_with("Repeater ") || gap.contains("Repeater 标签"))
             && !repeater.unmapped_reasons.contains(gap)
@@ -284,14 +324,16 @@ pub(crate) fn category_coverage(report: &ExtImportReport) -> Vec<ExtCategoryCove
             .unmapped_reasons
             .push("root.f4.f0 内嵌 JSON 配置槽位未发现；未猜测或改写其它未映射设置。".into());
     }
-    finish(
-        embedded,
-        if is_229 {
-            &["root.f4.f0", "root.f4.f2.f1"]
-        } else {
-            &["root.f4.f0"]
-        },
-    );
+    if !is_chlz {
+        finish(
+            embedded,
+            if is_229 {
+                &["root.f4.f0", "root.f4.f2.f1"]
+            } else {
+                &["root.f4.f0"]
+            },
+        );
+    }
 
     unmapped.unmapped_slots = unmapped
         .unmapped_slots

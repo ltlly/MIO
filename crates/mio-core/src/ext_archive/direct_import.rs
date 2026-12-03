@@ -70,6 +70,12 @@ pub(crate) fn inspect_report(
     progress: &mut dyn FnMut(ExtImportPhase, u64, Option<u64>),
 ) -> Result<ExtImportReport> {
     check_cancel(cancel)?;
+    if matches!(
+        crate::ext_archive::detect_external_archive_kind(path),
+        Some(crate::ext_archive::ExternalArchiveKind::ChlzSession)
+    ) {
+        return crate::ext_archive::chlz::inspect_chlz_report(path, cancel, progress);
+    }
     let mut src = ExtSource::open(path)?;
     let file_size = src.header.file_size;
     progress(ExtImportPhase::Snapshot, 0, Some(file_size));
@@ -191,6 +197,12 @@ pub(crate) fn stream_ext_file(
     on_event: &mut dyn FnMut(StreamExtEvent) -> Result<()>,
 ) -> Result<(ExtImportReport, Option<usize>)> {
     check_cancel(cancel)?;
+    if matches!(
+        crate::ext_archive::detect_external_archive_kind(path),
+        Some(crate::ext_archive::ExternalArchiveKind::ChlzSession)
+    ) {
+        return crate::ext_archive::chlz::stream_chlz_file(path, cancel, progress, on_event);
+    }
     let mut src = ExtSource::open(path)?;
     let file_size = src.header.file_size;
     let schema_floor = src.header.schema_floor;
