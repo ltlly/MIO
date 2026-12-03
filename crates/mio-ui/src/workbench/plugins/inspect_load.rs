@@ -35,25 +35,33 @@ impl Workbench {
         let Some(project) = self.project else { return };
         let operation_id = Uuid::new_v4();
         self.extensions.operations.insert(operation_id, operation);
-        let commands = self.commands.clone();
-        cx.spawn(async move |this, cx| {
-            let result = commands
-                .send(Command::Plugin {
-                    project,
-                    operation_id,
-                    action,
-                })
-                .await;
-            if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| {
-                    this.extensions.operations.remove(&operation_id);
-                    if this.project == Some(project) {
-                        this.fail(format!("插件控制无法提交：{error}"), cx);
+        let command = Command::Plugin {
+            project,
+            operation_id,
+            action,
+        };
+        match self.commands.try_send(command) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                let commands = self.commands.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = commands.send(command).await;
+                    if let Err(error) = result {
+                        let _ = this.update(cx, |this, cx| {
+                            this.extensions.operations.remove(&operation_id);
+                            if this.project == Some(project) {
+                                this.fail(format!("插件控制无法提交：{error}"), cx);
+                            }
+                        });
                     }
-                });
+                })
+                .detach();
             }
-        })
-        .detach();
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.extensions.operations.remove(&operation_id);
+                self.fail("插件控制无法提交：后台通道已关闭", cx);
+            }
+        }
     }
 
     pub(in crate::workbench) fn inspect_plugin(

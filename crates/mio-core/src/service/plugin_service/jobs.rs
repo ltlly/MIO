@@ -74,8 +74,24 @@ impl State {
                         retire(retired, retired_multiplexed, None, None, error),
                     );
                 } else if operation.report {
-                    self.plugin_result(operation.project, operation_id, Err(error))
+                    self.plugin_result(operation.project, operation_id, Err(error.clone()))
                         .await;
+                    if operation.auto_reload_triggered
+                        && !operation.cancel.is_cancelled()
+                        && operation.project == self.project
+                        && !self.quiesced
+                        && !self.plugins.stopping
+                        && let Some(id) = operation.instance
+                    {
+                        self.emit(Event::PluginDiagnostic {
+                            identity: ChannelIdentity {
+                                instance_id: id,
+                                project: operation.project,
+                            },
+                            message: format!("自动重载失败：{error}"),
+                        })
+                        .await;
+                    }
                 } else if let Some(plugin_id) = operation.autoload_plugin_id {
                     if !operation.cancel.is_cancelled()
                         && operation.project == self.project
@@ -140,7 +156,7 @@ impl State {
                 if self.plugins.stopping {
                     self.plugins.cleanup_error.get_or_insert(error.clone());
                 }
-                if !operation.report {
+                if !operation.report || operation.auto_reload_triggered {
                     self.error("plugin_cleanup", &error).await;
                 }
             }
@@ -166,6 +182,11 @@ impl State {
                         operation.report,
                         retire(vec![(candidate.instance, vec![])], vec![], None, None, message),
                     );
+                    if operation.auto_reload_triggered
+                        && let Some(op) = self.plugins.operations.get_mut(&operation_id)
+                    {
+                        op.auto_reload_triggered = true;
+                    }
                 } else {
                     self.activate_plugin(operation_id, *candidate, operation)
                         .await;
@@ -214,6 +235,11 @@ impl State {
                             "项目、来源插件或加载请求已改变；候选实例已回收".into(),
                         ),
                     );
+                    if operation.auto_reload_triggered
+                        && let Some(op) = self.plugins.operations.get_mut(&operation_id)
+                    {
+                        op.auto_reload_triggered = true;
+                    }
                 } else if let Some(id) = candidate.replace {
                     let (retired, retired_multiplexed) =
                         self.take_plugin_family(id, "插件已重载");
@@ -230,6 +256,11 @@ impl State {
                             "插件已重载".into(),
                         ),
                     );
+                    if operation.auto_reload_triggered
+                        && let Some(op) = self.plugins.operations.get_mut(&operation_id)
+                    {
+                        op.auto_reload_triggered = true;
+                    }
                 } else {
                     self.activate_plugin(operation_id, *candidate, operation)
                         .await;

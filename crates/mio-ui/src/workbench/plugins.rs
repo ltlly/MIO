@@ -172,7 +172,9 @@ pub(in crate::workbench) enum Operation {
         tab_id: TabId,
         draft: Draft,
     },
-    Disable,
+    Disable {
+        is_suite: bool,
+    },
     Event {
         instance: Uuid,
         node_id: u64,

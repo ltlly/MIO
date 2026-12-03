@@ -326,7 +326,7 @@ impl Workbench {
             self.fail(error, cx);
             self.plugin_control(
                 PluginAction::Disable { instance_id: id },
-                Operation::Disable,
+                Operation::Disable { is_suite: false },
                 cx,
             );
             return false;

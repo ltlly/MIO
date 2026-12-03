@@ -235,6 +235,7 @@ impl State {
                 is_suite_start: false,
                 replaces_existing: false,
                 autoload_plugin_id: None,
+                auto_reload_triggered: false,
                 binding: None,
                 multiplexed_cleanup_on_fail: None,
                 closing_panel: None,

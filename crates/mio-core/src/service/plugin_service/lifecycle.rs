@@ -279,6 +279,9 @@ impl State {
                 .start_reload_plugin(operation_id, instance_id, CancellationToken::new())
                 .is_ok()
             {
+                if let Some(op) = self.plugins.operations.get_mut(&operation_id) {
+                    op.auto_reload_triggered = true;
+                }
                 triggered.push(operation_id);
             }
         }

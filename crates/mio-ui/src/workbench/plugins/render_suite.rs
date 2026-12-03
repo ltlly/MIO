@@ -62,7 +62,12 @@ impl Workbench {
             .extensions
             .operations
             .values()
-            .any(|operation| matches!(operation, Operation::Reorder));
+            .any(|operation| {
+                matches!(
+                    operation,
+                    Operation::Reorder | Operation::Disable { is_suite: true }
+                )
+            });
         let busy = inspecting
             || moving
             || !self.backend_available()

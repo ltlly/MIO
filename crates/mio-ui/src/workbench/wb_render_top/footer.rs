@@ -248,6 +248,15 @@ impl Workbench {
                     reason.clone(),
                 ))
             }
+            Event::PluginOperation {
+                project,
+                result: Ok(mio_core::PluginOutcome::Reloaded { info, .. }),
+                ..
+            } if self.project == Some(*project) => Some((
+                FooterLogSeverity::Info,
+                format!("已热重载扩展：{}", info.manifest.id),
+                format!("{} · v{}", info.manifest.id, info.manifest.version),
+            )),
             Event::PluginAutoLoaded { project, info, .. }
                 if self.project == Some(*project) =>
             {

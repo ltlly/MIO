@@ -117,6 +117,7 @@ struct Operation {
     is_suite_start: bool,
     replaces_existing: bool,
     autoload_plugin_id: Option<String>,
+    auto_reload_triggered: bool,
     binding: Option<(TabId, u64, Option<u64>)>,
     multiplexed_cleanup_on_fail: Option<Uuid>,
     closing_panel: Option<(Uuid, u64)>,

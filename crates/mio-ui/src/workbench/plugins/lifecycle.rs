@@ -197,11 +197,14 @@ impl Workbench {
     }
 
     pub(in crate::workbench) fn disable_plugin(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let is_suite = self.extensions.instance(id).is_some_and(|inst| {
+            inst.info.tab_id.is_none() && inst.context_owner.is_none()
+        });
         self.invalidate_plugin_commits(Some(id), None, cx);
         self.retain_plugin(id, "已请求停用；编辑内容保留为只读，可复制。", cx);
         self.plugin_control(
             PluginAction::Disable { instance_id: id },
-            Operation::Disable,
+            Operation::Disable { is_suite },
             cx,
         );
     }

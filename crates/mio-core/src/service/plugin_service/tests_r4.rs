@@ -768,6 +768,20 @@ async fn reload_at_max_instances_succeeds_and_auto_reload_enforces_permission_su
         .await
         .unwrap_err();
     assert!(esc_err.contains("拒绝热重载提权"), "{esc_err}");
+    let mut saw_diag = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::PluginDiagnostic { identity, message } = ev
+            && identity.instance_id == third_id
+            && message.contains("自动重载失败")
+            && message.contains("拒绝热重载提权")
+        {
+            saw_diag = true;
+        }
+    }
+    assert!(
+        saw_diag,
+        "auto-reload failure must emit PluginDiagnostic so UI surfaces the error"
+    );
     assert!(state.plugins.instances.contains_key(&third_id));
     state.stop_plugins().await.unwrap();
 }

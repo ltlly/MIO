@@ -1115,3 +1115,262 @@ fn hook_policy_controls_dispatch_filter_and_display_metrics(cx: &mut TestAppCont
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn auto_reload_unsolicited_outcome_replaces_persisted_instance_and_disable_blocks_reenable(
+    cx: &mut TestAppContext,
+) {
+    let mut fixture = fixture(cx, vec![tab("1")], 64);
+    let plugins_dir = std::path::PathBuf::from("/tmp/mio-test-autoreload-sync");
+    let first_dir = plugins_dir.join("packages/lab.first");
+    let second_dir = plugins_dir.join("packages/lab.second");
+    let custom_filter = mio_core::PluginHookFilter {
+        scope_only: true,
+        ..Default::default()
+    };
+    fixture
+        .events
+        .try_send(Event::InstalledPlugins {
+            project: fixture.project,
+            plugins_dir: plugins_dir.clone(),
+            extensions_disabled: false,
+            plugins: vec![
+                mio_core::InstalledPluginInfo {
+                    id: "lab.first".into(),
+                    version: "0.1.0".into(),
+                    engine: "native".into(),
+                    directory: first_dir.clone(),
+                    entry: std::path::PathBuf::from("bin/first"),
+                    grants: vec![Permission::TrafficRead],
+                    contributions: vec!["suite_panel".into()],
+                    enabled: true,
+                    auto_reload: false,
+                    hook_filter: Default::default(),
+                },
+                mio_core::InstalledPluginInfo {
+                    id: "lab.second".into(),
+                    version: "0.1.0".into(),
+                    engine: "native".into(),
+                    directory: second_dir.clone(),
+                    entry: std::path::PathBuf::from("bin/second"),
+                    grants: vec![Permission::TrafficRead, Permission::TrafficModify],
+                    contributions: vec!["suite_panel".into(), "http_hook".into()],
+                    enabled: true,
+                    auto_reload: true,
+                    hook_filter: custom_filter.clone(),
+                },
+            ],
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let first_info = LoadedPlugin {
+        identity: ChannelIdentity {
+            instance_id: Uuid::new_v4(),
+            project: fixture.project,
+        },
+        directory: first_dir,
+        manifest: suite_manifest("lab.first", "native", &["suite_panel"]),
+        grants: vec![Permission::TrafficRead],
+        tab_id: None,
+    };
+    let second_old_info = LoadedPlugin {
+        identity: ChannelIdentity {
+            instance_id: Uuid::new_v4(),
+            project: fixture.project,
+        },
+        directory: second_dir.clone(),
+        manifest: suite_manifest("lab.second", "native", &["suite_panel", "http_hook"]),
+        grants: vec![Permission::TrafficRead, Permission::TrafficModify],
+        tab_id: None,
+    };
+    let first_id = first_info.identity.instance_id;
+    let old_id = second_old_info.identity.instance_id;
+    for (info, auto_reload, filter, order) in [
+        (first_info, false, Default::default(), vec![first_id]),
+        (
+            second_old_info.clone(),
+            true,
+            custom_filter.clone(),
+            vec![first_id, old_id],
+        ),
+    ] {
+        fixture
+            .events
+            .try_send(Event::PluginAutoLoaded {
+                project: fixture.project,
+                info,
+                panel: Arc::new(PanelSnapshot {
+                    revision: 1,
+                    title: "v1".into(),
+                    root: Some(Node::new(
+                        1,
+                        "状态",
+                        node::Kind::Text(mio_core::panel::Text {
+                            text: "v1".into(),
+                            tone: 0,
+                        }),
+                    )),
+                }),
+                auto_reload,
+                hook_filter: filter,
+                order,
+            })
+            .unwrap();
+    }
+    cx.run_until_parked();
+    drain(&mut fixture.commands);
+    cx.read(|cx| {
+        let view = fixture.view.read(cx);
+        assert!(view.extensions.instance(first_id).is_some_and(|i| i.live));
+        assert!(view.extensions.instance(old_id).is_some_and(|i| i.live));
+    });
+    // Select second plugin and simulate backend-initiated auto-reload with an unregistered op id.
+    fixture.view.update(cx, |view, _| {
+        view.extensions.selected = Some(old_id);
+    });
+    let mut second_new_info = second_old_info.clone();
+    second_new_info.identity.instance_id = Uuid::new_v4();
+    second_new_info.manifest.version = "0.2.0".into();
+    let new_id = second_new_info.identity.instance_id;
+    fixture
+        .events
+        .try_send(Event::PluginStopped {
+            identity: second_old_info.identity,
+            reason: "插件已重载".into(),
+        })
+        .unwrap();
+    fixture
+        .events
+        .try_send(Event::PluginOperation {
+            project: fixture.project,
+            operation_id: Uuid::new_v4(),
+            result: Ok(PluginOutcome::Reloaded {
+                old_instance: old_id,
+                info: second_new_info.clone(),
+                panel: Arc::new(PanelSnapshot {
+                    revision: 2,
+                    title: "v2".into(),
+                    root: Some(Node::new(
+                        1,
+                        "状态",
+                        node::Kind::Text(mio_core::panel::Text {
+                            text: "v2".into(),
+                            tone: 0,
+                        }),
+                    )),
+                }),
+            }),
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let view = fixture.view.read(cx);
+        assert!(
+            view.extensions.error_logs.is_empty(),
+            "auto-reload must not log errors: {:?}",
+            view.extensions.error_logs
+        );
+        assert!(
+            view.extensions.instance(old_id).is_none(),
+            "old persisted instance without edits must be replaced instead of stuck stopped"
+        );
+        let inst = view
+            .extensions
+            .instance(new_id)
+            .expect("auto-reloaded instance must be mounted");
+        assert!(inst.live);
+        assert!(inst.persisted);
+        assert_eq!(inst.hook_filter, custom_filter);
+        assert!(view.extensions.auto_reload.contains(&new_id));
+        assert!(!view.extensions.auto_reload.contains(&old_id));
+        assert_eq!(view.extensions.selected, Some(new_id));
+        let ordered_ids: Vec<&str> = view
+            .extensions
+            .instances
+            .iter()
+            .map(|i| i.info.manifest.id.as_str())
+            .collect();
+        assert_eq!(ordered_ids, vec!["lab.first", "lab.second"]);
+    });
+
+    // Reload button must remain visible/usable on the auto-reloaded instance.
+    cx.update_window(fixture.window, |_, window, cx| {
+        window.click("tool-extensions", cx);
+        window.render_frame(cx);
+        window.click("plugin-reload", cx);
+    })
+    .unwrap();
+    let manual_reload = drain(&mut fixture.commands).into_iter().find_map(|c| match c {
+        Command::Plugin {
+            operation_id,
+            action: PluginAction::Reload { instance_id },
+            ..
+        } if instance_id == new_id => Some(operation_id),
+        _ => None,
+    });
+    let manual_reload_op = manual_reload.expect("manual Reload must target the auto-reloaded instance");
+    // Complete manual reload back to a third id or fail/cancel before testing Disable.
+    fixture
+        .events
+        .try_send(Event::PluginOperation {
+            project: fixture.project,
+            operation_id: manual_reload_op,
+            result: Err("模拟取消".into()),
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Unchecking Loaded dispatches Disable synchronously and marks Extensions busy until Disabled.
+    let loaded_cb = SharedString::from(format!("plugin-loaded-{new_id}"));
+    cx.update_window(fixture.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(loaded_cb.clone(), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(loaded_cb.clone()).disabled(),
+            Some(true),
+            "Loaded checkbox must stay disabled while suite Disable is in flight"
+        );
+    })
+    .unwrap();
+    let disable_op = drain(&mut fixture.commands)
+        .into_iter()
+        .find_map(|c| match c {
+            Command::Plugin {
+                operation_id,
+                action: PluginAction::Disable { instance_id },
+                ..
+            } if instance_id == new_id => Some(operation_id),
+            _ => None,
+        })
+        .expect("Disable must be enqueued synchronously");
+    fixture
+        .events
+        .try_send(Event::PluginOperation {
+            project: fixture.project,
+            operation_id: disable_op,
+            result: Ok(PluginOutcome::Disabled {
+                identity: second_new_info.identity,
+            }),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(fixture.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(window.find(loaded_cb.clone()).disabled(), Some(true));
+        window.click(loaded_cb, cx);
+    })
+    .unwrap();
+    assert!(
+        drain(&mut fixture.commands).iter().any(|c| matches!(
+            c,
+            Command::Plugin {
+                action: PluginAction::EnableInstalled { plugin_id },
+                ..
+            } if plugin_id == "lab.second"
+        )),
+        "re-checking Loaded after Disabled must dispatch EnableInstalled"
+    );
+}

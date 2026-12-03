@@ -15,6 +15,15 @@ impl Workbench {
             return;
         }
         let Some(operation) = self.extensions.operations.remove(&id) else {
+            if let Ok(PluginOutcome::Reloaded {
+                old_instance,
+                info,
+                panel,
+            }) = result
+            {
+                self.apply_plugin_reloaded(old_instance, info, panel, true, window, cx);
+                cx.notify();
+            }
             return;
         };
         let result = match result {
@@ -260,7 +269,7 @@ impl Workbench {
                         .update(cx, |panel, cx| panel.set_enabled(view.live, cx));
                 }
             }
-            (Operation::Disable, PluginOutcome::Disabled { identity }) => {
+            (Operation::Disable { .. }, PluginOutcome::Disabled { identity }) => {
                 self.extensions
                     .push_log(format!("插件已停用：{}", identity.instance_id));
                 let is_persisted_suite = self.extensions.instance(identity.instance_id).is_some_and(
@@ -431,56 +440,7 @@ impl Workbench {
                     panel,
                 },
             ) if instance == old_instance => {
-                let was_auto_reload = self.extensions.auto_reload.remove(&old_instance);
-                let old_hook_filter = self
-                    .extensions
-                    .instance(old_instance)
-                    .map(|inst| inst.hook_filter.clone())
-                    .unwrap_or_default();
-                let old_hook_metrics = self
-                    .extensions
-                    .instance(old_instance)
-                    .map(|inst| inst.hook_metrics)
-                    .unwrap_or_default();
-                let was_persisted = self
-                    .extensions
-                    .instance(old_instance)
-                    .is_some_and(|inst| inst.persisted);
-                let old_has_edits = self
-                    .extensions
-                    .instance(old_instance)
-                    .is_some_and(|inst| inst.panel.read(cx).has_unsaved_edits(cx));
-                let new_id = info.identity.instance_id;
-                self.invalidate_plugin_commits(Some(old_instance), None, cx);
-                self.retain_plugin(old_instance, "已热重载；此旧实例的编辑内容保留供复制。", cx);
-                if was_persisted {
-                    if let Some(old) = self.extensions.instance_mut(old_instance) {
-                        old.persisted = false;
-                    }
-                    if !old_has_edits && self.extensions.plugins_dir.is_some() {
-                        self.extensions
-                            .instances
-                            .retain(|inst| inst.info.identity.instance_id != old_instance);
-                    }
-                }
-                self.extensions.push_log(format!(
-                    "已热重载插件：{} {}（{}）",
-                    info.manifest.id, info.manifest.version, new_id
-                ));
-                self.install_plugin(info, panel, None, window, cx);
-                if let Some(inst) = self.extensions.instance_mut(new_id) {
-                    inst.hook_filter = old_hook_filter;
-                    inst.hook_metrics = old_hook_metrics;
-                    if was_persisted {
-                        inst.persisted = true;
-                    }
-                }
-                self.extensions.hook_inputs_owner = None;
-                if was_auto_reload {
-                    self.extensions.auto_reload.insert(new_id);
-                } else {
-                    self.extensions.auto_reload.remove(&new_id);
-                }
+                self.apply_plugin_reloaded(old_instance, info, panel, false, window, cx);
             }
             (
                 Operation::EnableInstalled { placeholder_id },
@@ -679,5 +639,117 @@ impl Workbench {
             }
         }
         cx.notify();
+    }
+
+    fn apply_plugin_reloaded(
+        &mut self,
+        old_instance: Uuid,
+        info: LoadedPlugin,
+        panel: std::sync::Arc<mio_core::panel::PanelSnapshot>,
+        auto_triggered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_selected = self.extensions.selected;
+        let was_top_suite_tab = self.extensions.active_top_suite_tab == Some(old_instance);
+        let was_auto_reload = self.extensions.auto_reload.remove(&old_instance);
+        let old_hook_filter = self
+            .extensions
+            .instance(old_instance)
+            .map(|inst| inst.hook_filter.clone())
+            .unwrap_or_default();
+        let old_hook_metrics = self
+            .extensions
+            .instance(old_instance)
+            .map(|inst| inst.hook_metrics)
+            .unwrap_or_default();
+        let plugin_id = info.manifest.id.clone();
+        let plugin_version = info.manifest.version.clone();
+        let was_persisted = self
+            .extensions
+            .instance(old_instance)
+            .is_some_and(|inst| inst.persisted)
+            || (self.extensions.plugins_dir.is_some()
+                && self
+                    .extensions
+                    .persisted_order
+                    .iter()
+                    .any(|id| id == &plugin_id));
+        let old_has_edits = self
+            .extensions
+            .instance(old_instance)
+            .is_some_and(|inst| inst.panel.read(cx).has_unsaved_edits(cx));
+        let new_id = info.identity.instance_id;
+        self.invalidate_plugin_commits(Some(old_instance), None, cx);
+        let retain_reason = if auto_triggered {
+            "已自动重载；此旧实例的编辑内容保留供复制。"
+        } else {
+            "已热重载；此旧实例的编辑内容保留供复制。"
+        };
+        self.retain_plugin(old_instance, retain_reason, cx);
+        if !self.install_plugin_instance(info, panel, None, None, window, cx) {
+            if was_auto_reload {
+                self.extensions.auto_reload.insert(old_instance);
+            }
+            return;
+        }
+        if was_persisted {
+            for inst in &mut self.extensions.instances {
+                if inst.info.identity.instance_id != new_id
+                    && inst.info.tab_id.is_none()
+                    && inst.context_owner.is_none()
+                    && inst.info.manifest.id == plugin_id
+                {
+                    inst.persisted = false;
+                }
+            }
+            if !old_has_edits && self.extensions.plugins_dir.is_some() {
+                self.extensions
+                    .instances
+                    .retain(|inst| inst.info.identity.instance_id != old_instance);
+            }
+        }
+        if let Some(inst) = self.extensions.instance_mut(new_id) {
+            inst.hook_filter = old_hook_filter;
+            inst.hook_metrics = old_hook_metrics;
+            if was_persisted {
+                inst.persisted = true;
+            }
+        }
+        self.extensions.hook_inputs_owner = None;
+        if was_auto_reload || auto_triggered {
+            self.extensions.auto_reload.insert(new_id);
+        } else {
+            self.extensions.auto_reload.remove(&new_id);
+        }
+        if !self.extensions.persisted_order.is_empty() {
+            self.apply_plugin_order_with_persisted(&[]);
+        }
+        if was_top_suite_tab {
+            self.extensions.active_top_suite_tab = self
+                .extensions
+                .is_live_suite_tab(new_id)
+                .then_some(new_id);
+        }
+        if auto_triggered
+            && let Some(prev) = prev_selected
+            && prev != old_instance
+            && self.extensions.instance(prev).is_some()
+        {
+            self.extensions.selected = Some(prev);
+        } else {
+            self.extensions.selected = Some(new_id);
+        }
+        if auto_triggered {
+            self.extensions.push_log(format!(
+                "已自动重载插件：{plugin_id} {plugin_version}（{new_id}）"
+            ));
+            self.status = format!("已自动重载扩展：{plugin_id}");
+        } else {
+            self.extensions.push_log(format!(
+                "已热重载插件：{plugin_id} {plugin_version}（{new_id}）"
+            ));
+            self.status = format!("已热重载插件：{plugin_id}");
+        }
     }
 }

@@ -29,7 +29,7 @@ impl Workbench {
                 PluginAction::Disable {
                     instance_id: candidate,
                 },
-                Operation::Disable,
+                Operation::Disable { is_suite: false },
                 cx,
             );
             return;
