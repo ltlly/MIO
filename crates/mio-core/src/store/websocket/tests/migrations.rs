@@ -240,7 +240,7 @@ fn edited_originals_survive_reopen_and_idempotent_writes_and_page_without_readin
 
 #[test]
 fn unknown_schemas_are_rejected_without_file_or_sidecar_changes() {
-    for schema in [0, SCHEMA + 1, 2, 18, i32::MAX] {
+    for schema in [0, SCHEMA + 1, 3, 18, i32::MAX] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("unknown.mio");
         let mut store = ProjectStore::create(Some(&path)).unwrap();

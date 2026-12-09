@@ -1239,6 +1239,25 @@ impl TableDelegate for HistoryDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        div().size_full()
+        if self.loading {
+            div()
+                .id("http-history-loading")
+                .test_support()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(gpui_kit::px(8.))
+                .text_color(crate::theme::muted_foreground())
+                .child(crate::chrome::loading_spinner(
+                    "http-history-loading-spinner",
+                    crate::theme::scaled_px(16.),
+                    crate::theme::accent(),
+                ))
+                .child("正在加载 HTTP 历史记录…")
+                .into_any_element()
+        } else {
+            div().size_full().into_any_element()
+        }
     }
 }

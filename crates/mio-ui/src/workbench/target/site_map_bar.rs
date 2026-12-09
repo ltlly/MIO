@@ -658,6 +658,25 @@ impl Workbench {
                 })),
             )
             .child(div().flex_1())
+            .when(loading, |bar| {
+                bar.child(
+                    div()
+                        .id("target-sitemap-loading-indicator")
+                        .test_support()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme::scaled_px(5.))
+                        .text_size(theme::scaled_px(12.))
+                        .text_color(theme::muted_foreground())
+                        .child(crate::chrome::loading_spinner(
+                            "target-sitemap-loading-spinner",
+                            theme::scaled_px(13.),
+                            theme::accent(),
+                        ))
+                        .child("加载中…"),
+                )
+            })
             .child(
                 div()
                     .w(theme::scaled_px(210.))

@@ -35,7 +35,7 @@ fn parked(state: &mut State, revision: u64) -> oneshot::Sender<()> {
         cancel: state.cancel.child_token(),
         worker: tokio::spawn(async move {
             wait.await.context("HTTP query fixture release dropped")?;
-            Ok(empty_result())
+            Ok((empty_result(), None))
         }),
     });
     release

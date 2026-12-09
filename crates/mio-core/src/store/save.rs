@@ -219,13 +219,15 @@ impl ProjectStore {
                     .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })?;
-            self.apply_pending_with_notes(
+            let receipts = self.apply_pending_with_notes(
                 edits,
                 records,
                 websocket_records,
                 intruder_mutations,
                 cancel,
-            )?
+            )?;
+            let _ = self.checkpoint_passive_if_needed();
+            receipts
         };
         let path = self.path.clone().context("临时项目需要选择保存路径")?;
         Ok((path, self.total_bytes()?, receipts))

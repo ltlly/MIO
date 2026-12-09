@@ -756,11 +756,18 @@ impl Workbench {
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_size(theme::scaled_px(15.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(wizard_heading_text())
                                         .child("正在启动项目，请稍候…"),
-                                ),
+                                )
+                                .child(crate::chrome::loading_spinner(
+                                    "wizard-starting-spinner",
+                                    theme::scaled_px(18.),
+                                    theme::accent(),
+                                )),
                         )
                         .child(
                             div()
@@ -800,7 +807,7 @@ impl Workbench {
                             div()
                                 .text_size(theme::scaled_px(12.))
                                 .text_color(theme::muted_foreground())
-                                .child("正在初始化工作区与代理组件，完成后将自动进入主界面。"),
+                                .child("正在初始化工作区与代理组件（旧版项目将自动压缩升级），完成后将自动进入主界面。"),
                         ),
                 )
                 .into_any_element(),

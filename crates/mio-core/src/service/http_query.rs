@@ -5,7 +5,14 @@ use tokio::task::{JoinError, JoinHandle};
 
 use super::*;
 
-type Output = Result<HttpHistoryResult>;
+type HistoryWorkerOutput = (HttpHistoryResult, Option<(LiveHistoryCacheToken, Arc<store::LiveHistoryIndex>)>);
+type Output = Result<HistoryWorkerOutput>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LiveHistoryCacheToken {
+    project: ProjectKey,
+    version: (i64, i64, i64),
+}
 
 pub(super) trait AsyncHistoryQuery: Clone + Send + 'static {
     type Output: Send + 'static;
@@ -34,7 +41,7 @@ pub(super) struct ActiveQuery<Q, O> {
     pub(super) worker: JoinHandle<Result<O>>,
 }
 
-type Active = ActiveQuery<HttpHistoryQuery, HttpHistoryResult>;
+type Active = ActiveQuery<HttpHistoryQuery, HistoryWorkerOutput>;
 
 pub(super) enum QuerySignal<O> {
     Finished(std::result::Result<Result<O>, JoinError>),
@@ -226,6 +233,7 @@ pub(super) struct GlobalSearchEntry {
 pub(super) struct QueryState {
     pub(super) history: AsyncQueryState<HttpHistoryQuery>,
     global_search: AsyncQueryState<GlobalSearchEntry>,
+    cached_live_index: Option<(LiveHistoryCacheToken, Arc<store::LiveHistoryIndex>)>,
 }
 
 impl Deref for QueryState {
@@ -250,7 +258,7 @@ pub(super) enum Signal {
 }
 
 impl HttpHistoryQuery {
-    fn result(self, result: Output) -> Event {
+    fn result(self, result: Result<HttpHistoryResult>) -> Event {
         Event::HttpHistoryPage {
             query: self,
             result: result.map_err(|error| error.to_string()),
@@ -259,8 +267,7 @@ impl HttpHistoryQuery {
 }
 
 impl AsyncHistoryQuery for HttpHistoryQuery {
-    type Output = HttpHistoryResult;
-
+    type Output = HistoryWorkerOutput;
     const CANCELLED_MESSAGE: &'static str = "HTTP 历史查询已取消";
     const PANIC_PREFIX: &'static str = "HTTP 历史查询任务异常退出";
     const SHUTDOWN_TIMEOUT_MESSAGE: &'static str =
@@ -271,7 +278,7 @@ impl AsyncHistoryQuery for HttpHistoryQuery {
     }
 
     fn into_event(self, result: Result<Self::Output>) -> Event {
-        self.result(result)
+        self.result(result.map(|(page, _)| page))
     }
 
     fn event_project(event: &Event) -> Option<ProjectKey> {
@@ -350,6 +357,9 @@ impl QueryState {
         self.global_search.cancel();
     }
 
+    pub(super) fn clear_live_cache(&mut self) {
+        self.cached_live_index = None;
+    }
     pub(super) async fn next_signal(
         &mut self,
         events: &mpsc::Sender<Event>,
@@ -552,20 +562,38 @@ impl State {
         debug_assert!(self.queries.http.history.active.is_none());
         let snapshot = self
             .check_project(query.project)
-            .and_then(|()| self.http_recovery_snapshot());
-        let pending = match snapshot {
-            Ok(pending) => pending,
+            .and_then(|()| Ok((self.http_recovery_snapshot()?, self.store.snapshot_version()?)));
+        let (pending, version) = match snapshot {
+            Ok(snapshot) => snapshot,
             Err(error) => {
                 self.queries.http.history.result = Some(query.result(Err(error)));
                 return;
             }
         };
+        let token = LiveHistoryCacheToken {
+            project: query.project,
+            version,
+        };
+        let cached_index = self
+            .queries
+            .http
+            .cached_live_index
+            .as_ref()
+            .filter(|(cached_token, _)| *cached_token == token)
+            .map(|(_, index)| Arc::clone(index));
         let path = self.store.query_path();
         let cancel = self.cancel.child_token();
         let worker_cancel = cancel.clone();
         let worker_query = query.clone();
         let worker = tokio::task::spawn_blocking(move || {
-            store::http_history_snapshot(&path, &worker_query, &pending, &worker_cancel)
+            let (page, new_index) = store::http_history_snapshot_cached(
+                &path,
+                &worker_query,
+                &pending,
+                cached_index,
+                &worker_cancel,
+            )?;
+            Ok((page, new_index.map(|idx| (token, idx))))
         });
         self.queries.http.history.active = Some(Active {
             query,
@@ -577,7 +605,14 @@ impl State {
     pub(super) fn http_query_signal(&mut self, signal: Signal) {
         match signal {
             Signal::Ready(permit) => self.queries.http.history.deliver_ready(permit),
-            Signal::Finished(result) => {
+            Signal::Finished(mut result) => {
+                if let Ok(Ok((_, new_index))) = result.as_mut()
+                    && let Some((token, idx)) = new_index.take()
+                    && token.project == self.project
+                    && self.store.snapshot_version().ok() == Some(token.version)
+                {
+                    self.queries.http.cached_live_index = Some((token, idx));
+                }
                 if let Some(latest) = self
                     .queries
                     .http
@@ -622,6 +657,7 @@ impl State {
     }
 
     pub(super) async fn finish_http_query_shutdown(&mut self) -> Result<()> {
+        self.queries.http.clear_live_cache();
         self.queries.http.cancel();
         let history = self
             .queries

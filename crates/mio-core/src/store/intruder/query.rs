@@ -27,7 +27,8 @@ const HEAD_MESSAGE_QUERY: &str = "SELECT typeof(head),length(head),
 const FULL_MESSAGE_QUERY: &str = "SELECT typeof(head),length(head),
     CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END,
     typeof(body),length(body),
-    CASE WHEN typeof(body)='blob' AND length(body)<=?3 THEN body END
+    CASE WHEN typeof(body)='blob' AND length(body)<=?3 THEN body END,
+    body_codec
  FROM messages WHERE flow=?1 AND side=1";
 type ValidateSession<'a> = Option<&'a dyn Fn(&IntruderResultSummary) -> Result<()>>;
 

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{
     Connection,
     functions::FunctionFlags,
-    params, params_from_iter,
+    params,
     types::{Value as SqlValue, ValueRef},
 };
 use serde_json::Value;
@@ -47,7 +47,7 @@ pub(crate) fn http_history_request_path(raw: &str) -> String {
         .to_owned()
 }
 
-fn compute_live_response_length(
+pub(super) fn compute_live_response_length(
     head_raw: Option<&[u8]>,
     stored_length: Option<i64>,
     fallback_body_bytes: Option<i64>,
@@ -80,7 +80,7 @@ fn compute_live_response_length(
     Ok(fallback_body_bytes.filter(|&v| v >= 0))
 }
 
-fn extract_path_extension_sql(raw_url: &str) -> Option<String> {
+pub(super) fn extract_path_extension_sql(raw_url: &str) -> Option<String> {
     let path_and_query = crate::http_history_path_and_query(raw_url);
     let path = path_and_query.split(['?', '#']).next().unwrap_or("");
     let segment = path.rsplit('/').next().filter(|s| !s.is_empty())?;
@@ -97,7 +97,7 @@ fn extract_path_extension_sql(raw_url: &str) -> Option<String> {
     }
 }
 
-fn normalize_note_sql(raw: Option<&str>) -> Option<String> {
+pub(super) fn normalize_note_sql(raw: Option<&str>) -> Option<String> {
     let text = raw?;
     let normalized = text
         .chars()
@@ -144,6 +144,7 @@ fn decode_response_head_sql(raw: Option<&[u8]>) -> rusqlite::Result<Option<crate
 }
 
 pub(super) fn register_scalar_functions(connection: &Connection) -> Result<()> {
+    crate::store::json_validate::register_unique_json_function(connection)?;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     connection.create_scalar_function("http_history_path_and_query", 1, flags, |ctx| {
         let raw = ctx.get_raw(0).as_str().unwrap_or("");
@@ -387,13 +388,7 @@ fn unfiltered_live() -> String {
 }
 
 fn unique_object(value: &str, limit: usize) -> String {
-    format!(
-        "CASE WHEN typeof({value})!='blob' OR length({value})>{limit} THEN 0
-          WHEN NOT json_valid(CAST({value} AS TEXT)) THEN 0
-          WHEN json_type(CAST({value} AS TEXT))!='object' THEN 0
-          ELSE NOT EXISTS(SELECT 1 FROM json_tree(CAST({value} AS TEXT))
-              WHERE typeof(key)='text' GROUP BY parent,key HAVING count(*)>1) END"
-    )
+    format!("mio_unique_json_object({value},{limit})")
 }
 
 pub(super) fn validate_unique_json(connection: &Connection, source: Option<Uuid>) -> Result<()> {
@@ -463,48 +458,147 @@ pub(super) fn validate_archive_bindings(
 
 pub(super) fn validate_original_heads(
     connection: &Connection,
-    sql: &str,
-    values: &[SqlValue],
+    pending: &[HttpHistoryPending],
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let request = unique_object("request_head", crate::store::MAX_MESSAGE_HEAD_BYTES);
-    let response = unique_object("response_head", crate::store::MAX_MESSAGE_HEAD_BYTES);
-    let invalid: bool = connection.query_row(
-        &format!(
-            "{sql} SELECT EXISTS(SELECT 1 FROM live_headers WHERE
-            (request_present AND NOT ({request})) OR (response_present AND NOT ({response}))
-            OR (NOT request_present AND (first_method IS NULL OR first_url IS NULL)))"
-        ),
-        params_from_iter(values.iter()),
-        |row| row.get(0),
-    )?;
-    ensure!(!invalid, "HTTP 历史原始消息头缺失、损坏或包含重复字段");
-    let mut statement = connection.prepare(&format!(
-        "{sql} SELECT request_present,request_head,response_present,response_head FROM live_headers"
-    ))?;
-    let mut rows = statement.query(params_from_iter(values.iter()))?;
-    while let Some(row) = rows.next()? {
-        ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
-        if row.get::<_, bool>(0)? {
-            let head: crate::store::OwnedRequestHead =
-                serde_json::from_slice(row.get_ref(1)?.as_blob()?)
-                    .map_err(|_| anyhow::anyhow!("HTTP 历史原始请求头结构无效"))?;
-            ensure!(
-                crate::http::token(head.method.as_bytes()) && !head.url.is_empty(),
-                "HTTP 历史原始请求方法或 URL 无效"
-            );
+    let mut proxy_ids: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = connection.prepare("SELECT id FROM flows WHERE source='Proxy'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            proxy_ids.insert(row.get(0)?);
         }
-        if row.get::<_, bool>(2)? {
-            let head: crate::store::OwnedResponseHead =
-                serde_json::from_slice(row.get_ref(3)?.as_blob()?)
-                    .map_err(|_| anyhow::anyhow!("HTTP 历史原始响应头结构无效"))?;
-            ensure!(
-                (100..=999).contains(&head.status),
-                "HTTP 历史原始响应状态码无效"
-            );
-            if let Some(stream) = head.stream {
-                stream.validate()?;
+    }
+    let pending_ids: HashSet<String> = pending
+        .iter()
+        .map(|entry| entry.summary.id.to_string())
+        .collect();
+    let mut seen_req: HashSet<String> = HashSet::with_capacity(proxy_ids.len());
+
+    let mut cur_flow = String::new();
+    let mut active = false;
+    let mut has_req = false;
+    let mut req_is_blob = false;
+    let mut req_buf: Vec<u8> = Vec::new();
+    let mut has_side_2 = false;
+    let mut has_resp = false;
+    let mut resp_is_blob = false;
+    let mut resp_buf: Vec<u8> = Vec::new();
+    let mut has_side_3 = false;
+
+    let flush = |flow: &str,
+                 has_req: bool,
+                 req_is_blob: bool,
+                 req_buf: &[u8],
+                 has_resp: bool,
+                 resp_is_blob: bool,
+                 resp_buf: &[u8],
+                 seen_req: &mut HashSet<String>| -> Result<()> {
+        if has_req {
+            ensure!(req_is_blob, "HTTP 历史原始消息头缺失、损坏或包含重复字段");
+            crate::store::json_validate::validate_request_head_blob(
+                req_buf,
+                crate::store::MAX_MESSAGE_HEAD_BYTES,
+            )?;
+            seen_req.insert(flow.to_owned());
+        }
+        if has_resp {
+            ensure!(resp_is_blob, "HTTP 历史原始消息头缺失、损坏或包含重复字段");
+            crate::store::json_validate::validate_response_head_blob(
+                resp_buf,
+                crate::store::MAX_MESSAGE_HEAD_BYTES,
+            )?;
+        }
+        Ok(())
+    };
+
+    let mut stmt = connection.prepare("SELECT flow, side, typeof(head), head FROM messages")?;
+    let mut rows = stmt.query([])?;
+    let mut scanned = 0usize;
+    while let Some(row) = rows.next()? {
+        if scanned.is_multiple_of(1024) {
+            ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
+        }
+        scanned += 1;
+        let flow = row.get_ref(0)?.as_str()?;
+        if flow != cur_flow {
+            if active {
+                flush(
+                    &cur_flow,
+                    has_req,
+                    req_is_blob,
+                    &req_buf,
+                    has_resp,
+                    resp_is_blob,
+                    &resp_buf,
+                    &mut seen_req,
+                )?;
             }
+            cur_flow.clear();
+            cur_flow.push_str(flow);
+            active = proxy_ids.contains(flow) || pending_ids.contains(flow);
+            has_req = false;
+            req_is_blob = false;
+            req_buf.clear();
+            has_side_2 = false;
+            has_resp = false;
+            resp_is_blob = false;
+            resp_buf.clear();
+            has_side_3 = false;
+        }
+        if !active {
+            continue;
+        }
+        let side: i64 = row.get(1)?;
+        match side {
+            0 | 2 => {
+                if side == 2 || !has_side_2 {
+                    has_req = true;
+                    if side == 2 {
+                        has_side_2 = true;
+                    }
+                    req_is_blob = row.get_ref(2)?.as_str().ok() == Some("blob");
+                    req_buf.clear();
+                    if req_is_blob
+                        && let ValueRef::Blob(bytes) = row.get_ref(3)?
+                    {
+                        req_buf.extend_from_slice(bytes);
+                    }
+                }
+            }
+            1 | 3 => {
+                if side == 3 || !has_side_3 {
+                    has_resp = true;
+                    if side == 3 {
+                        has_side_3 = true;
+                    }
+                    resp_is_blob = row.get_ref(2)?.as_str().ok() == Some("blob");
+                    resp_buf.clear();
+                    if resp_is_blob
+                        && let ValueRef::Blob(bytes) = row.get_ref(3)?
+                    {
+                        resp_buf.extend_from_slice(bytes);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if active {
+        flush(
+            &cur_flow,
+            has_req,
+            req_is_blob,
+            &req_buf,
+            has_resp,
+            resp_is_blob,
+            &resp_buf,
+            &mut seen_req,
+        )?;
+    }
+    for id in &proxy_ids {
+        if !seen_req.contains(id) && !pending_ids.contains(id) {
+            anyhow::bail!("HTTP 历史原始消息头缺失、损坏或包含重复字段");
         }
     }
     Ok(())

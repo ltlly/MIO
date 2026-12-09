@@ -313,6 +313,7 @@ impl TableDelegate for MessageDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let is_loading = self.error.is_none() && self.loading;
         let label = self.error.as_ref().map_or_else(
             || {
                 if self.loading {
@@ -323,12 +324,22 @@ impl TableDelegate for MessageDelegate {
             },
             |error| format!("读取归档消息失败：{error}"),
         );
-        div()
+        let mut container = div()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .child(label)
+            .gap(gpui_kit::px(8.));
+        if is_loading {
+            container = container
+                .text_color(crate::theme::muted_foreground())
+                .child(crate::chrome::loading_spinner(
+                    "ext-messages-loading-spinner",
+                    crate::theme::scaled_px(16.),
+                    crate::theme::accent(),
+                ));
+        }
+        container.child(label)
     }
 }
 

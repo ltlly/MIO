@@ -221,7 +221,7 @@ fn retention_unknown_and_malformed_source_is_refused_without_rewriting_it() {
         "UPDATE messages SET head=CAST(json_set(CAST(head AS TEXT),'$.future_scalar',7) AS BLOB) WHERE side=0",
         "UPDATE metadata SET value=CAST(json_set(CAST(value AS TEXT),'$.future_scalar',7) AS BLOB) WHERE key='workspace'",
         "UPDATE messages SET body=CAST(body AS TEXT) WHERE side=0",
-        "INSERT INTO messages SELECT flow,4,head,body FROM messages WHERE side=0",
+        "INSERT INTO messages(flow,side,head,body,body_codec) SELECT flow,4,head,body,body_codec FROM messages WHERE side=0",
         "DELETE FROM intruder_payloads WHERE ordinal=1",
         "DELETE FROM intruder_results WHERE ordinal=0",
         "UPDATE intruder_runs SET tab='AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA'",

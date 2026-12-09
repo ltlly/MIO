@@ -131,6 +131,10 @@ impl State {
                 }
                 Incoming::SchedulerTick => {
                     Box::pin(self.run_scheduled_tasks_tick()).await;
+                    if !self.queries.has_workers() && self.unsaved_count() == 0 {
+                        let _ = self.store.checkpoint_passive_if_needed();
+                        self.refresh_project_disk_bytes_throttled();
+                    }
                 }
                 Incoming::CrossWindowSyncTick => {
                     self.sync_shared_state_from_disk().await;
@@ -404,8 +408,8 @@ impl State {
         }
         let restored_annotated = self.store.flows().annotated_live_flow_ids().unwrap_or_default();
         self.storage.reset_for_project(restored_annotated);
+        self.queries.http.clear_live_cache();
         self.intruder = intruder;
-        self.quiesced = false;
         self.sync_request_transform_routes();
         self.automated_tasks_paused = effective_pause;
         self.ai_ipc.repeater_revisions.clear();

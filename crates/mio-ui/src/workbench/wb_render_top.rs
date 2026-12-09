@@ -67,15 +67,44 @@ impl Workbench {
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap(px(8.))
+                .child(crate::chrome::loading_spinner(
+                    "runtime-shutdown-spinner",
+                    theme::scaled_px(18.),
+                    theme::accent(),
+                ))
                 .child("正在等待后台任务、连接与项目文件完成清理…")
                 .into_any_element()
         } else if self.transition == Some(TransitionPhase::Switching) {
             div()
+                .id("project-switching-loading")
+                .test_support()
                 .size_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .child("正在打开项目；完成前不会丢弃当前工作区。")
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(theme::scaled_px(14.))
+                        .text_color(theme::foreground())
+                        .child(crate::chrome::loading_spinner(
+                            "project-switching-spinner",
+                            theme::scaled_px(18.),
+                            theme::accent(),
+                        ))
+                        .child("正在打开项目；完成前不会丢弃当前工作区。"),
+                )
+                .child(
+                    div()
+                        .text_size(theme::scaled_px(12.))
+                        .text_color(theme::muted_foreground())
+                        .child("如为旧版项目文件，将自动压缩升级为新格式，请稍候…"),
+                )
                 .into_any_element()
         } else if self.ext_import.visible {
             self.render_ext_import(cx)

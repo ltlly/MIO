@@ -863,6 +863,7 @@ impl TableDelegate for WebSocketDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let is_loading = self.error.is_none() && self.loading;
         let message = self.error.as_ref().map_or_else(
             || {
                 if self.loading {
@@ -873,11 +874,21 @@ impl TableDelegate for WebSocketDelegate {
             },
             |error| format!("无法读取 WebSocket 历史记录：{error}"),
         );
-        div()
+        let mut container = div()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .child(message)
+            .gap(gpui_kit::px(8.));
+        if is_loading {
+            container = container
+                .text_color(crate::theme::muted_foreground())
+                .child(crate::chrome::loading_spinner(
+                    "websocket-loading-spinner",
+                    crate::theme::scaled_px(16.),
+                    crate::theme::accent(),
+                ));
+        }
+        container.child(message)
     }
 }

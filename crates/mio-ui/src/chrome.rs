@@ -1,10 +1,10 @@
 use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, Bounds, Context, ElementId, Entity, FontWeight, Image,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, ElementId, Entity, FontWeight, Hsla, Image,
     ImageFormat, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render,
-    SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds,
-    WindowControlArea, WindowDecorations, WindowKind, WindowOptions,
+    SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _, TitlebarOptions, Window,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowKind, WindowOptions,
     component::{Icon, IconName, Sizable as _, menu::AppMenuBar},
     div, img, point,
     prelude::FluentBuilder as _,
@@ -33,6 +33,40 @@ pub(crate) fn window_icon() -> Arc<image::RgbaImage> {
         )
     })
     .clone()
+}
+
+const LOADING_SPINNER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="8" cy="8" r="5.5" stroke-opacity="0.22"/><path d="M8 2.5A5.5 5.5 0 0 1 11.89 11.89"/></svg>"#;
+
+pub(crate) fn loading_spinner(
+    id: &'static str,
+    size: Pixels,
+    color: Hsla,
+) -> AnyElement {
+    let icon = Icon::default()
+        .data(LOADING_SPINNER_SVG)
+        .size(size)
+        .text_color(color);
+    let inner = if cfg!(test) {
+        icon.into_any_element()
+    } else {
+        use gpui_kit::{Animation, AnimationExt as _, Transformation, percentage};
+        icon.with_animation(
+            (id, 1usize),
+            Animation::new(std::time::Duration::from_millis(750)).repeat(),
+            |this, delta| this.transform(Transformation::rotate(percentage(delta))),
+        )
+        .into_any_element()
+    };
+    div()
+        .id(id)
+        .test_support()
+        .flex_shrink_0()
+        .size(size)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(inner)
+        .into_any_element()
 }
 
 pub(crate) fn mio_window_options(
@@ -503,6 +537,41 @@ mod tests {
             assert!(bar.visible());
             assert_eq!(bar.bounds().size.height, px(CUSTOM_TITLE_BAR_HEIGHT));
             assert!(bar.bounds().size.width > px(0.));
+        })
+        .unwrap();
+    }
+
+    struct SpinnerHarness;
+
+    impl Render for SpinnerHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().items_center().justify_center().child(
+                loading_spinner("test-loading-spinner", px(16.), theme::accent()),
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn loading_spinner_renders_visibly_with_requested_size(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext as _, test::TestWindowExt as _};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let (window, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                    cx.new(|_| SpinnerHarness)
+                })
+            })
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let spinner = window.find("test-loading-spinner");
+            assert!(spinner.visible());
+            assert_eq!(spinner.bounds().size.width, px(16.));
+            assert_eq!(spinner.bounds().size.height, px(16.));
         })
         .unwrap();
     }

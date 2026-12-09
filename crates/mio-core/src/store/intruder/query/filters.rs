@@ -408,6 +408,7 @@ pub(super) fn read_search_response(
                 row.get::<_, String>(3)?,
                 row.get::<_, u64>(4)?,
                 row.get::<_, Option<Vec<u8>>>(5)?,
+                row.get::<_, u8>(6)?,
             ))
         })
         .optional()?
@@ -417,11 +418,12 @@ pub(super) fn read_search_response(
             && row.1 <= MAX_SEARCH_HEAD_BYTES
             && row.3 == "blob"
             && row.4 <= MAX_BODY as u64
-            && row.4 == expected_bytes,
+            && (row.6 != crate::store::BODY_CODEC_RAW || row.4 == expected_bytes),
         "Intruder 结果响应消息类型或长度无效"
     );
     let head_bytes = row.2.context("Intruder 结果响应头超过 128 KiB 限额")?;
-    let body = row.5.context("Intruder 结果响应正文超过 16 MiB 限额")?;
+    let stored_body = row.5.context("Intruder 结果响应正文超过 16 MiB 限额")?;
+    let body = crate::store::decode_message_body(row.6, &stored_body, MAX_BODY)?;
     ensure!(
         head_bytes.len() == row.1 && body.len() as u64 == expected_bytes,
         "Intruder 结果响应消息长度与摘要不一致"

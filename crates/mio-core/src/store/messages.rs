@@ -30,7 +30,7 @@ pub(in crate::store) fn read_http_history_metadata(
     }).transpose()
 }
 
-fn validate_http_history_metadata(stored: &StoredHttpHistoryMetadata, flow_id: FlowId) -> Result<()> {
+pub(in crate::store) fn validate_http_history_metadata(stored: &StoredHttpHistoryMetadata, flow_id: FlowId) -> Result<()> {
     ensure!(!flow_id.is_nil() && stored.flow_id == flow_id && stored.revision > 0, "HTTP 历史元数据身份或 revision 无效");
     let metadata = &stored.metadata;
     ensure!(metadata.listener_port != Some(0), "HTTP 历史监听端口无效");
@@ -589,11 +589,21 @@ fn write_capture_inner(
                     "流式原始响应头或已完成状态不能被替换"
                 );
                 let response = record.response.as_ref().context("流式捕获缺少响应头")?;
-                let (prefix, old_bytes): (bool, usize) = tx.query_row(
-                    "SELECT typeof(body)='blob' AND CASE WHEN length(body)=0 THEN 1 ELSE body=substr(?2,1,length(body)) END,length(body) FROM messages WHERE flow=?1 AND side=1",
-                    params![id, response.body],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                let (body_kind, stored_body, body_codec): (String, Option<Vec<u8>>, u8) = tx.query_row(
+                    "SELECT typeof(body), CASE WHEN typeof(body)='blob' THEN body END, body_codec FROM messages WHERE flow=?1 AND side=1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
+                let (prefix, old_bytes) = if body_kind == "blob" {
+                    let old_body = decode_message_body(
+                        body_codec,
+                        stored_body.as_deref().unwrap_or(&[]),
+                        crate::http::MAX_BODY,
+                    )?;
+                    (response.body.starts_with(&old_body), old_body.len())
+                } else {
+                    (false, 0)
+                };
                 ensure!(prefix, "流式正文不能覆盖已观察的前缀");
                 ensure!(
                     (!old.body_complete || old_bytes == response.body.len())
@@ -809,7 +819,11 @@ fn write_capture_inner(
             write_response(tx, &id, 1, &serde_json::to_vec(&head)?, &response.body)?;
         }
     } else {
-        tx.execute("INSERT OR IGNORE INTO messages SELECT flow,3,head,body FROM messages WHERE flow=?1 AND side=1", [&id])?;
+        provenance::materialize_before_message_change(tx, &id, 1, None)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO messages(flow, side, head, body, body_codec) SELECT flow, 3, head, body, body_codec FROM messages WHERE flow=?1 AND side=1",
+            [&id],
+        )?;
         tx.execute("DELETE FROM messages WHERE flow=?1 AND side=1", [&id])?;
     }
     if is_proxy {

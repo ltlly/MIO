@@ -200,7 +200,7 @@ fn retention_round_trip_preserves_frozen_data_and_all_message_versions() {
     let (first, flow) = finished(&mut store, Uuid::new_v4(), 10);
     let (second, second_flow) = finished(&mut store, Uuid::new_v4(), 11);
     store.connection.execute(
-        "INSERT INTO messages SELECT flow,side+2,head,?2 FROM messages WHERE flow=?1 AND side IN (0,1)",
+        "INSERT INTO messages(flow,side,head,body) SELECT flow,side+2,head,?2 FROM messages WHERE flow=?1 AND side IN (0,1)",
         params![flow.summary.id.to_string(), [0_u8, 254, 1, 2].as_slice()],
     ).unwrap();
     let original = store.original(flow.summary.id).unwrap();

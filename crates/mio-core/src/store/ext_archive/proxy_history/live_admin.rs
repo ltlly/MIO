@@ -47,12 +47,10 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::FlowsRepo<S> {
         );
         let _progress_guard = LoggerProgressGuard(&self.0.connection);
         let result = (|| -> Result<(usize, Vec<FlowSummary>)> {
+            crate::store::json_validate::register_unique_json_function(&self.0.connection)?;
             let transaction = self.0.connection.unchecked_transaction()?;
             let invalid: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM flows WHERE typeof(summary)!='blob' OR length(summary)>?1
-                    OR NOT json_valid(CAST(summary AS TEXT)) OR json_type(CAST(summary AS TEXT))!='object'
-                    OR EXISTS(SELECT 1 FROM json_tree(CAST(summary AS TEXT))
-                        WHERE typeof(key)='text' GROUP BY parent,key HAVING count(*)>1)
+                "SELECT EXISTS(SELECT 1 FROM flows WHERE NOT mio_unique_json_object(summary, ?1)
                     OR url != coalesce(json_extract(CAST(summary AS TEXT),'$.url'), '')
                     OR method != coalesce(json_extract(CAST(summary AS TEXT),'$.method'), '')
                     OR typeof(started)!='integer' OR started != json_extract(CAST(summary AS TEXT),'$.started_unix_ms')

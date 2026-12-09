@@ -14,7 +14,7 @@ use super::{
     CapturedWebSocket, IntruderMutation, MAX_MESSAGE_HEAD_BYTES, OwnedResponseHead, ProjectStore,
     ext_archive::{
         encode_chunk,
-        http_query::filters::{HistoryMime, infer_history_mime},
+        http_query::filters::{HistoryMime, history_mime_from_content_type, infer_history_mime},
         read_chunk, source_state,
     },
     intruder, metadata, plugin_storage, provenance, schema_guard,
@@ -278,15 +278,11 @@ fn select_unpinned_flows_to_drop(
     }
     let want_body_len = options.max_unpinned_body_bytes.is_some();
     let want_head = options.drop_static_asset_flows;
-    let body_expr = if want_body_len {
-        "(SELECT max(length(m.body)) FROM main.messages m WHERE m.flow=f.id AND m.side IN (1, 3))"
-    } else {
-        "NULL"
-    };
-    let (head_expr, prefix_expr, head_join) = if want_head {
+    let (head_expr, codec_expr, prefix_expr, head_join) = if want_head {
         (
             "m1.head",
-            "substr(m1.body, 1, 64)",
+            "m1.body_codec",
+            "CASE WHEN m1.body_codec=0 THEN substr(m1.body, 1, 64) ELSE m1.body END",
             "LEFT JOIN main.messages m1 ON m1.flow=f.id AND m1.side=(
                  SELECT min(ms.side) FROM main.messages ms
                  WHERE ms.flow=f.id AND ms.side IN (1, 3)
@@ -294,17 +290,25 @@ fn select_unpinned_flows_to_drop(
              )",
         )
     } else {
-        ("NULL", "NULL", "")
+        ("NULL", "NULL", "NULL", "")
     };
     let sql = format!(
         "SELECT f.id, f.source, f.response_bytes,
                 CASE WHEN f.source IS NULL OR f.response_bytes IS NULL THEN f.summary END,
-                {body_expr}, {head_expr}, {prefix_expr}
+                {head_expr}, {codec_expr}, {prefix_expr}
          FROM main.flows f
          {head_join}
          WHERE f.state NOT IN ('pending', 'intercepted')
            AND (f.source IS NULL OR f.source NOT IN ('Repeater', 'Intruder'))"
     );
+    let mut body_len_stmt = want_body_len
+        .then(|| {
+            tx.prepare(
+                "SELECT body_codec, CASE WHEN body_codec=0 THEN NULL ELSE body END, length(body)
+                 FROM main.messages WHERE flow=?1 AND side IN (1, 3)",
+            )
+        })
+        .transpose()?;
     let mut stmt = tx.prepare(&sql)?;
     let mut rows = if want_head {
         stmt.query([MAX_MESSAGE_HEAD_BYTES as i64])?
@@ -312,6 +316,8 @@ fn select_unpinned_flows_to_drop(
         stmt.query([])?
     };
     let mut to_drop = Vec::new();
+    let mut decoder = (want_body_len || want_head).then(super::body_codec::ReusableBodyDecoder::new);
+    let mut prefix_scratch = Vec::new();
     while let Some(row) = rows.next()? {
         ensure!(!cancel.is_cancelled(), "瘦身保存已取消");
         let raw_id: String = row.get(0)?;
@@ -348,17 +354,69 @@ fn select_unpinned_flows_to_drop(
             continue;
         }
         if let Some(max_bytes) = options.max_unpinned_body_bytes {
-            let max_body: Option<i64> = row.get(4)?;
-            let max_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
-            if max_body.is_some_and(|len| len > max_i64) || response_bytes > max_bytes as u64 {
+            if response_bytes > max_bytes as u64 {
+                to_drop.push(flow_id);
+                continue;
+            }
+            let mut exceeds = false;
+            if let Some(body_stmt) = body_len_stmt.as_mut() {
+                let mut body_rows = body_stmt.query([&raw_id])?;
+                while let Some(body_row) = body_rows.next()? {
+                    let codec: u8 = body_row.get(0)?;
+                    let raw_len = if codec == super::BODY_CODEC_RAW {
+                        body_row.get::<_, usize>(2)?
+                    } else {
+                        let stored: Vec<u8> = body_row.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default();
+                        decoder
+                            .as_mut()
+                            .expect("decoder initialized when want_body_len")
+                            .check_decoded_len(codec, &stored, crate::http::MAX_BODY)?
+                    };
+                    if raw_len > max_bytes {
+                        exceeds = true;
+                        break;
+                    }
+                }
+            }
+            if exceeds {
                 to_drop.push(flow_id);
                 continue;
             }
         }
-        if want_head && let Some(head_bytes) = row.get::<_, Option<Vec<u8>>>(5)? {
-            let body_prefix: Vec<u8> = row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default();
+        if want_head && let Some(head_bytes) = row.get::<_, Option<Vec<u8>>>(4)? {
             let head: OwnedResponseHead = serde_json::from_slice(&head_bytes)?;
-            let mime = infer_history_mime(&head.headers, &body_prefix);
+            let mime_from_ct = head
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+                .and_then(|h| {
+                    let essence = String::from_utf8_lossy(&h.value)
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    history_mime_from_content_type(&essence)
+                });
+            let mime = match mime_from_ct {
+                Some(mime) => mime,
+                None => {
+                    let codec: u8 = row.get::<_, Option<u8>>(5)?.unwrap_or(super::BODY_CODEC_RAW);
+                    let stored_prefix: Vec<u8> =
+                        row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default();
+                    decoder
+                        .as_mut()
+                        .expect("decoder initialized when want_head")
+                        .decode_prefix_and_check_len(
+                            codec,
+                            &stored_prefix,
+                            64,
+                            crate::http::MAX_BODY,
+                            &mut prefix_scratch,
+                        )?;
+                    infer_history_mime(&head.headers, &prefix_scratch)
+                }
+            };
             if matches!(
                 mime,
                 HistoryMime::Images | HistoryMime::Css | HistoryMime::Flash

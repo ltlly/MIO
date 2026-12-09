@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use super::archive::{ARCHIVE_SERVICE, active_ext_source, build_ext_history_row, table_exists};
 use super::tree::{EntryFilters, SiteMapTree, SnapshotBuilder, parse_site_map_url};
@@ -17,52 +17,41 @@ struct HeadHeadersOnly {
     headers: Vec<crate::Header>,
 }
 
-fn extract_live_flow_referer_and_location(
-    connection: &rusqlite::Connection,
-    flow_id: crate::FlowId,
-    request_url: &str,
-    status: Option<u16>,
-) -> (Option<String>, Option<String>) {
-    let raw_id = flow_id.to_string();
-    let mut referer = None;
-    for side in [2u8, 0u8] {
-        if let Ok(Some(bytes)) = connection
-            .query_row(
-                "SELECT CASE WHEN typeof(head)='blob' AND length(head)<=?3 THEN head END FROM main.messages WHERE flow=?1 AND side=?2",
-                params![raw_id, side, crate::store::MAX_MESSAGE_HEAD_BYTES as i64],
-                |row| row.get::<_, Option<Vec<u8>>>(0),
-            )
-            .optional()
-            .map(Option::flatten)
-            && let Ok(parsed) = serde_json::from_slice::<HeadHeadersOnly>(&bytes)
+fn bytes_may_contain_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if haystack.contains(&b'\\') {
+        return true;
+    }
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let last = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= last {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + needle_lower.len()]
+                .iter()
+                .zip(needle_lower.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
         {
-            referer = SiteMapItem::extract_referer_from_headers(request_url, &parsed.headers);
-            break;
+            return true;
         }
+        i += 1;
     }
-    let mut location = None;
-    if status.is_some_and(|code| (300..=399).contains(&code)) {
-        for side in [3u8, 1u8] {
-            if let Ok(Some(bytes)) = connection
-                .query_row(
-                    "SELECT CASE WHEN typeof(head)='blob' AND length(head)<=?3 THEN head END FROM main.messages WHERE flow=?1 AND side=?2",
-                    params![raw_id, side, crate::store::MAX_MESSAGE_HEAD_BYTES as i64],
-                    |row| row.get::<_, Option<Vec<u8>>>(0),
-                )
-                .optional()
-                .map(Option::flatten)
-                && let Ok(parsed) = serde_json::from_slice::<HeadHeadersOnly>(&bytes)
-            {
-                location = SiteMapItem::extract_redirect_location_from_headers(
-                    request_url,
-                    status,
-                    &parsed.headers,
-                );
-                break;
-            }
-        }
-    }
-    (referer, location)
+    false
+}
+
+struct RawSiteMapFlow {
+    flow_id: crate::FlowId,
+    revision: u64,
+    started_unix_ms: i64,
+    url: String,
+    method: String,
+    col_status: Option<u16>,
+    summary_bytes: Option<Vec<u8>>,
+    has_req_head: bool,
+    referer: Option<String>,
+    location_headers: Option<Vec<crate::Header>>,
 }
 
 fn validate_pending(pending: &[crate::HttpHistoryPending]) -> Result<()> {
@@ -255,62 +244,221 @@ impl<S: std::ops::Deref<Target = crate::store::ProjectStore>> crate::store::Site
                 }
             };
         {
-            let mut statement = transaction.prepare(
-                "SELECT f.id,f.revision,f.started,f.url,f.method,
-                    CASE WHEN typeof(f.summary)='blob' AND length(f.summary)<=?1 THEN f.summary END
-                 FROM flows f
-                 WHERE EXISTS (SELECT 1 FROM messages m WHERE m.flow=f.id AND m.side IN (0,2)
-                     AND typeof(m.head)='blob' AND length(m.head)<=?2)
-                 ORDER BY f.started DESC, f.id ASC",
-            )?;
-            let mut rows = statement.query(params![
-                MAX_SITE_MAP_SUMMARY_BYTES as i64,
-                crate::store::MAX_MESSAGE_HEAD_BYTES as i64,
-            ])?;
-            while let Some(row) = rows.next()? {
-                let raw_id: String = row.get(0)?;
-                let flow_id = crate::Uuid::parse_str(&raw_id).context("流量 ID 损坏")?;
-                let revision =
-                    u64::try_from(row.get::<_, i64>(1)?).context("流量 revision 溢出")?;
-                let started_unix_ms: i64 = row.get(2)?;
-                let url: String = row.get(3)?;
-                let method: String = row.get(4)?;
-                let summary_bytes: Option<Vec<u8>> = row.get(5)?;
+            let mut raw_flows: Vec<RawSiteMapFlow> = Vec::new();
+            let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+            {
+                let mut statement = transaction.prepare(
+                    "SELECT id,revision,started,url,method,status,
+                        CASE WHEN typeof(summary)='blob' AND length(summary)<=?1 THEN summary END
+                     FROM flows
+                     ORDER BY started DESC, id ASC",
+                )?;
+                let mut rows = statement.query([MAX_SITE_MAP_SUMMARY_BYTES as i64])?;
+                while let Some(row) = rows.next()? {
+                    let raw_id: String = row.get(0)?;
+                    let flow_id = crate::Uuid::parse_str(&raw_id).context("流量 ID 损坏")?;
+                    let revision =
+                        u64::try_from(row.get::<_, i64>(1)?).context("流量 revision 溢出")?;
+                    let started_unix_ms: i64 = row.get(2)?;
+                    let url: String = row.get(3)?;
+                    let method: String = row.get(4)?;
+                    let col_status: Option<u16> = row.get(5)?;
+                    let summary_bytes: Option<Vec<u8>> = row.get(6)?;
+                    let idx = raw_flows.len();
+                    id_to_idx.insert(raw_id, idx);
+                    raw_flows.push(RawSiteMapFlow {
+                        flow_id,
+                        revision,
+                        started_unix_ms,
+                        url,
+                        method,
+                        col_status,
+                        summary_bytes,
+                        has_req_head: false,
+                        referer: None,
+                        location_headers: None,
+                    });
+                }
+            }
+            if !raw_flows.is_empty() {
+                let max_head = crate::store::MAX_MESSAGE_HEAD_BYTES as i64;
+                let mut msg_stmt = transaction.prepare(
+                    "SELECT flow, side, typeof(head), length(head),
+                        CASE WHEN typeof(head)='blob' AND length(head)<=?1 THEN head END
+                     FROM messages",
+                )?;
+                let mut msg_rows = msg_stmt.query([max_head])?;
+                let mut cur_flow = String::new();
+                let mut cur_idx: Option<usize> = None;
+                while let Some(row) = msg_rows.next()? {
+                    let flow = row.get_ref(0)?.as_str()?;
+                    if flow != cur_flow {
+                        cur_flow.clear();
+                        cur_flow.push_str(flow);
+                        cur_idx = id_to_idx.get(flow).copied();
+                    }
+                    let Some(idx) = cur_idx else {
+                        continue;
+                    };
+                    let side: i64 = row.get(1)?;
+                    let head_is_blob = row.get_ref(2)?.as_str().ok() == Some("blob");
+                    let head_len: i64 = row.get(3).unwrap_or(i64::MAX);
+                    if !head_is_blob || head_len > max_head {
+                        continue;
+                    }
+                    let entry = &mut raw_flows[idx];
+                    match side {
+                        0 | 2 => {
+                            entry.has_req_head = true;
+                            if let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(4)? {
+                                if bytes_may_contain_ascii_icase(bytes, b"referer") {
+                                    if let Ok(parsed) = serde_json::from_slice::<HeadHeadersOnly>(bytes) {
+                                        entry.referer = SiteMapItem::extract_referer_from_headers(
+                                            &entry.url,
+                                            &parsed.headers,
+                                        );
+                                    }
+                                } else if side == 2 && entry.referer.is_some() {
+                                    if serde_json::from_slice::<HeadHeadersOnly>(bytes).is_ok() {
+                                        entry.referer = None;
+                                    }
+                                }
+                            }
+                        }
+                        1 | 3 => {
+                            if entry.col_status.is_none_or(|code| (300..=399).contains(&code))
+                                && let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(4)?
+                            {
+                                if bytes_may_contain_ascii_icase(bytes, b"location") {
+                                    if let Ok(parsed) = serde_json::from_slice::<HeadHeadersOnly>(bytes) {
+                                        entry.location_headers = Some(parsed.headers);
+                                    }
+                                } else if side == 3 && entry.location_headers.is_some() {
+                                    if serde_json::from_slice::<HeadHeadersOnly>(bytes).is_ok() {
+                                        entry.location_headers = None;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            drop(id_to_idx);
+            let mut valid_indices: Vec<usize> = Vec::with_capacity(raw_flows.len());
+            for (idx, item) in raw_flows.iter().enumerate() {
+                if item.has_req_head {
+                    valid_indices.push(idx);
+                }
+            }
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(1);
+            let parsed_summaries: Vec<Option<Result<crate::FlowSummary>>> = if workers > 1 && valid_indices.len() >= 512 {
+                let mut slots: Vec<(usize, bool)> = Vec::with_capacity(valid_indices.len());
+                for &idx in &valid_indices {
+                    let item = &raw_flows[idx];
+                    let skip = pending_ids.contains(&item.flow_id)
+                        || explicit_rows.contains_key(&crate::HistoryEntryId::Live(item.flow_id));
+                    slots.push((idx, skip));
+                }
+                let chunk_size = slots.len().div_ceil(workers);
+                let raw_ref = &raw_flows;
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = slots
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for &(idx, skip) in chunk {
+                                    if skip {
+                                        out.push(None);
+                                    } else {
+                                        let item = &raw_ref[idx];
+                                        let res = (|| -> Result<crate::FlowSummary> {
+                                            let bytes = item.summary_bytes.as_deref().context(
+                                                "HTTP 流量摘要损坏或超过 1 MiB；未省略可筛选流量",
+                                            )?;
+                                            let summary: crate::FlowSummary =
+                                                serde_json::from_slice(bytes)
+                                                    .context("HTTP 流量摘要 JSON 损坏")?;
+                                            ensure!(
+                                                summary.id == item.flow_id
+                                                    && summary.revision == item.revision
+                                                    && summary.started_unix_ms == item.started_unix_ms
+                                                    && summary.url == item.url
+                                                    && summary.method == item.method
+                                                    && !summary.url.is_empty()
+                                                    && crate::http::token(summary.method.as_bytes()),
+                                                "HTTP 流量摘要与表列或归属不一致"
+                                            );
+                                            Ok(summary)
+                                        })();
+                                        out.push(Some(res));
+                                    }
+                                }
+                                out
+                            })
+                        })
+                        .collect();
+                    let mut merged = Vec::with_capacity(slots.len());
+                    for handle in handles {
+                        merged.extend(handle.join().expect("site map summary worker panicked"));
+                    }
+                    merged
+                })
+            } else {
+                Vec::new()
+            };
+            let mut parsed_iter = parsed_summaries.into_iter();
+            for &idx in &valid_indices {
+                let item = &raw_flows[idx];
+                let pre_parsed = parsed_iter.next().flatten();
                 flush_pending(
                     &mut builder,
                     &mut emitted,
                     &mut ordered_urls,
-                    live_order(started_unix_ms, flow_id),
+                    live_order(item.started_unix_ms, item.flow_id),
                 );
-                if pending_ids.contains(&flow_id) || !emitted.insert(crate::HistoryEntryId::Live(flow_id)) {
+                if pending_ids.contains(&item.flow_id)
+                    || !emitted.insert(crate::HistoryEntryId::Live(item.flow_id))
+                {
                     continue;
                 }
-                let bytes =
-                    summary_bytes.context("HTTP 流量摘要损坏或超过 1 MiB；未省略可筛选流量")?;
-                let summary: crate::FlowSummary =
-                    serde_json::from_slice(&bytes).context("HTTP 流量摘要 JSON 损坏")?;
-                ensure!(
-                    summary.id == flow_id
-                        && summary.revision == revision
-                        && summary.started_unix_ms == started_unix_ms
-                        && summary.url == url
-                        && summary.method == method
-                        && !summary.url.is_empty()
-                        && crate::http::token(summary.method.as_bytes()),
-                    "HTTP 流量摘要与表列或归属不一致"
-                );
+                let summary = match pre_parsed {
+                    Some(res) => res?,
+                    None => {
+                        let bytes = item.summary_bytes.as_deref().context(
+                            "HTTP 流量摘要损坏或超过 1 MiB；未省略可筛选流量",
+                        )?;
+                        let summary: crate::FlowSummary =
+                            serde_json::from_slice(bytes).context("HTTP 流量摘要 JSON 损坏")?;
+                        ensure!(
+                            summary.id == item.flow_id
+                                && summary.revision == item.revision
+                                && summary.started_unix_ms == item.started_unix_ms
+                                && summary.url == item.url
+                                && summary.method == item.method
+                                && !summary.url.is_empty()
+                                && crate::http::token(summary.method.as_bytes()),
+                            "HTTP 流量摘要与表列或归属不一致"
+                        );
+                        summary
+                    }
+                };
                 builder.push_live(&summary);
-                let live_id = crate::HistoryEntryId::Live(flow_id);
-                let (ref_opt, loc_opt) = extract_live_flow_referer_and_location(
-                    &transaction,
-                    flow_id,
-                    &summary.url,
-                    summary.status,
-                );
-                if let Some(r) = ref_opt {
-                    direct_referers.entry(live_id).or_insert(r);
+                let live_id = crate::HistoryEntryId::Live(item.flow_id);
+                if let Some(r) = &item.referer {
+                    direct_referers.entry(live_id).or_insert_with(|| r.clone());
                 }
-                if let Some(loc) = loc_opt {
+                if summary.status.is_some_and(|code| (300..=399).contains(&code))
+                    && let Some(headers) = &item.location_headers
+                    && let Some(loc) = SiteMapItem::extract_redirect_location_from_headers(
+                        &summary.url,
+                        summary.status,
+                        headers,
+                    )
+                {
                     if let Some(parsed_loc) = parse_site_map_url(&loc) {
                         redirect_sources
                             .entry(parsed_loc.full_key)

@@ -385,13 +385,20 @@ pub(super) fn put_message(
     head: &[u8],
     body: &[u8],
 ) -> Result<()> {
+    ensure!(
+        head.len() <= MAX_MESSAGE_HEAD_BYTES,
+        "消息头编码超过 4 MiB 保存限额"
+    );
+    provenance::materialize_before_message_change(connection, id, side, Some((head, body)))?;
+    let (codec, stored_body) = encode_message_body(body)?;
     // Keep the first pre-edit message, but do not duplicate unchanged bodies.
     connection.execute(
-        "INSERT OR IGNORE INTO messages SELECT flow,?2+2,head,body FROM messages
-        WHERE flow=?1 AND side=?2 AND (head!=?3 OR body!=?4)",
-        params![id, side, head, body],
+        "INSERT OR IGNORE INTO messages(flow, side, head, body, body_codec)
+        SELECT flow, ?2+2, head, body, body_codec FROM messages
+        WHERE flow=?1 AND side=?2 AND (head!=?3 OR body!=?4 OR body_codec!=?5)",
+        params![id, side, head, stored_body.as_ref(), codec],
     )?;
-    put_current_message(connection, id, side, head, body)
+    put_current_message_encoded(connection, id, side, head, codec, stored_body.as_ref())
 }
 
 pub(super) fn put_current_message(
@@ -405,11 +412,24 @@ pub(super) fn put_current_message(
         head.len() <= MAX_MESSAGE_HEAD_BYTES,
         "消息头编码超过 4 MiB 保存限额"
     );
+    provenance::materialize_before_message_change(connection, id, side, Some((head, body)))?;
+    let (codec, stored_body) = encode_message_body(body)?;
+    put_current_message_encoded(connection, id, side, head, codec, stored_body.as_ref())
+}
+
+fn put_current_message_encoded(
+    connection: &Connection,
+    id: &str,
+    side: u8,
+    head: &[u8],
+    codec: u8,
+    stored_body: &[u8],
+) -> Result<()> {
     connection.execute(
-        "INSERT INTO messages VALUES(?1,?2,?3,?4)
-        ON CONFLICT(flow,side) DO UPDATE SET head=excluded.head,body=excluded.body
-        WHERE messages.head!=excluded.head OR messages.body!=excluded.body",
-        params![id, side, head, body],
+        "INSERT INTO messages(flow, side, head, body, body_codec) VALUES(?1,?2,?3,?4,?5)
+        ON CONFLICT(flow,side) DO UPDATE SET head=excluded.head,body=excluded.body,body_codec=excluded.body_codec
+        WHERE messages.head!=excluded.head OR messages.body!=excluded.body OR messages.body_codec!=excluded.body_codec",
+        params![id, side, head, stored_body, codec],
     )?;
     Ok(())
 }
@@ -421,13 +441,18 @@ pub(super) fn read_message(
     id: &str,
     side: u8,
 ) -> Result<Option<MessageParts>> {
-    Ok(connection
+    let raw: Option<(Vec<u8>, Vec<u8>, u8)> = connection
         .query_row(
-            "SELECT CASE WHEN typeof(head)='blob' AND length(head)<=?3 THEN head END,body FROM messages WHERE flow=?1 AND side=?2",
+            "SELECT CASE WHEN typeof(head)='blob' AND length(head)<=?3 THEN head END,body,body_codec FROM messages WHERE flow=?1 AND side=?2",
             params![id, side, MAX_MESSAGE_HEAD_BYTES],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?)
+        .optional()?;
+    raw.map(|(head, stored_body, codec)| {
+        let body = decode_message_body(codec, &stored_body, crate::http::MAX_BODY)?;
+        Ok((head, body))
+    })
+    .transpose()
 }
 
 pub(super) fn request_from_parts((head, body): MessageParts) -> Result<HttpRequest> {
@@ -516,23 +541,32 @@ pub(super) fn read_original(connection: &Connection, flow_id: FlowId) -> Result<
     let request = read_message(connection, &id, 2)?
         .map(request_from_parts)
         .transpose()?;
-    let provenance = provenance::read_flow_provenance(connection, flow_id)?.unwrap_or_default();
+    let raw_prov = provenance::read_raw_provenance_blob(connection, flow_id)?;
     let mut original = OriginalMessages {
         request,
         response_body_complete: response
             .as_ref()
             .and_then(|(_, stream)| stream.as_ref().map(|stream| stream.body_complete)),
         response: response.map(|(response, _)| response),
-        provenance,
+        provenance: Default::default(),
     };
-    if original.request.is_some() || original.response.is_some() || !original.provenance.is_empty()
-    {
+    if original.request.is_some() || original.response.is_some() || raw_prov.is_some() {
         let final_req = read_message(connection, &id, 0)?
             .map(request_from_parts)
             .transpose()?;
         let final_resp = read_message(connection, &id, 1)?
             .map(response_from_parts)
             .transpose()?;
+        if let Some(blob) = &raw_prov {
+            let refs = provenance::MessageRefs {
+                req_current: final_req.as_ref(),
+                req_original: original.request.as_ref(),
+                resp_current: final_resp.as_ref(),
+                resp_original: original.response.as_ref(),
+            };
+            original.provenance =
+                provenance::decode_provenance_with_refs(connection, &id, blob, &refs)?;
+        }
         original.synthesize_provenance(final_req.as_ref(), final_resp.as_ref());
     }
     Ok(original)

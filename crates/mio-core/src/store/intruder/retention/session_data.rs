@@ -214,7 +214,7 @@ impl SessionData {
         }
         {
             let mut stmt = tx.prepare(
-                "SELECT flow, side, head, body FROM main.messages
+                "SELECT flow, side, head, body, body_codec FROM main.messages
                  WHERE flow IN (SELECT flow FROM main.intruder_results WHERE run=?1)
                  ORDER BY flow, side",
             )?;
@@ -225,7 +225,9 @@ impl SessionData {
                 let flow_id = Uuid::parse_str(&raw_id)?;
                 let side: u8 = row.get(1)?;
                 let head: Vec<u8> = row.get(2)?;
-                let body: Vec<u8> = row.get(3)?;
+                let stored_body: Vec<u8> = row.get(3)?;
+                let codec: u8 = row.get(4)?;
+                let body = store::decode_message_body(codec, &stored_body, MAX_BODY)?;
                 let entry = flows
                     .get_mut(&flow_id)
                     .context("Intruder 消息缺少对应 flow")?;
@@ -349,7 +351,7 @@ impl SessionData {
                  ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             )?;
             let mut insert_msg = tx.prepare(
-                "INSERT INTO main.messages(flow, side, head, body) VALUES(?1,?2,?3,?4)",
+                "INSERT INTO main.messages(flow, side, head, body, body_codec) VALUES(?1,?2,?3,?4,?5)",
             )?;
             for flow_id in self.flow_ids_in_order() {
                 ensure!(!cancel.is_cancelled(), "Intruder 保留切换已取消；数据保留");
@@ -390,11 +392,13 @@ impl SessionData {
                     ])?;
                     for (&side, (head, body)) in &flow.messages {
                         ensure!(!cancel.is_cancelled(), "Intruder 保留切换已取消；数据保留");
+                        let (codec, stored_body) = store::encode_message_body(body)?;
                         insert_msg.execute(params![
                             &flow_str,
                             side,
                             head.as_slice(),
-                            body.as_slice(),
+                            stored_body.as_ref(),
+                            codec,
                         ])?;
                     }
                 }
@@ -603,15 +607,18 @@ impl SessionData {
             return Ok(true);
         }
         let mut stmt = connection.prepare(
-            "SELECT side, head, body FROM main.messages WHERE flow=?1 ORDER BY side",
+            "SELECT side, head, body, body_codec FROM main.messages WHERE flow=?1 ORDER BY side",
         )?;
         let mut rows = stmt.query([id.to_string()])?;
         let mut disk_msgs = Vec::new();
         while let Some(row) = rows.next()? {
+            let stored_body: Vec<u8> = row.get(2)?;
+            let codec: u8 = row.get(3)?;
+            let body = store::decode_message_body(codec, &stored_body, MAX_BODY)?;
             disk_msgs.push((
                 row.get::<_, u8>(0)?,
                 row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
+                body,
             ));
         }
         if disk_msgs.len() != flow.messages.len() {

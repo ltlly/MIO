@@ -485,6 +485,29 @@ impl Workbench {
                             ),
                     ),
             )
+            .when(self.history_loading, |bar| {
+                bar.child(
+                    div()
+                        .id("http-history-loading-indicator")
+                        .test_support()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(theme::scaled_px(5.))
+                        .text_size(theme::scaled_px(12.))
+                        .text_color(theme::muted_foreground())
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new("正在加载 HTTP 历史记录…")
+                                .build(window, cx)
+                        })
+                        .child(crate::chrome::loading_spinner(
+                            "http-history-bar-spinner",
+                            theme::scaled_px(13.),
+                            theme::accent(),
+                        ))
+                        .child("加载中…"),
+                )
+            })
             .child(
                 div()
                     .id("http-history-filter-switch-wrap")

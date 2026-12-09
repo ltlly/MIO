@@ -23,7 +23,7 @@ fn discard_removes_only_owned_run_data_and_preserves_every_other_workspace_edit(
         .set_intruder_state(second.id, IntruderRunState::Stopped)
         .unwrap();
     store.connection.execute(
-        "INSERT INTO messages SELECT flow,side+2,head,body FROM messages WHERE flow=?1 AND side IN (0,1)",
+        "INSERT INTO messages(flow,side,head,body,body_codec) SELECT flow,side+2,head,body,body_codec FROM messages WHERE flow=?1 AND side IN (0,1)",
         [removed.summary.id.to_string()],
     ).unwrap();
     let mut copy = removed.clone();

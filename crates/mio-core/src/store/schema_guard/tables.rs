@@ -4,9 +4,17 @@ use rusqlite::Transaction;
 use super::TABLES;
 
 pub(in crate::store) fn validate(transaction: &Transaction<'_>) -> Result<()> {
+    validate_for_schema(transaction, crate::store::SCHEMA)
+}
+
+pub(in crate::store) fn validate_for_schema(
+    transaction: &Transaction<'_>,
+    expected_schema: i32,
+) -> Result<()> {
     let schema: i32 = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        schema == crate::store::SCHEMA,
+        schema == expected_schema
+            && (schema == crate::store::SCHEMA || schema == crate::store::LEGACY_SCHEMA),
         "不是受支持的 MIO 项目；未修改文件"
     );
     // Reject executable object kinds from the catalog before any table introspection:
@@ -50,10 +58,15 @@ pub(in crate::store) fn validate(transaction: &Transaction<'_>) -> Result<()> {
             .iter()
             .find(|(name, _)| table.eq_ignore_ascii_case(name))
         {
+            let legacy_messages = expected_schema == crate::store::LEGACY_SCHEMA
+                && table.eq_ignore_ascii_case("messages");
             ensure!(
-                required.iter().all(|name| columns
-                    .iter()
-                    .any(|column| column.eq_ignore_ascii_case(name))),
+                required.iter().all(|name| {
+                    (legacy_messages && name.eq_ignore_ascii_case("body_codec"))
+                        || columns
+                            .iter()
+                            .any(|column| column.eq_ignore_ascii_case(name))
+                }),
                 "项目数据表 {table} 缺少必需列"
             );
         }

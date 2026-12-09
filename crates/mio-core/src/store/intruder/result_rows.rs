@@ -175,12 +175,28 @@ pub(in crate::store::intruder) fn message_matches(
     head: &[u8],
     body: &[u8],
 ) -> Result<bool> {
-    let equal: Option<Option<bool>> = connection.query_row(
-        "SELECT CASE WHEN typeof(head)='blob' AND length(head)<=?3 AND typeof(body)='blob' AND length(body)<=?4
-            THEN head=?5 AND body=?6 END FROM messages WHERE flow=?1 AND side=?2",
-        params![id.to_string(), side, MAX_MESSAGE_HEAD as i64, MAX_BODY as i64, head, body], |row| row.get(0),
-    ).optional()?;
-    Ok(equal.flatten().unwrap_or(false))
+    let row: Option<(Option<bool>, Option<Vec<u8>>, u8)> = connection
+        .query_row(
+            "SELECT CASE WHEN typeof(head)='blob' AND length(head)<=?3 AND typeof(body)='blob' AND length(body)<=?4
+                THEN head=?5 END,
+                CASE WHEN typeof(head)='blob' AND length(head)<=?3 AND typeof(body)='blob' AND length(body)<=?4 AND head=?5
+                THEN body END,
+                body_codec
+             FROM messages WHERE flow=?1 AND side=?2",
+            params![id.to_string(), side, MAX_MESSAGE_HEAD as i64, MAX_BODY as i64, head],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((Some(true), Some(stored_body), codec)) = row else {
+        return Ok(false);
+    };
+    if codec == crate::store::BODY_CODEC_RAW {
+        return Ok(stored_body.as_slice() == body);
+    }
+    match crate::store::decode_message_body(codec, &stored_body, MAX_BODY) {
+        Ok(decoded) => Ok(decoded.as_slice() == body),
+        Err(_) => Ok(false),
+    }
 }
 
 pub(in crate::store::intruder) fn result_select() -> String {

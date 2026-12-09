@@ -45,7 +45,7 @@ fn schema_one_preserves_http_websocket_and_ext_archive_data() {
 
 #[test]
 fn legacy_ext_archive_sqlite_versions_are_rejected_readonly() {
-    for schema in [2, 24] {
+    for schema in [super::super::super::SCHEMA + 1, 24] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("legacy.mio");
         let mut store = ProjectStore::create(Some(&path)).unwrap();

@@ -20,18 +20,25 @@ use crate::{
 };
 
 pub(crate) mod audit;
+mod body_codec;
 pub(crate) mod ext_archive;
 mod ext_direct;
+#[cfg(test)]
+pub(crate) use ext_archive::http_query::http_history_snapshot;
 pub(crate) use ext_archive::http_query::{
-    http_history_snapshot, search::global_search_snapshot,
+    LiveHistoryIndex, http_history_snapshot_cached, search::global_search_snapshot,
 };
 pub use ext_archive::{inspect_mio_ext_archive, read_mio_ext_websocket_fragment};
 pub(crate) use websocket::query::websocket_query_snapshot;
 mod flows;
 mod heads;
 mod intruder;
+pub(in crate::store) mod json_validate;
 mod lifecycle;
 mod messages;
+#[cfg(test)]
+mod migrate_tests;
+mod migrate;
 mod metadata;
 mod plugin_storage;
 pub(crate) mod provenance;
@@ -53,6 +60,9 @@ mod websocket_notes;
 #[cfg(test)]
 mod workspace_tests;
 
+pub(in crate::store) use body_codec::{
+    BODY_CODEC_RAW, decode_message_body, decoded_message_body_len, encode_message_body,
+};
 use flows::{
     put_current_message, put_message, read_message, read_record, read_response_head,
     request_from_parts, response_from_parts, response_with_stream, state_code,
@@ -67,7 +77,8 @@ use messages::{
 use save::write_workspace;
 
 const APPLICATION_ID: i32 = 0x4d494f31;
-pub(in crate::store) const SCHEMA: i32 = 1;
+pub(in crate::store) const LEGACY_SCHEMA: i32 = 1;
+pub(in crate::store) const SCHEMA: i32 = 2;
 const MAX_MESSAGE_HEAD_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const FLOW_LISTENER_PORT_COLUMN: &str = "listener_port INTEGER CHECK(listener_port IS NULL OR (typeof(listener_port)='integer' AND listener_port BETWEEN 1 AND 65535))";
 pub(super) const FLOW_SOURCE_COLUMN: &str = "source TEXT CHECK(source IS NULL OR (typeof(source)='text' AND source IN ('Proxy','Repeater','Intruder','Scanner','Plugin')))";
@@ -251,6 +262,17 @@ impl ProjectStore {
             entry.total_changes = after_tc;
         }
         Ok(())
+    }
+
+    pub(crate) fn snapshot_version(&self) -> Result<(i64, i64, i64)> {
+        let dv: i64 = self
+            .connection
+            .pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let sv: i64 = self
+            .connection
+            .pragma_query_value(None, "schema_version", |row| row.get(0))?;
+        let tc = query_total_changes(&self.connection)?;
+        Ok((dv, sv, tc))
     }
 }
 

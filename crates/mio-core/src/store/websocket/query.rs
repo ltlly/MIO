@@ -61,7 +61,7 @@ pub(crate) fn websocket_query_snapshot(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     connection.busy_timeout(Duration::from_millis(500))?;
-    connection.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+    connection.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=67108864;")?;
     let interruption = cancel.clone();
     connection.progress_handler(1000, Some(move || interruption.is_cancelled()));
     let transaction = connection.unchecked_transaction()?;

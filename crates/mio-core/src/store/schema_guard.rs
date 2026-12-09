@@ -3,7 +3,7 @@ mod tests;
 
 mod tables;
 
-pub(super) use tables::validate;
+pub(super) use tables::{validate, validate_for_schema};
 
 const TABLES: &[(&str, &[&str])] = &[
     (
@@ -30,7 +30,7 @@ const TABLES: &[(&str, &[&str])] = &[
             "response_length",
         ],
     ),
-    ("messages", &["flow", "side", "head", "body"]),
+    ("messages", &["flow", "side", "head", "body", "body_codec"]),
     (
         "websocket_messages",
         &[

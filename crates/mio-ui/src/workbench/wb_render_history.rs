@@ -254,11 +254,26 @@ impl Workbench {
                 .justify_center()
                 .gap(px(10.))
                 .child(if let Some(error) = &self.detail_error {
-                    format!("无法读取消息：{error}")
+                    div()
+                        .child(format!("无法读取消息：{error}"))
+                        .into_any_element()
                 } else if self.selected_flow.is_some() {
-                    "正在读取消息详情…".into()
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_color(theme::muted_foreground())
+                        .child(crate::chrome::loading_spinner(
+                            "history-detail-loading-spinner",
+                            theme::scaled_px(16.),
+                            theme::accent(),
+                        ))
+                        .child("正在读取消息详情…")
+                        .into_any_element()
                 } else {
-                    "选择一条消息查看请求与响应".into()
+                    div()
+                        .child("选择一条消息查看请求与响应")
+                        .into_any_element()
                 })
                 .when(self.detail_error.is_some(), |this| {
                     this.child(

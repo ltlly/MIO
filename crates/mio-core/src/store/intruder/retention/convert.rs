@@ -20,7 +20,7 @@ pub(super) const DATA_SELECTORS: &[(&str, &str, &str)] = &[
     ),
     (
         "messages",
-        "flow,side,head,body",
+        "flow,side,head,body,body_codec",
         "flow IN (SELECT flow FROM main.intruder_results WHERE run=?1) ORDER BY flow,side",
     ),
     (
@@ -120,6 +120,56 @@ pub(super) fn dataset_logical_bytes(
         "Intruder Session 逻辑 RAM 数据配额不足；未复制或驱逐"
     );
     for &(table, columns, selector) in DATA_SELECTORS {
+        if table == "messages" {
+            let sql = select(
+                table,
+                "CASE typeof(flow) WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE length(CAST(flow AS BLOB)) END +
+                 CASE typeof(side) WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE length(CAST(side AS BLOB)) END +
+                 CASE typeof(head) WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE length(CAST(head AS BLOB)) END,
+                 typeof(body),
+                 CASE typeof(body) WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE length(CAST(body AS BLOB)) END,
+                 CASE WHEN typeof(body)='blob' AND body_codec!=0 THEN body END,
+                 body_codec",
+                selector,
+            );
+            let mut query = connection.prepare(&sql)?;
+            let mut rows = query.query([id.to_string()])?;
+            while let Some(row) = rows.next()? {
+                ensure!(!cancel.is_cancelled(), "Intruder 保留切换已取消；数据保留");
+                let base_bytes: u64 = row.get(0)?;
+                let body_kind: String = row.get(1)?;
+                let raw_body_bytes: u64 = row.get(2)?;
+                let stored_compressed: Option<Vec<u8>> = row.get(3)?;
+                let codec: u8 = row.get(4)?;
+                let body_bytes = if body_kind == "blob" && codec != store::BODY_CODEC_RAW {
+                    let stored = stored_compressed.unwrap_or_default();
+                    let remaining = limit.saturating_sub(total.saturating_add(base_bytes).saturating_add(ROW_ACCOUNTING_BYTES));
+                    let max_decode = usize::try_from(remaining.min(MAX_BODY as u64)).unwrap_or(MAX_BODY);
+                    match store::decoded_message_body_len(codec, &stored, max_decode) {
+                        Ok(len) => len as u64,
+                        Err(err) if err.downcast_ref::<store::body_codec::BodyTooLarge>().is_some() => {
+                            bail!(
+                                "Intruder Session 逻辑 RAM 数据配额不足（至少 {}，可用 {limit} 字节）；未复制、驱逐或溢写到磁盘",
+                                limit.saturating_add(1)
+                            );
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    raw_body_bytes
+                };
+                total = total
+                    .checked_add(base_bytes)
+                    .and_then(|t| t.checked_add(body_bytes))
+                    .and_then(|t| t.checked_add(ROW_ACCOUNTING_BYTES))
+                    .context("Intruder Session 逻辑数据计量溢出")?;
+                ensure!(
+                    total <= limit,
+                    "Intruder Session 逻辑 RAM 数据配额不足（至少 {total}，可用 {limit} 字节）；未复制、驱逐或溢写到磁盘"
+                );
+            }
+            continue;
+        }
         // Lengths are computed in SQLite before any template, payload or message reaches Rust.
         let sizes = columns.split(',').map(|column| format!(
             "CASE typeof({column}) WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE length(CAST({column} AS BLOB)) END"
@@ -308,12 +358,15 @@ fn validate_flow(connection: &Connection, summary: &FlowSummary) -> Result<()> {
     );
     let mut query = connection.prepare(
         "SELECT side,typeof(head),length(head),typeof(body),length(body),
-                CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END
+                CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END,
+                CASE WHEN typeof(body)='blob' AND length(body)<=?3 AND body_codec!=0 THEN body END,
+                body_codec
          FROM main.messages WHERE flow=?1 ORDER BY side",
     )?;
-    let mut rows = query.query(params![id, MAX_MESSAGE_HEAD])?;
+    let mut rows = query.query(params![id, MAX_MESSAGE_HEAD, MAX_BODY])?;
     while let Some(row) = rows.next()? {
         let side: u8 = row.get(0)?;
+        let body_codec: u8 = row.get(7)?;
         ensure!(
             side <= 3
                 && row.get::<_, String>(1)? == "blob"
@@ -322,6 +375,11 @@ fn validate_flow(connection: &Connection, summary: &FlowSummary) -> Result<()> {
                 && row.get::<_, usize>(4)? <= MAX_BODY,
             "Intruder 消息版本、类型或长度不受支持；数据保留"
         );
+        if body_codec != store::BODY_CODEC_RAW {
+            let stored: Vec<u8> = row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default();
+            store::decoded_message_body_len(body_codec, &stored, MAX_BODY)
+                .map_err(|_| anyhow::anyhow!("Intruder 消息版本、类型或长度不受支持；数据保留"))?;
+        }
         let bytes = row.get_ref(5)?.as_blob()?;
         if side == 0 || side == 2 {
             let _: store::OwnedRequestHead = strict_json(bytes)?;

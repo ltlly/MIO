@@ -2,6 +2,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
@@ -33,6 +34,8 @@ use crate::{
 pub(crate) mod filters;
 pub(crate) mod search;
 mod sql;
+mod live_fast;
+pub(crate) use live_fast::LiveHistoryIndex;
 
 #[cfg(test)]
 use filters::parsed_parameters;
@@ -86,6 +89,170 @@ fn live_row_metadata_checked(
     live_row_metadata_with_stored(connection, summary, fallback_listener_port, stored_meta.as_ref())
 }
 
+pub(super) struct LiveMetadataLoader<'conn> {
+    meta_stmt: rusqlite::Statement<'conn>,
+    port_stmt: rusqlite::Statement<'conn>,
+    msg_stmt: rusqlite::Statement<'conn>,
+    req_exists_stmt: rusqlite::Statement<'conn>,
+    resp_exists_stmt: rusqlite::Statement<'conn>,
+}
+
+impl<'conn> LiveMetadataLoader<'conn> {
+    pub(super) fn new(connection: &'conn Connection) -> Result<Self> {
+        Ok(Self {
+            meta_stmt: connection.prepare(
+                "SELECT CASE WHEN typeof(value)='blob' AND length(value)<=?2 THEN value END
+                 FROM main.metadata WHERE key=?1 COLLATE BINARY",
+            )?,
+            port_stmt: connection.prepare("SELECT listener_port FROM flows WHERE id=?1")?,
+            msg_stmt: connection.prepare(
+                "SELECT side,
+                    CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END
+                 FROM messages WHERE flow=?1 AND side IN (0, 1, 2, 3) ORDER BY side",
+            )?,
+            req_exists_stmt: connection.prepare(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE flow=?1 AND side IN (0,2))",
+            )?,
+            resp_exists_stmt: connection.prepare(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE flow=?1 AND side IN (1,3))",
+            )?,
+        })
+    }
+
+    pub(super) fn load_live(
+        &mut self,
+        summary: &FlowSummary,
+        known_port: Option<Option<u16>>,
+        pending: Option<&HttpHistoryPending>,
+    ) -> Result<HttpHistoryRowMetadata> {
+        let id_str = summary.id.to_string();
+        let meta_key = format!("{}{}", crate::store::messages::HTTP_HISTORY_META_PREFIX, id_str);
+        let raw_meta: Option<Option<Vec<u8>>> = self
+            .meta_stmt
+            .query_row(
+                params![&meta_key, crate::store::messages::MAX_HTTP_HISTORY_META_BYTES],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let stored_meta = raw_meta
+            .map(|bytes| {
+                let bytes = bytes.context("HTTP 历史元数据类型无效或超过 256 KiB")?;
+                let stored: crate::store::messages::StoredHttpHistoryMetadata =
+                    serde_json::from_slice(&bytes)?;
+                crate::store::messages::validate_http_history_metadata(&stored, summary.id)?;
+                Ok::<_, anyhow::Error>(stored)
+            })
+            .transpose()?;
+        if pending.is_none()
+            && let Some(stored) = &stored_meta
+        {
+            ensure!(
+                stored.revision == summary.revision,
+                "HTTP 历史元数据 revision 与流量不一致"
+            );
+        }
+        let stored_port = match known_port {
+            Some(port) => port,
+            None => self
+                .port_stmt
+                .query_row([&id_str], |row| row.get::<_, Option<u16>>(0))
+                .optional()?
+                .flatten(),
+        };
+        let listener_port = stored_port.or_else(|| pending.and_then(|p| p.listener_port));
+        let mut rows = self
+            .msg_stmt
+            .query(params![&id_str, crate::store::MAX_MESSAGE_HEAD_BYTES as i64])?;
+        let mut req_cur: Option<crate::store::OwnedRequestHead> = None;
+        let mut req_orig: Option<crate::store::OwnedRequestHead> = None;
+        let mut resp_cur: Option<crate::store::OwnedResponseHead> = None;
+        let mut resp_orig: Option<crate::store::OwnedResponseHead> = None;
+        while let Some(row) = rows.next()? {
+            let side: u8 = row.get(0)?;
+            let head_bytes: Vec<u8> = row
+                .get::<_, Option<Vec<u8>>>(1)?
+                .context("HTTP 历史消息头缺失或超过 4 MiB 限额")?;
+            match side {
+                0 => req_cur = Some(serde_json::from_slice(&head_bytes)?),
+                1 => resp_cur = Some(serde_json::from_slice(&head_bytes)?),
+                2 => req_orig = Some(serde_json::from_slice(&head_bytes)?),
+                3 => resp_orig = Some(serde_json::from_slice(&head_bytes)?),
+                _ => {}
+            }
+        }
+        drop(rows);
+        let mut meta = live_row_metadata_from_parts(
+            summary,
+            listener_port,
+            stored_meta.as_ref(),
+            req_cur,
+            req_orig,
+            resp_cur,
+            resp_orig,
+        )?;
+        if let Some(pending) = pending {
+            let request_present: bool = self.req_exists_stmt.query_row([&id_str], |row| row.get(0))?;
+            let first_resp = pending.first_response.as_ref().or(pending.response.as_ref());
+            if let Some(first_req) = &pending.first_request
+                && let Some(cur_req) = &pending.request
+                && cur_req != first_req
+            {
+                meta.has_original_request = true;
+                meta.edited = true;
+            }
+            if !request_present
+                && let Some(first_req) = &pending.first_request
+            {
+                apply_params_analysis(
+                    &mut meta,
+                    crate::store::messages::history_has_parameters(first_req),
+                );
+                (meta.cookies, meta.cookies_error) = analysis_text(history_cookies(
+                    Some(&first_req.headers),
+                    first_resp.map(|response| response.headers.as_slice()),
+                ));
+            }
+            let response_present: bool =
+                self.resp_exists_stmt.query_row([&id_str], |row| row.get(0))?;
+            if let Some(resp) = first_resp
+                && let Some(cur_resp) = &pending.response
+                && cur_resp != resp
+            {
+                meta.has_original_response = true;
+                meta.edited = true;
+            }
+            if !response_present
+                && let Some(resp) = first_resp
+            {
+                if meta.response_length.is_none() {
+                    meta.response_length = Some(crate::http::intruder_response_len(
+                        resp.version,
+                        resp.status,
+                        pending.capture_metrics.reason_phrase.as_deref(),
+                        &resp.headers,
+                        resp.body.len() as u64,
+                    ));
+                }
+                if meta.mime_type.is_empty() {
+                    let (mime, title) = crate::store::messages::response_history_values(
+                        resp,
+                        &pending.first_request_method,
+                    );
+                    meta.mime_type = mime;
+                    (meta.title, meta.title_error) = analysis_text(title);
+                }
+            }
+            if let Some(ip) = pending.capture_metrics.remote_ip {
+                meta.remote_ip = ip.to_string();
+            }
+            if pending.capture_metrics.response_received_ms.is_some() {
+                meta.response_received_ms = pending.capture_metrics.response_received_ms;
+            }
+        }
+        Ok(meta)
+    }
+}
+
 pub(in crate::store) fn live_row_metadata_with_stored(
     connection: &Connection,
     summary: &FlowSummary,
@@ -129,6 +296,26 @@ pub(in crate::store) fn live_row_metadata_with_stored(
             _ => {}
         }
     }
+    live_row_metadata_from_parts(
+        summary,
+        listener_port,
+        stored_meta,
+        req_cur,
+        req_orig,
+        resp_cur,
+        resp_orig,
+    )
+}
+
+fn live_row_metadata_from_parts(
+    summary: &FlowSummary,
+    listener_port: Option<u16>,
+    stored_meta: Option<&crate::store::messages::StoredHttpHistoryMetadata>,
+    req_cur: Option<crate::store::OwnedRequestHead>,
+    req_orig: Option<crate::store::OwnedRequestHead>,
+    resp_cur: Option<crate::store::OwnedResponseHead>,
+    resp_orig: Option<crate::store::OwnedResponseHead>,
+) -> Result<HttpHistoryRowMetadata> {
     let has_original_request = req_orig.is_some();
     let has_original_response = resp_orig.is_some();
     let edited = has_original_request || has_original_response;
@@ -469,12 +656,23 @@ impl HttpHistoryQuery {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn http_history_snapshot(
     path: &Path,
     query: &HttpHistoryQuery,
     pending: &[HttpHistoryPending],
     cancel: &CancellationToken,
 ) -> Result<HttpHistoryResult> {
+    http_history_snapshot_cached(path, query, pending, None, cancel).map(|(result, _)| result)
+}
+
+pub(crate) fn http_history_snapshot_cached(
+    path: &Path,
+    query: &HttpHistoryQuery,
+    pending: &[HttpHistoryPending],
+    cached_index: Option<Arc<LiveHistoryIndex>>,
+    cancel: &CancellationToken,
+) -> Result<(HttpHistoryResult, Option<Arc<LiveHistoryIndex>>)> {
     query.validate()?;
     ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
     let connection = Connection::open_with_flags(
@@ -482,10 +680,12 @@ pub(crate) fn http_history_snapshot(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     connection.busy_timeout(Duration::from_millis(500))?;
-    connection.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+    connection.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=67108864;",
+    )?;
     let interrupt = cancel.clone();
     connection.progress_handler(1000, Some(move || interrupt.is_cancelled()));
-    query_connection(&connection, query, pending, cancel)
+    query_connection_cached(&connection, query, pending, cached_index.as_ref(), cancel)
 }
 
 #[cfg(test)]
@@ -499,12 +699,23 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::FlowsRepo<S> {
     }
 }
 
+#[cfg(test)]
 fn query_connection(
     connection: &Connection,
     query: &HttpHistoryQuery,
     pending: &[HttpHistoryPending],
     cancel: &CancellationToken,
 ) -> Result<HttpHistoryResult> {
+    query_connection_cached(connection, query, pending, None, cancel).map(|(result, _)| result)
+}
+
+fn query_connection_cached(
+    connection: &Connection,
+    query: &HttpHistoryQuery,
+    pending: &[HttpHistoryPending],
+    cached_index: Option<&Arc<LiveHistoryIndex>>,
+    cancel: &CancellationToken,
+) -> Result<(HttpHistoryResult, Option<Arc<LiveHistoryIndex>>)> {
     query.validate()?;
     ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
     ensure!(pending.len() <= MAX_PENDING, "HTTP 恢复摘要超过 512 条");
@@ -559,6 +770,20 @@ fn query_connection(
             })
             .collect();
     let source = proxy_source(&transaction)?;
+    if source.is_none() {
+        let (result, new_index) = live_fast::query_live_only(
+            &transaction,
+            query,
+            pending,
+            &live_annotation_store,
+            live_annotations,
+            cached_index,
+            cancel,
+        )?;
+        ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
+        transaction.commit()?;
+        return Ok((result, new_index));
+    }
     let invalid_sources: usize = transaction.query_row(
         &format!("{LIVE_HISTORY} SELECT count(*) FROM live WHERE is_proxy IS NULL"),
         params!["", MAX_SUMMARY_BYTES as i64],
@@ -573,7 +798,7 @@ fn query_connection(
         validate_archive_bindings(&transaction, source, cancel)?;
     }
     let (sql, values) = history_sql(&transaction, query, source, pending, cancel)?;
-    validate_original_heads(&transaction, &sql, &values, cancel)?;
+    validate_original_heads(&transaction, pending, cancel)?;
     if query.filter.only_with_notes || query.filter.only_highlighted {
         let mut statement =
             transaction.prepare(&format!("{sql} SELECT id FROM candidates WHERE kind=0"))?;
@@ -626,7 +851,7 @@ fn query_connection(
         )?;
         ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
         transaction.commit()?;
-        return Ok(result);
+        return Ok((result, None));
     }
     let order = order_sql(query.sort.column, query.sort.ascending);
     let mut bytes = 0usize;
@@ -783,16 +1008,19 @@ fn query_connection(
     drop(rows);
     drop(statement);
     transaction.commit()?;
-    Ok(HttpHistoryResult {
-        total,
-        rows: page,
-        selected_rows,
-        selected_matches,
-        selected_ranks,
-        live_annotations,
-        live_numbers,
-        row_metadata,
-    })
+    Ok((
+        HttpHistoryResult {
+            total,
+            rows: page,
+            selected_rows,
+            selected_matches,
+            selected_ranks,
+            live_annotations,
+            live_numbers,
+            row_metadata,
+        },
+        None,
+    ))
 }
 
 fn read_history_row(

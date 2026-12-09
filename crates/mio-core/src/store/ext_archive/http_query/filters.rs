@@ -84,31 +84,117 @@ pub(crate) fn infer_history_mime(headers: &[Header], body: &[u8]) -> HistoryMime
     sniff_history_mime(body).unwrap_or(HistoryMime::OtherBinary)
 }
 
+pub(super) fn classify_live_mime_with_decoder(
+    content_type: Option<&[u8]>,
+    body_len: Option<i64>,
+    stored_body: Option<&[u8]>,
+    codec: u8,
+    need_utf8_distinction: bool,
+    decoder: &mut crate::store::body_codec::ReusableBodyDecoder,
+    scratch: &mut Vec<u8>,
+) -> Result<HistoryMime> {
+    if body_len.is_some_and(|length| length > MAX_BODY as i64) {
+        bail!("HTTP MIME 筛选响应正文超过 16 MiB；未返回部分结果");
+    }
+    if let Some(ct_bytes) = content_type {
+        let essence = String::from_utf8_lossy(ct_bytes)
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if let Some(mime) = history_mime_from_content_type(&essence) {
+            if body_len.is_some_and(|length| length > 0) {
+                let stored = stored_body.context("HTTP 历史响应正文缺失")?;
+                decoder
+                    .check_decoded_len(codec, stored, MAX_BODY)
+                    .map_err(|err| {
+                        if err
+                            .downcast_ref::<crate::store::body_codec::BodyTooLarge>()
+                            .is_some()
+                        {
+                            anyhow::anyhow!("HTTP MIME 筛选响应正文超过 16 MiB；未返回部分结果")
+                        } else {
+                            err
+                        }
+                    })?;
+            }
+            return Ok(mime);
+        }
+    }
+    if body_len.is_none_or(|length| length <= 0) {
+        return Ok(HistoryMime::OtherBinary);
+    }
+    let stored = stored_body.context("HTTP 历史响应正文缺失")?;
+    decoder
+        .decode_prefix_and_check_len(codec, stored, 16, MAX_BODY, scratch)
+        .map_err(|err| {
+            if err
+                .downcast_ref::<crate::store::body_codec::BodyTooLarge>()
+                .is_some()
+            {
+                anyhow::anyhow!("HTTP MIME 筛选响应正文超过 16 MiB；未返回部分结果")
+            } else {
+                err
+            }
+        })?;
+    if scratch.is_empty() {
+        return Ok(HistoryMime::OtherBinary);
+    }
+    if let Some(mime) = sniff_history_mime_magic(scratch) {
+        return Ok(mime);
+    }
+    if !need_utf8_distinction {
+        return Ok(HistoryMime::OtherText);
+    }
+    decoder
+        .decode_full_into(codec, stored, MAX_BODY, scratch)
+        .map_err(|err| {
+            if err
+                .downcast_ref::<crate::store::body_codec::BodyTooLarge>()
+                .is_some()
+            {
+                anyhow::anyhow!("HTTP MIME 筛选响应正文超过 16 MiB；未返回部分结果")
+            } else {
+                err
+            }
+        })?;
+    Ok(if std::str::from_utf8(scratch).is_ok() {
+        HistoryMime::OtherText
+    } else {
+        HistoryMime::OtherBinary
+    })
+}
+
 pub(super) fn history_mime_from_live(
     connection: &Connection,
     id: &Uuid,
     pending: Option<&HttpHistoryPending>,
+    need_utf8_distinction: bool,
+    decoder: &mut crate::store::body_codec::ReusableBodyDecoder,
+    scratch: &mut Vec<u8>,
     cancel: &CancellationToken,
 ) -> Result<HistoryMime> {
     ensure!(!cancel.is_cancelled(), "HTTP MIME 筛选已取消");
-    type RawMessageRow = (String, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>);
+    type RawMessageRow = (String, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>, u8);
     let id = id.to_string();
     let row: Option<RawMessageRow> = connection
         .query_row(
             "SELECT typeof(head),
                 CASE WHEN typeof(body)='blob' THEN length(body) END,
                 CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END,
-                CASE WHEN typeof(body)='blob' AND length(body)<=?3 THEN body END
+                CASE WHEN typeof(body)='blob' AND length(body)<=?3 THEN body END,
+                body_codec
              FROM messages WHERE flow=?1 AND side IN (3, 1) ORDER BY side DESC LIMIT 1",
             params![
                 &id,
                 crate::store::MAX_MESSAGE_HEAD_BYTES as i64,
                 MAX_BODY as i64
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
-    let Some((kind, length, head, body)) = row else {
+    let Some((kind, length, head, stored_body, codec)) = row else {
         if let Some(response) = pending.and_then(|pending| {
             pending
                 .first_response
@@ -126,12 +212,20 @@ pub(super) fn history_mime_from_live(
     if let Some(stream) = &head.stream {
         stream.validate()?;
     }
-    let body = match length {
-        None => Vec::new(),
-        Some(length) if length <= MAX_BODY as i64 => body.context("HTTP 历史响应正文缺失")?,
-        Some(_) => bail!("HTTP MIME 筛选响应正文超过 16 MiB；未返回部分结果"),
-    };
-    Ok(infer_history_mime(&head.headers, &body))
+    let content_type = head
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("content-type"))
+        .map(|header| header.value.as_slice());
+    classify_live_mime_with_decoder(
+        content_type,
+        length,
+        stored_body.as_deref(),
+        codec,
+        need_utf8_distinction,
+        decoder,
+        scratch,
+    )
 }
 
 pub(super) fn history_mime_from_archive(
@@ -155,7 +249,7 @@ pub(super) fn history_mime_from_archive(
     Ok(infer_history_mime(&headers, body))
 }
 
-fn history_mime_from_content_type(essence: &str) -> Option<HistoryMime> {
+pub(in crate::store) fn history_mime_from_content_type(essence: &str) -> Option<HistoryMime> {
     let value = essence.strip_suffix('+').unwrap_or(essence);
     match value {
         "text/html" | "application/xhtml+xml" => Some(HistoryMime::Html),
@@ -168,6 +262,7 @@ fn history_mime_from_content_type(essence: &str) -> Option<HistoryMime> {
         "image/png" | "image/gif" | "image/jpeg" | "image/bmp" | "image/webp" | "image/x-icon"
         | "image/svg+xml" => Some(HistoryMime::Images),
         "application/x-shockwave-flash" | "application/futuresplash" => Some(HistoryMime::Flash),
+        "application/json" => Some(HistoryMime::OtherText),
         _ if value.starts_with("text/") || value.ends_with("+xml") || value.ends_with("+json") => {
             Some(HistoryMime::OtherText)
         }
@@ -175,7 +270,7 @@ fn history_mime_from_content_type(essence: &str) -> Option<HistoryMime> {
     }
 }
 
-fn sniff_history_mime(body: &[u8]) -> Option<HistoryMime> {
+pub(super) fn sniff_history_mime_magic(body: &[u8]) -> Option<HistoryMime> {
     const MAGIC: &[(&[u8], HistoryMime)] = &[
         (b"%PDF-", HistoryMime::OtherBinary),
         (b"\x89PNG\r\n\x1a\n", HistoryMime::Images),
@@ -200,9 +295,15 @@ fn sniff_history_mime(body: &[u8]) -> Option<HistoryMime> {
             return Some(*mime);
         }
     }
-    std::str::from_utf8(body)
-        .is_ok()
-        .then_some(HistoryMime::OtherText)
+    None
+}
+
+fn sniff_history_mime(body: &[u8]) -> Option<HistoryMime> {
+    sniff_history_mime_magic(body).or_else(|| {
+        std::str::from_utf8(body)
+            .is_ok()
+            .then_some(HistoryMime::OtherText)
+    })
 }
 
 pub(super) fn search_matcher(filter: &HttpHistoryFilter) -> Result<Option<regex::bytes::Regex>> {
@@ -400,6 +501,7 @@ pub(super) fn parameterized_live_request(
     connection: &Connection,
     id: Uuid,
     pending: Option<&HttpHistoryPending>,
+    decoder: &mut crate::store::body_codec::ReusableBodyDecoder,
     cancel: &CancellationToken,
 ) -> Result<bool> {
     let id = id.to_string();
@@ -415,19 +517,33 @@ pub(super) fn parameterized_live_request(
         let head: crate::store::OwnedRequestHead =
             serde_json::from_slice(&head.context("HTTP 历史原始请求头损坏或超过 4 MiB 限额")?)?;
         ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
-        let (kind, length, body): (String, Option<usize>, Option<Vec<u8>>) = connection
+        let (kind, length, stored_body, codec): (String, Option<usize>, Option<Vec<u8>>, u8) = connection
             .query_row(
-                "SELECT typeof(body),length(body),CASE WHEN typeof(body)='blob' AND length(body)<=?2 THEN body END
+                "SELECT typeof(body),length(body),CASE WHEN typeof(body)='blob' AND length(body)<=?2 THEN body END,body_codec
              FROM messages WHERE flow=?1 AND side=?3",
                 params![&id, crate::intruder::MAX_AUTO_BYTES as i64, side],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
         ensure!(kind == "blob", "HTTP 原始请求正文不是二进制");
         ensure!(
             length.is_some_and(|length| length <= crate::intruder::MAX_AUTO_BYTES),
             crate::intruder::AutomaticParameterLimit("Auto § 最多解析 4 MiB（MIO 资源限额）")
         );
-        let body = body.context("HTTP 原始请求正文缺失")?;
+        let stored = stored_body.context("HTTP 原始请求正文缺失")?;
+        let body = decoder.decode_to_vec(
+            codec,
+            &stored,
+            crate::intruder::MAX_AUTO_BYTES,
+        )
+        .map_err(|err| {
+            if err.downcast_ref::<crate::store::body_codec::BodyTooLarge>().is_some() {
+                anyhow::Error::new(crate::intruder::AutomaticParameterLimit(
+                    "Auto § 最多解析 4 MiB（MIO 资源限额）",
+                ))
+            } else {
+                err
+            }
+        })?;
         history_body_has_parameters(&head.headers, &body, cancel)
     } else {
         let pending = pending.context("HTTP 参数筛选缺少原始请求；未使用编辑版替代")?;
