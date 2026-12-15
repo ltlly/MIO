@@ -396,8 +396,23 @@ async fn pause_resume_and_idle_cancel_use_the_live_scheduler_without_replaying_p
                 );
                 origin.await.unwrap()
             } else {
+                let mut saw_change = false;
                 while let Ok(event) = client.events.try_recv() {
                     assert!(!matches!(event, Event::Error { .. }));
+                    if matches!(event, Event::IntruderChanged { project: key } if key == project) {
+                        saw_change = true;
+                    }
+                }
+                if saw_change {
+                    // Acknowledge the coalesced notice so idle cancel -> Stopped is not suppressed.
+                    revision += 1;
+                    let page = results(&mut client, project, run_id, revision, None, 2)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        (page.run.state, page.run.completed),
+                        (IntruderRunState::Paused, 1)
+                    );
                 }
                 cancel.cancel();
                 // Await a state change without sending a command that would wake the scheduler.
