@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use tokio_util::sync::CancellationToken;
 
 use super::super::{APPLICATION_ID, SCHEMA, metadata, schema_guard, websocket_notes};
@@ -302,14 +302,22 @@ pub(super) fn search_page(
          FROM websocket_messages w LEFT JOIN websocket_payloads p ON w.id=p.message
          WHERE w.id=?1"
     ))?;
-    let mut original_statement = connection.prepare(&format!(
-        "SELECT o.message,typeof(o.body),
-            CASE WHEN typeof(o.body)='blob' THEN length(o.body) END,
-            CASE WHEN ?2!=0 AND typeof(o.body)='blob' AND length(o.body)<={MAX_BODY}
-                THEN o.body END
-         FROM websocket_messages w LEFT JOIN websocket_originals o ON w.id=o.message
-         WHERE w.id=?1"
-    ))?;
+    let mut original_statement = matcher
+        .as_ref()
+        .map(|_| {
+            connection.prepare(&format!(
+                "SELECT o.message,typeof(o.body),
+                    CASE WHEN typeof(o.body)='blob' THEN length(o.body) END,
+                    CASE WHEN ?2!=0 AND typeof(o.body)='blob' AND length(o.body)<={MAX_BODY}
+                        THEN o.body END
+                 FROM websocket_messages w LEFT JOIN websocket_originals o ON w.id=o.message
+                 WHERE w.id=?1"
+            ))
+        })
+        .transpose()?;
+    let mut notes_statement = script
+        .map(|_| connection.prepare("SELECT COALESCE(text, '') FROM websocket_notes WHERE message=?1"))
+        .transpose()?;
     let mut result = WebSocketHistoryResult {
         total: 0,
         rows: Vec::with_capacity(query.limit.min(1024)),
@@ -356,8 +364,8 @@ pub(super) fn search_page(
                 );
                 bytes
             };
-            let original_bytes = {
-                let mut orig_rows = original_statement.query(params![id.to_string(), 1_i64])?;
+            let original_bytes = if let Some(orig_stmt) = original_statement.as_mut() {
+                let mut orig_rows = orig_stmt.query(params![id.to_string(), 1_i64])?;
                 if let Some(orig_row) = orig_rows.next()?
                     && orig_row.get::<_, Option<String>>(0)?.is_some()
                 {
@@ -383,26 +391,31 @@ pub(super) fn search_page(
                 } else {
                     None
                 }
+            } else {
+                None
             };
             (final_bytes, original_bytes)
         };
         let term_matches = match &matcher {
             Some(matcher) => {
-                (match_payload(&final_bytes, expected_length, matcher, cancel)?
-                    || original_bytes.as_ref().is_some_and(|orig| {
-                        match_payload(orig, orig.len() as u64, matcher, cancel).unwrap_or(false)
-                    }))
-                    != query.filter.negative
+                let final_matched = match_payload(&final_bytes, expected_length, matcher, cancel)?;
+                let orig_matched = if !final_matched
+                    && let Some(orig) = original_bytes.as_ref()
+                {
+                    match_payload(orig, orig.len() as u64, matcher, cancel)?
+                } else {
+                    false
+                };
+                (final_matched || orig_matched) != query.filter.negative
             }
             None => true,
         };
         let script_matches = if term_matches && let Some(script) = script {
-            let notes: String = connection
-                .query_row(
-                    "SELECT COALESCE(text, '') FROM websocket_notes WHERE message=?1",
-                    [id.to_string()],
-                    |r| r.get(0),
-                )
+            let notes: String = notes_statement
+                .as_mut()
+                .expect("notes_statement initialized when script is Some")
+                .query_row([id.to_string()], |r| r.get(0))
+                .optional()?
                 .unwrap_or_default();
             let in_scope = scope.as_ref().is_some_and(|s| s.is_url_in_scope(&summary.url));
             crate::http::eval_ws_filter_script_with_scope(

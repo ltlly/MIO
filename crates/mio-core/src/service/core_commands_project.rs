@@ -194,8 +194,9 @@ impl State {
                     .then(|| self.store.metadata().workspace().ok())
                     .flatten();
                 let save_path = path.as_deref().filter(|_| !same_path);
+                let pending_provenance = self.storage.provenance.snapshot_all();
                 let (path, total_bytes, (websocket_notes, ext_http_notes, ext_http_highlights)) =
-                    self.store.save_with_notes(
+                    self.store.save_with_notes_and_provenance(
                         save_path,
                         (
                             workspace.as_ref(),
@@ -206,6 +207,7 @@ impl State {
                         self.storage.recovery.make_contiguous(),
                         self.storage.websocket_recovery.make_contiguous(),
                         &self.intruder.recovery,
+                        &pending_provenance,
                         &self.cancel,
                     )?;
                 let mut live_ids: Vec<FlowId> = ext_http_notes
@@ -230,6 +232,18 @@ impl State {
                 self.intruder.recovery_reason_phrases.clear();
                 self.store.cancel_queries_with(self.cancel.clone());
                 self.ai_ipc.refresh_cancel_if_idle(&self.cancel);
+                for (flow_id, _) in &pending_provenance {
+                    if self
+                        .store
+                        .flows()
+                        .read_optional(*flow_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        self.storage.provenance.remove(*flow_id);
+                    }
+                }
                 self.flush_all_provenance_to_store();
                 if let Some(workspace) = workspace {
                     Box::pin(self.publish_saved_workspace(

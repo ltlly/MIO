@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -49,6 +50,21 @@ enum CachedMime {
     },
 }
 
+#[derive(Default)]
+struct LiveSortScratch {
+    meta_params_text: Option<String>,
+    meta_mime: Option<String>,
+    meta_title: Option<String>,
+    meta_title_error: Option<String>,
+    meta_cookies: Option<String>,
+    meta_cookies_error: Option<String>,
+    meta_remote_ip: Option<String>,
+    meta_response_received_ms: Option<i64>,
+    meta_time_known: Option<bool>,
+    req_sort_head: Option<Box<crate::store::OwnedRequestHead>>,
+    resp_sort_head: Option<Box<crate::store::OwnedResponseHead>>,
+}
+
 struct LiveEntry {
     id: Uuid,
     id_str: String,
@@ -73,30 +89,32 @@ struct LiveEntry {
     meta_listener_port: Option<i64>,
     meta_response_length: Option<i64>,
     meta_edited: bool,
-    meta_params_text: Option<String>,
-    meta_mime: Option<String>,
-    meta_title: Option<String>,
-    meta_title_error: Option<String>,
-    meta_cookies: Option<String>,
-    meta_cookies_error: Option<String>,
-    meta_remote_ip: Option<String>,
-    meta_response_received_ms: Option<i64>,
-    meta_time_known: Option<bool>,
 
     computed_resp_len: Option<i64>,
     mime_check: CachedMime,
-
-    req_sort_head: Option<Box<crate::store::OwnedRequestHead>>,
-    resp_sort_head: Option<Box<crate::store::OwnedResponseHead>>,
+    sort_scratch: Option<Box<LiveSortScratch>>,
 
     capture_number: u64,
 }
 
+impl LiveEntry {
+    fn sort_scratch(&self) -> Option<&LiveSortScratch> {
+        self.sort_scratch.as_deref()
+    }
+
+    fn sort_scratch_mut(&mut self) -> &mut LiveSortScratch {
+        self.sort_scratch
+            .get_or_insert_with(|| Box::new(LiveSortScratch::default()))
+    }
+}
+
 pub(crate) struct LiveHistoryIndex {
-    entries: Vec<LiveEntry>,
+    entries: Vec<Arc<LiveEntry>>,
+    id_to_idx: HashMap<Uuid, usize>,
     mime_checked: bool,
     all_have_port: bool,
     all_resp_have_len: bool,
+    has_unnumbered: bool,
 }
 
 fn cmp_ascii_nocase(a: &str, b: &str) -> Ordering {
@@ -235,7 +253,7 @@ enum ClassifiedFlow {
     NonProxy,
     Proxy {
         duplicate_key: bool,
-        entry: Option<LiveEntry>,
+        entry: Option<Box<LiveEntry>>,
     },
 }
 
@@ -261,7 +279,7 @@ fn classify_raw_flow(raw: RawFlowRow) -> Result<ClassifiedFlow> {
         } => {
             let entry = if raw.col_source_is_proxy {
                 let id = Uuid::parse_str(&raw.id_str)?;
-                Some(LiveEntry {
+                Some(Box::new(LiveEntry {
                     id,
                     id_str: raw.id_str,
                     started: raw.started,
@@ -283,21 +301,11 @@ fn classify_raw_flow(raw: RawFlowRow) -> Result<ClassifiedFlow> {
                     meta_listener_port: None,
                     meta_response_length: None,
                     meta_edited: false,
-                    meta_params_text: None,
-                    meta_mime: None,
-                    meta_title: None,
-                    meta_title_error: None,
-                    meta_cookies: None,
-                    meta_cookies_error: None,
-                    meta_remote_ip: None,
-                    meta_response_received_ms: None,
-                    meta_time_known: None,
                     computed_resp_len: None,
                     mime_check: CachedMime::Unchecked,
-                    req_sort_head: None,
-                    resp_sort_head: None,
+                    sort_scratch: None,
                     capture_number: 0,
-                })
+                }))
             } else {
                 None
             };
@@ -470,14 +478,41 @@ fn classify_mime_fast(
     }
 }
 
-fn flush_msg_batch(
-    batch: &mut Vec<RawMsgGroup>,
-    batch_bytes: &mut usize,
-    entries: &mut [LiveEntry],
+#[derive(Clone, Copy)]
+struct MsgParseConfig {
     mime_enabled: bool,
     need_req_sort_head: bool,
     need_resp_sort_head: bool,
     workers: usize,
+}
+
+fn apply_parsed_msg_group(entry: &mut LiveEntry, item: ParsedMsgGroup) {
+    entry.db_edited = item.db_edited;
+    if item.has_req {
+        entry.has_db_request = true;
+        entry.orig_method = item.orig_method;
+        entry.orig_url = item.orig_url;
+        entry.head_capture_number = item.head_capture_number;
+        if let Some(req_head) = item.req_sort_head {
+            entry.sort_scratch_mut().req_sort_head = Some(req_head);
+        }
+    }
+    if item.has_resp {
+        entry.has_db_response = true;
+        entry.orig_status = item.orig_status;
+        entry.computed_resp_len = item.computed_resp_len;
+        if let Some(resp_head) = item.resp_sort_head {
+            entry.sort_scratch_mut().resp_sort_head = Some(resp_head);
+        }
+        entry.mime_check = item.mime_check;
+    }
+}
+
+fn flush_msg_batch(
+    batch: &mut Vec<RawMsgGroup>,
+    batch_bytes: &mut usize,
+    entries: &mut [LiveEntry],
+    cfg: MsgParseConfig,
     cancel: &CancellationToken,
 ) -> Result<()> {
     if batch.is_empty() {
@@ -486,12 +521,12 @@ fn flush_msg_batch(
     ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
     let items = std::mem::take(batch);
     let total_bytes = std::mem::take(batch_bytes);
-    let parsed_list: Vec<ParsedMsgGroup> = if workers > 1
+    let parsed_list: Vec<ParsedMsgGroup> = if cfg.workers > 1
         && items.len() >= MSG_PARALLEL_MIN_FLOWS
         && total_bytes >= MSG_PARALLEL_MIN_BYTES
     {
-        let chunk_size = items.len().div_ceil(workers);
-        let mut chunks: Vec<Vec<RawMsgGroup>> = Vec::with_capacity(workers);
+        let chunk_size = items.len().div_ceil(cfg.workers);
+        let mut chunks: Vec<Vec<RawMsgGroup>> = Vec::with_capacity(cfg.workers);
         let mut iter = items.into_iter();
         loop {
             let chunk: Vec<RawMsgGroup> = iter.by_ref().take(chunk_size).collect();
@@ -512,9 +547,9 @@ fn flush_msg_batch(
                             }
                             out.push(parse_msg_group(
                                 group,
-                                mime_enabled,
-                                need_req_sort_head,
-                                need_resp_sort_head,
+                                cfg.mime_enabled,
+                                cfg.need_req_sort_head,
+                                cfg.need_resp_sort_head,
                             )?);
                         }
                         Ok(out)
@@ -539,32 +574,290 @@ fn flush_msg_batch(
             }
             out.push(parse_msg_group(
                 group,
-                mime_enabled,
-                need_req_sort_head,
-                need_resp_sort_head,
+                cfg.mime_enabled,
+                cfg.need_req_sort_head,
+                cfg.need_resp_sort_head,
             )?);
         }
         out
     };
     for item in parsed_list {
-        let entry = &mut entries[item.idx];
-        entry.db_edited = item.db_edited;
-        if item.has_req {
-            entry.has_db_request = true;
-            entry.orig_method = item.orig_method;
-            entry.orig_url = item.orig_url;
-            entry.head_capture_number = item.head_capture_number;
-            entry.req_sort_head = item.req_sort_head;
-        }
-        if item.has_resp {
-            entry.has_db_response = true;
-            entry.orig_status = item.orig_status;
-            entry.computed_resp_len = item.computed_resp_len;
-            entry.resp_sort_head = item.resp_sort_head;
-            entry.mime_check = item.mime_check;
-        }
+        let idx = item.idx;
+        apply_parsed_msg_group(&mut entries[idx], item);
     }
     Ok(())
+}
+
+fn try_apply_incremental_deltas(
+    transaction: &Transaction<'_>,
+    base: &LiveHistoryIndex,
+    deltas: &[Uuid],
+    cancel: &CancellationToken,
+) -> Result<Option<Arc<LiveHistoryIndex>>> {
+    if base.has_unnumbered {
+        return Ok(None);
+    }
+    let mut entries = base.entries.clone();
+    let mut id_to_idx = base.id_to_idx.clone();
+    let mut flow_stmt = transaction.prepare(
+        "SELECT id, started, source, summary, listener_port, capture_number, response_length
+         FROM flows WHERE id=?1",
+    )?;
+    let mut msg_stmt_basic = (!base.mime_checked)
+        .then(|| {
+            transaction.prepare(
+                "SELECT side, typeof(head), head FROM messages WHERE flow=?1 ORDER BY side",
+            )
+        })
+        .transpose()?;
+    let mut msg_stmt_mime = base
+        .mime_checked
+        .then(|| {
+            transaction.prepare(
+                "SELECT side, typeof(head), head,
+                        CASE WHEN side IN (1, 3) AND typeof(body)='blob' THEN length(body) END,
+                        CASE WHEN side IN (1, 3) THEN body_codec END,
+                        CASE WHEN side IN (1, 3) AND typeof(body)='blob' AND body_codec=2 AND length(body)<=?2 THEN substr(body, 1, 18) END
+                 FROM messages WHERE flow=?1 ORDER BY side",
+            )
+        })
+        .transpose()?;
+    let mut meta_stmt = transaction.prepare(
+        "SELECT CASE WHEN typeof(value)='blob' AND length(value)<=262144 THEN value END
+         FROM main.metadata WHERE key=?1",
+    )?;
+
+    let remove_entry = |id: Uuid,
+                        entries: &mut Vec<Arc<LiveEntry>>,
+                        id_to_idx: &mut HashMap<Uuid, usize>| {
+        if let Some(idx) = id_to_idx.remove(&id) {
+            entries.swap_remove(idx);
+            if idx < entries.len() {
+                let swapped_id = entries[idx].id;
+                id_to_idx.insert(swapped_id, idx);
+            }
+        }
+    };
+
+    for &delta_id in deltas {
+        ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
+        let id_str = delta_id.to_string();
+        let raw_opt: Option<RawFlowRow> = flow_stmt
+            .query_row([&id_str], |row| {
+                let col_source_is_proxy = match row.get_ref(2)? {
+                    ValueRef::Text(bytes) => bytes == b"Proxy",
+                    _ => false,
+                };
+                let summary_blob = match row.get_ref(3)? {
+                    ValueRef::Blob(bytes) => Some(bytes.to_vec()),
+                    _ => None,
+                };
+                Ok(RawFlowRow {
+                    id_str: row.get_ref(0)?.as_str()?.to_owned(),
+                    started: row.get(1)?,
+                    col_source_is_proxy,
+                    summary_blob,
+                    denorm_listener_port: row.get(4)?,
+                    denorm_capture_number: row.get(5)?,
+                    denorm_response_length: row.get(6)?,
+                })
+            })
+            .optional()?;
+        let Some(raw) = raw_opt else {
+            remove_entry(delta_id, &mut entries, &mut id_to_idx);
+            continue;
+        };
+        let ClassifiedFlow::Proxy {
+            duplicate_key,
+            entry,
+        } = classify_raw_flow(raw)?
+        else {
+            remove_entry(delta_id, &mut entries, &mut id_to_idx);
+            continue;
+        };
+        ensure!(
+            !duplicate_key,
+            "HTTP 历史摘要 JSON 损坏或包含重复字段；未按有歧义的值筛选"
+        );
+        let Some(mut entry) = entry else {
+            remove_entry(delta_id, &mut entries, &mut id_to_idx);
+            continue;
+        };
+
+        let mut has_req = false;
+        let mut req_head_is_blob = false;
+        let mut req_head_buf: Vec<u8> = Vec::new();
+        let mut has_side_2 = false;
+        let mut has_resp = false;
+        let mut resp_head_is_blob = false;
+        let mut resp_head_buf: Vec<u8> = Vec::new();
+        let mut has_side_3 = false;
+        let mut resp_body_len: Option<i64> = None;
+        let mut resp_body_codec: u8 = 0;
+        let mut resp_zstd_prefix: Vec<u8> = Vec::new();
+
+        if let Some(stmt) = msg_stmt_mime.as_mut() {
+            let mut rows = stmt.query(params![&entry.id_str, MAX_BODY as i64])?;
+            while let Some(row) = rows.next()? {
+                let side: i64 = row.get(0)?;
+                match side {
+                    0 | 2 if side == 2 || !has_side_2 => {
+                        has_req = true;
+                        if side == 2 {
+                            has_side_2 = true;
+                        }
+                        req_head_is_blob = row.get_ref(1)?.as_str().ok() == Some("blob");
+                        req_head_buf.clear();
+                        if req_head_is_blob
+                            && let ValueRef::Blob(bytes) = row.get_ref(2)?
+                        {
+                            req_head_buf.extend_from_slice(bytes);
+                        }
+                    }
+                    1 | 3 if side == 3 || !has_side_3 => {
+                        has_resp = true;
+                        if side == 3 {
+                            has_side_3 = true;
+                        }
+                        resp_head_is_blob = row.get_ref(1)?.as_str().ok() == Some("blob");
+                        resp_head_buf.clear();
+                        if resp_head_is_blob
+                            && let ValueRef::Blob(bytes) = row.get_ref(2)?
+                        {
+                            resp_head_buf.extend_from_slice(bytes);
+                        }
+                        resp_body_len = row.get(3)?;
+                        resp_body_codec = row.get::<_, Option<u8>>(4)?.unwrap_or(0);
+                        resp_zstd_prefix.clear();
+                        if let ValueRef::Blob(bytes) = row.get_ref(5)? {
+                            resp_zstd_prefix.extend_from_slice(bytes);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(stmt) = msg_stmt_basic.as_mut() {
+            let mut rows = stmt.query([&entry.id_str])?;
+            while let Some(row) = rows.next()? {
+                let side: i64 = row.get(0)?;
+                match side {
+                    0 | 2 if side == 2 || !has_side_2 => {
+                        has_req = true;
+                        if side == 2 {
+                            has_side_2 = true;
+                        }
+                        req_head_is_blob = row.get_ref(1)?.as_str().ok() == Some("blob");
+                        req_head_buf.clear();
+                        if req_head_is_blob
+                            && let ValueRef::Blob(bytes) = row.get_ref(2)?
+                        {
+                            req_head_buf.extend_from_slice(bytes);
+                        }
+                    }
+                    1 | 3 if side == 3 || !has_side_3 => {
+                        has_resp = true;
+                        if side == 3 {
+                            has_side_3 = true;
+                        }
+                        resp_head_is_blob = row.get_ref(1)?.as_str().ok() == Some("blob");
+                        resp_head_buf.clear();
+                        if resp_head_is_blob
+                            && let ValueRef::Blob(bytes) = row.get_ref(2)?
+                        {
+                            resp_head_buf.extend_from_slice(bytes);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let need_compute_len = base.all_resp_have_len && entry.denorm_response_length.is_none();
+        let parsed = parse_msg_group(
+            RawMsgGroup {
+                idx: 0,
+                has_req,
+                req_head_is_blob,
+                req_head_buf,
+                has_side_2,
+                has_resp,
+                resp_head_is_blob,
+                resp_head_buf,
+                has_side_3,
+                resp_body_len,
+                resp_body_codec,
+                resp_zstd_prefix,
+                need_compute_len,
+                summary_response_bytes: entry.summary_response_bytes,
+            },
+            base.mime_checked,
+            false,
+            false,
+        )?;
+        apply_parsed_msg_group(&mut entry, parsed);
+        ensure!(
+            entry.has_db_request,
+            "HTTP 历史原始消息头缺失、损坏或包含重复字段"
+        );
+
+        let need_meta = entry.denorm_capture_number.is_none()
+            || (base.all_have_port && entry.denorm_listener_port.is_none())
+            || (base.all_resp_have_len
+                && !entry.has_db_response
+                && entry.orig_status.is_some()
+                && entry.denorm_response_length.is_none());
+        if need_meta {
+            let meta_key = format!(
+                "{}{}",
+                crate::store::messages::HTTP_HISTORY_META_PREFIX,
+                entry.id_str
+            );
+            if let Some(Some(bytes)) = meta_stmt
+                .query_row([&meta_key], |row| row.get::<_, Option<Vec<u8>>>(0))
+                .optional()?
+                && let Ok(stored) =
+                    serde_json::from_slice::<crate::store::messages::StoredHttpHistoryMetadata>(
+                        &bytes,
+                    )
+            {
+                let m = stored.metadata;
+                entry.meta_capture_number = m.capture_number.filter(|&n| n > 0);
+                entry.meta_listener_port = m.listener_port.filter(|&p| p > 0).map(i64::from);
+                entry.meta_response_length =
+                    m.response_length.and_then(|l| i64::try_from(l).ok());
+            }
+        }
+
+        let Some(capture_number) = entry
+            .denorm_capture_number
+            .filter(|&n| n > 0)
+            .map(|n| n as u64)
+            .or(entry.meta_capture_number)
+            .or(entry.head_capture_number.filter(|&n| n > 0))
+        else {
+            return Ok(None);
+        };
+        entry.capture_number = capture_number;
+        entry.sort_scratch = None;
+
+        let arc_entry = Arc::new(*entry);
+        if let Some(&idx) = id_to_idx.get(&delta_id) {
+            entries[idx] = arc_entry;
+        } else {
+            let idx = entries.len();
+            id_to_idx.insert(delta_id, idx);
+            entries.push(arc_entry);
+        }
+    }
+
+    Ok(Some(Arc::new(LiveHistoryIndex {
+        entries,
+        id_to_idx,
+        mime_checked: base.mime_checked,
+        all_have_port: base.all_have_port,
+        all_resp_have_len: base.all_resp_have_len,
+        has_unnumbered: false,
+    })))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -574,7 +867,7 @@ pub(super) fn query_live_only(
     pending: &[HttpHistoryPending],
     live_annotation_store: &BTreeMap<Uuid, LiveHttpAnnotation>,
     live_annotations: Vec<crate::LiveHttpAnnotationEntry>,
-    cached_index: Option<&Arc<LiveHistoryIndex>>,
+    cached_index: Option<(&Arc<LiveHistoryIndex>, &[Uuid])>,
     cancel: &CancellationToken,
 ) -> Result<(HttpHistoryResult, Option<Arc<LiveHistoryIndex>>)> {
     ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
@@ -614,27 +907,52 @@ pub(super) fn query_live_only(
         && !need_req_sort_head
         && !need_resp_sort_head
         && !need_meta_for_sort
-        && cached_index.is_some_and(|c| {
+        && cached_index.is_some_and(|(c, _)| {
             (!mime_enabled || c.mime_checked)
                 && (!need_port || c.all_have_port)
                 && (!need_resp_length || c.all_resp_have_len)
         });
 
     if can_use_cache {
-        let index = cached_index.expect("checked can_use_cache");
-        let result = filter_sort_and_materialize(
-            transaction,
-            &index.entries,
-            query,
-            pending,
-            live_annotation_store,
-            live_annotations,
-            mime_enabled,
-            script_active,
-            cancel,
-        )?;
-        return Ok((result, None));
+        let (index, deltas) = cached_index.expect("checked can_use_cache");
+        if deltas.is_empty() {
+            let result = filter_sort_and_materialize(
+                transaction,
+                &index.entries,
+                query,
+                pending,
+                live_annotation_store,
+                live_annotations,
+                mime_enabled,
+                script_active,
+                cancel,
+            )?;
+            return Ok((result, None));
+        }
+        if let Some(patched) = try_apply_incremental_deltas(transaction, index, deltas, cancel)? {
+            let result = filter_sort_and_materialize(
+                transaction,
+                &patched.entries,
+                query,
+                pending,
+                live_annotation_store,
+                live_annotations,
+                mime_enabled,
+                script_active,
+                cancel,
+            )?;
+            return Ok((result, Some(patched)));
+        }
     }
+
+    // Preserve previously cached capabilities on capability upgrades so queries never ping-pong.
+    let (prev_mime, prev_port, prev_len) = cached_index
+        .filter(|_| pending.is_empty())
+        .map(|(c, _)| (c.mime_checked, c.all_have_port, c.all_resp_have_len))
+        .unwrap_or((false, false, false));
+    let build_mime = mime_enabled || prev_mime;
+    let build_port = need_port || prev_port;
+    let build_resp_length = need_resp_length || prev_len;
 
     let workers = query_worker_threads();
 
@@ -739,7 +1057,7 @@ pub(super) fn query_live_only(
                 if let Some(entry) = entry {
                     let idx = entries.len();
                     id_to_idx.insert(entry.id_str.clone(), idx);
-                    entries.push(entry);
+                    entries.push(*entry);
                 }
             }
         }
@@ -785,19 +1103,9 @@ pub(super) fn query_live_only(
                 meta_listener_port: None,
                 meta_response_length: None,
                 meta_edited: false,
-                meta_params_text: None,
-                meta_mime: None,
-                meta_title: None,
-                meta_title_error: None,
-                meta_cookies: None,
-                meta_cookies_error: None,
-                meta_remote_ip: None,
-                meta_response_received_ms: None,
-                meta_time_known: None,
                 computed_resp_len: None,
                 mime_check: CachedMime::Unchecked,
-                req_sort_head: None,
-                resp_sort_head: None,
+                sort_scratch: None,
                 capture_number: 0,
             });
         }
@@ -823,6 +1131,12 @@ pub(super) fn query_live_only(
         let mut batch: Vec<RawMsgGroup> = Vec::with_capacity(MSG_BATCH_FLOWS.min(entries.len() + 1));
         let mut batch_bytes: usize = 0;
 
+        let parse_cfg = MsgParseConfig {
+            mime_enabled: build_mime,
+            need_req_sort_head,
+            need_resp_sort_head,
+            workers,
+        };
         let enqueue_group = |idx: usize,
                                  has_req: bool,
                                  req_head_is_blob: bool,
@@ -839,7 +1153,7 @@ pub(super) fn query_live_only(
                                  batch: &mut Vec<RawMsgGroup>,
                                  batch_bytes: &mut usize| -> Result<()> {
             let entry = &entries[idx];
-            let need_compute_len = need_resp_length
+            let need_compute_len = build_resp_length
                 && (entry.pending_idx.is_some() || entry.denorm_response_length.is_none());
             let summary_response_bytes = entry.summary_response_bytes;
             let req_owned = std::mem::take(req_head_buf);
@@ -865,23 +1179,15 @@ pub(super) fn query_live_only(
                 summary_response_bytes,
             });
             if batch.len() >= MSG_BATCH_FLOWS || *batch_bytes >= MSG_BATCH_BYTES {
-                flush_msg_batch(
-                    batch,
-                    batch_bytes,
-                    entries,
-                    mime_enabled,
-                    need_req_sort_head,
-                    need_resp_sort_head,
-                    workers,
-                    cancel,
-                )?;
+                flush_msg_batch(batch, batch_bytes, entries, parse_cfg, cancel)?;
             }
             Ok(())
         };
 
-        if !mime_enabled {
-            let mut stmt =
-                transaction.prepare("SELECT flow, side, typeof(head), head FROM messages")?;
+        if !build_mime {
+            let mut stmt = transaction.prepare(
+                "SELECT flow, side, typeof(head), head FROM messages ORDER BY flow, side",
+            )?;
             let mut rows = stmt.query([])?;
             let mut scanned = 0usize;
             while let Some(row) = rows.next()? {
@@ -942,19 +1248,17 @@ pub(super) fn query_live_only(
                             }
                         }
                     }
-                    1 | 3 => {
-                        if side == 3 || !has_side_3 {
-                            has_resp = true;
-                            if side == 3 {
-                                has_side_3 = true;
-                            }
-                            resp_head_is_blob = row.get_ref(2)?.as_str().ok() == Some("blob");
-                            resp_head_buf.clear();
-                            if resp_head_is_blob
-                                && let ValueRef::Blob(bytes) = row.get_ref(3)?
-                            {
-                                resp_head_buf.extend_from_slice(bytes);
-                            }
+                    1 | 3 if side == 3 || !has_side_3 => {
+                        has_resp = true;
+                        if side == 3 {
+                            has_side_3 = true;
+                        }
+                        resp_head_is_blob = row.get_ref(2)?.as_str().ok() == Some("blob");
+                        resp_head_buf.clear();
+                        if resp_head_is_blob
+                            && let ValueRef::Blob(bytes) = row.get_ref(3)?
+                        {
+                            resp_head_buf.extend_from_slice(bytes);
                         }
                     }
                     _ => {}
@@ -985,7 +1289,7 @@ pub(super) fn query_live_only(
                         CASE WHEN side IN (1, 3) AND typeof(body)='blob' THEN length(body) END,
                         CASE WHEN side IN (1, 3) THEN body_codec END,
                         CASE WHEN side IN (1, 3) AND typeof(body)='blob' AND body_codec=2 AND length(body)<=?1 THEN substr(body, 1, 18) END
-                 FROM messages",
+                 FROM messages ORDER BY flow, side",
             )?;
             let mut rows = stmt.query([MAX_BODY as i64])?;
             let mut scanned = 0usize;
@@ -1050,25 +1354,23 @@ pub(super) fn query_live_only(
                             }
                         }
                     }
-                    1 | 3 => {
-                        if side == 3 || !has_side_3 {
-                            has_resp = true;
-                            if side == 3 {
-                                has_side_3 = true;
-                            }
-                            resp_head_is_blob = row.get_ref(2)?.as_str().ok() == Some("blob");
-                            resp_head_buf.clear();
-                            if resp_head_is_blob
-                                && let ValueRef::Blob(bytes) = row.get_ref(3)?
-                            {
-                                resp_head_buf.extend_from_slice(bytes);
-                            }
-                            resp_body_len = row.get(4)?;
-                            resp_body_codec = row.get::<_, Option<u8>>(5)?.unwrap_or(0);
-                            resp_zstd_prefix.clear();
-                            if let ValueRef::Blob(bytes) = row.get_ref(6)? {
-                                resp_zstd_prefix.extend_from_slice(bytes);
-                            }
+                    1 | 3 if side == 3 || !has_side_3 => {
+                        has_resp = true;
+                        if side == 3 {
+                            has_side_3 = true;
+                        }
+                        resp_head_is_blob = row.get_ref(2)?.as_str().ok() == Some("blob");
+                        resp_head_buf.clear();
+                        if resp_head_is_blob
+                            && let ValueRef::Blob(bytes) = row.get_ref(3)?
+                        {
+                            resp_head_buf.extend_from_slice(bytes);
+                        }
+                        resp_body_len = row.get(4)?;
+                        resp_body_codec = row.get::<_, Option<u8>>(5)?.unwrap_or(0);
+                        resp_zstd_prefix.clear();
+                        if let ValueRef::Blob(bytes) = row.get_ref(6)? {
+                            resp_zstd_prefix.extend_from_slice(bytes);
                         }
                     }
                     _ => {}
@@ -1094,16 +1396,7 @@ pub(super) fn query_live_only(
                 )?;
             }
         }
-        flush_msg_batch(
-            &mut batch,
-            &mut batch_bytes,
-            &mut entries,
-            mime_enabled,
-            need_req_sort_head,
-            need_resp_sort_head,
-            workers,
-            cancel,
-        )?;
+        flush_msg_batch(&mut batch, &mut batch_bytes, &mut entries, parse_cfg, cancel)?;
     }
 
     for entry in &mut entries {
@@ -1125,12 +1418,12 @@ pub(super) fn query_live_only(
     // Pass 3: sequential range scan of `http_history_meta:*` ONLY when actually needed.
     let need_meta_for_capture = entries
         .iter()
-        .any(|e| e.denorm_capture_number.is_none() && e.head_capture_number.is_none());
-    let need_meta_for_port = need_port
+        .any(|e| e.denorm_capture_number.is_none());
+    let need_meta_for_port = build_port
         && entries
             .iter()
             .any(|e| e.pending_idx.is_none() && e.denorm_listener_port.is_none());
-    let need_meta_for_len = need_resp_length
+    let need_meta_for_len = build_resp_length
         && entries.iter().any(|e| {
             !e.has_db_response && e.orig_status.is_some() && e.denorm_response_length.is_none()
         });
@@ -1167,20 +1460,21 @@ pub(super) fn query_live_only(
             entry.meta_response_length = m.response_length.and_then(|l| i64::try_from(l).ok());
             if need_meta_for_sort {
                 entry.meta_edited = m.edited || m.has_original_request || m.has_original_response;
-                entry.meta_params_text = Some(m.params_cell_text().to_owned());
+                let scratch = entry.sort_scratch_mut();
+                scratch.meta_params_text = Some(m.params_cell_text().to_owned());
                 if !m.mime_type.is_empty() {
-                    entry.meta_mime = Some(m.mime_type);
+                    scratch.meta_mime = Some(m.mime_type);
                 }
-                entry.meta_title = Some(m.title);
-                entry.meta_title_error = m.title_error;
-                entry.meta_cookies = Some(m.cookies);
-                entry.meta_cookies_error = m.cookies_error;
+                scratch.meta_title = Some(m.title);
+                scratch.meta_title_error = m.title_error;
+                scratch.meta_cookies = Some(m.cookies);
+                scratch.meta_cookies_error = m.cookies_error;
                 if !m.remote_ip.is_empty() {
-                    entry.meta_remote_ip = Some(m.remote_ip);
+                    scratch.meta_remote_ip = Some(m.remote_ip);
                 }
-                entry.meta_response_received_ms =
+                scratch.meta_response_received_ms =
                     m.response_received_ms.and_then(|v| i64::try_from(v).ok());
-                entry.meta_time_known = Some(m.time_known);
+                scratch.meta_time_known = Some(m.time_known);
             }
         }
     }
@@ -1205,7 +1499,8 @@ pub(super) fn query_live_only(
             unnumbered.push(idx);
         }
     }
-    if !unnumbered.is_empty() {
+    let has_unnumbered = !unnumbered.is_empty();
+    if has_unnumbered {
         unnumbered.sort_unstable_by(|&a, &b| {
             entries[a]
                 .started
@@ -1230,24 +1525,15 @@ pub(super) fn query_live_only(
     )?;
 
     let should_cache = pending.is_empty()
-        && cached_index.is_none_or(|c| {
-            (mime_enabled && !c.mime_checked)
-                || (need_port && !c.all_have_port)
-                || (need_resp_length && !c.all_resp_have_len)
+        && cached_index.is_none_or(|(c, deltas)| {
+            !deltas.is_empty()
+                || (build_mime && !c.mime_checked)
+                || (build_port && !c.all_have_port)
+                || (build_resp_length && !c.all_resp_have_len)
         });
     let new_index = if should_cache {
         for entry in &mut entries {
-            entry.req_sort_head = None;
-            entry.resp_sort_head = None;
-            entry.meta_params_text = None;
-            entry.meta_mime = None;
-            entry.meta_title = None;
-            entry.meta_title_error = None;
-            entry.meta_cookies = None;
-            entry.meta_cookies_error = None;
-            entry.meta_remote_ip = None;
-            entry.meta_response_received_ms = None;
-            entry.meta_time_known = None;
+            entry.sort_scratch = None;
         }
         let all_have_port = entries
             .iter()
@@ -1256,11 +1542,22 @@ pub(super) fn query_live_only(
         let all_resp_have_len = entries
             .iter()
             .all(|e| !e.has_db_response || e.denorm_response_length.is_some() || e.computed_resp_len.is_some());
+        let mut id_map = HashMap::with_capacity(entries.len());
+        let arc_entries: Vec<Arc<LiveEntry>> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                id_map.insert(entry.id, idx);
+                Arc::new(entry)
+            })
+            .collect();
         Some(Arc::new(LiveHistoryIndex {
-            entries,
-            mime_checked: mime_enabled,
+            entries: arc_entries,
+            id_to_idx: id_map,
+            mime_checked: build_mime,
             all_have_port,
             all_resp_have_len,
+            has_unnumbered,
         }))
     } else {
         None
@@ -1270,9 +1567,9 @@ pub(super) fn query_live_only(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn filter_sort_and_materialize(
+fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
     transaction: &Transaction<'_>,
-    entries: &[LiveEntry],
+    entries: &[E],
     query: &HttpHistoryQuery,
     pending: &[HttpHistoryPending],
     live_annotation_store: &BTreeMap<Uuid, LiveHttpAnnotation>,
@@ -1295,7 +1592,8 @@ fn filter_sort_and_materialize(
         });
 
     let mut filtered: Vec<usize> = Vec::with_capacity(entries.len());
-    for (idx, entry) in entries.iter().enumerate() {
+    for (idx, raw_entry) in entries.iter().enumerate() {
+        let entry = raw_entry.borrow();
         if idx.is_multiple_of(CANCEL_CHECK_STRIDE) {
             ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
         }
@@ -1417,7 +1715,7 @@ fn filter_sort_and_materialize(
             if i.is_multiple_of(CANCEL_CHECK_STRIDE) {
                 ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
             }
-            let entry = &entries[idx];
+            let entry = entries[idx].borrow();
             let p = entry.pending_idx.map(|pi| &pending[pi]);
             if query.filter.in_scope_only
                 && let Some(scope) = &scope
@@ -1583,7 +1881,7 @@ fn filter_sort_and_materialize(
 
     if !selected_set.is_empty() {
         for (rank, &idx) in matched_indices.iter().enumerate() {
-            let entry = &entries[idx];
+            let entry = entries[idx].borrow();
             let entry_id = HistoryEntryId::Live(entry.id);
             if !selected_set.contains(&entry_id) {
                 continue;
@@ -1633,7 +1931,7 @@ fn filter_sort_and_materialize(
     let mut page = Vec::with_capacity(slice_end.saturating_sub(slice_start).min(1024));
     for &idx in &matched_indices[slice_start..slice_end] {
         ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
-        let entry = &entries[idx];
+        let entry = entries[idx].borrow();
         let entry_id = HistoryEntryId::Live(entry.id);
         let selected_index = selected_rows
             .iter()
@@ -1712,9 +2010,9 @@ fn load_live_history_row(
     Ok(HistoryRow::Live(summary))
 }
 
-fn sort_filtered(
+fn sort_filtered<E: Borrow<LiveEntry>>(
     filtered: &mut [usize],
-    entries: &[LiveEntry],
+    entries: &[E],
     pending: &[HttpHistoryPending],
     live_annotation_store: &BTreeMap<Uuid, LiveHttpAnnotation>,
     column: HttpHistorySortColumn,
@@ -1722,32 +2020,36 @@ fn sort_filtered(
 ) -> Result<()> {
     if filtered.len() <= 1 {
         if filtered.len() == 1 {
-            validate_single_sort_entry(&entries[filtered[0]], column)?;
+            validate_single_sort_entry(entries[filtered[0]].borrow(), pending, column)?;
         }
         return Ok(());
     }
     match column {
         HttpHistorySortColumn::Number => {
             filtered.sort_unstable_by(|&a, &b| {
-                let ord = entries[a].capture_number.cmp(&entries[b].capture_number);
+                let ea = entries[a].borrow();
+                let eb = entries[b].borrow();
+                let ord = ea.capture_number.cmp(&eb.capture_number);
                 let ord = if ascending { ord } else { ord.reverse() };
-                ord.then_with(|| entries[a].id_str.cmp(&entries[b].id_str))
+                ord.then_with(|| ea.id_str.cmp(&eb.id_str))
             });
         }
         HttpHistorySortColumn::Status => {
             filtered.sort_unstable_by(|&a, &b| {
+                let ea = entries[a].borrow();
+                let eb = entries[b].borrow();
                 cmp_opt_i64(
-                    entries[a].orig_status.map(i64::from),
-                    entries[b].orig_status.map(i64::from),
+                    ea.orig_status.map(i64::from),
+                    eb.orig_status.map(i64::from),
                     ascending,
                 )
-                .then_with(|| entries[a].id_str.cmp(&entries[b].id_str))
+                .then_with(|| ea.id_str.cmp(&eb.id_str))
             });
         }
         HttpHistorySortColumn::Length => {
             let keys: Vec<Option<i64>> = filtered
                 .iter()
-                .map(|&idx| effective_response_length(&entries[idx], pending))
+                .map(|&idx| effective_response_length(entries[idx].borrow(), pending))
                 .collect();
             sort_by_i64_keys(filtered, &keys, entries, ascending);
         }
@@ -1755,7 +2057,7 @@ fn sort_filtered(
             let keys: Vec<Option<i64>> = filtered
                 .iter()
                 .map(|&idx| {
-                    let port = effective_listener_port(&entries[idx], pending);
+                    let port = effective_listener_port(entries[idx].borrow(), pending);
                     (port > 0).then_some(port)
                 })
                 .collect();
@@ -1763,10 +2065,12 @@ fn sort_filtered(
         }
         HttpHistorySortColumn::Method => {
             filtered.sort_unstable_by(|&a, &b| {
-                let ka = (!entries[a].orig_method.is_empty()).then_some(entries[a].orig_method.as_str());
-                let kb = (!entries[b].orig_method.is_empty()).then_some(entries[b].orig_method.as_str());
+                let ea = entries[a].borrow();
+                let eb = entries[b].borrow();
+                let ka = (!ea.orig_method.is_empty()).then_some(ea.orig_method.as_str());
+                let kb = (!eb.orig_method.is_empty()).then_some(eb.orig_method.as_str());
                 cmp_opt_str_nocase(ka, kb, ascending)
-                    .then_with(|| entries[a].id_str.cmp(&entries[b].id_str))
+                    .then_with(|| ea.id_str.cmp(&eb.id_str))
             });
         }
         HttpHistorySortColumn::Tls => {
@@ -1777,8 +2081,10 @@ fn sort_filtered(
                     .then_some("✓")
             };
             filtered.sort_unstable_by(|&a, &b| {
-                cmp_opt_str_nocase(key(&entries[a]), key(&entries[b]), ascending)
-                    .then_with(|| entries[a].id_str.cmp(&entries[b].id_str))
+                let ea = entries[a].borrow();
+                let eb = entries[b].borrow();
+                cmp_opt_str_nocase(key(ea), key(eb), ascending)
+                    .then_with(|| ea.id_str.cmp(&eb.id_str))
             });
         }
         HttpHistorySortColumn::Edited => {
@@ -1787,15 +2093,17 @@ fn sort_filtered(
                 (e.db_edited || p_edited || e.meta_edited).then_some("✓")
             };
             filtered.sort_unstable_by(|&a, &b| {
-                cmp_opt_str_nocase(key(&entries[a]), key(&entries[b]), ascending)
-                    .then_with(|| entries[a].id_str.cmp(&entries[b].id_str))
+                let ea = entries[a].borrow();
+                let eb = entries[b].borrow();
+                cmp_opt_str_nocase(key(ea), key(eb), ascending)
+                    .then_with(|| ea.id_str.cmp(&eb.id_str))
             });
         }
         HttpHistorySortColumn::Host => {
             let keys: Vec<Option<String>> = filtered
                 .iter()
                 .map(|&idx| {
-                    let h = sql::http_history_host_origin(&entries[idx].orig_url);
+                    let h = sql::http_history_host_origin(&entries[idx].borrow().orig_url);
                     (!h.is_empty()).then_some(h)
                 })
                 .collect();
@@ -1805,7 +2113,7 @@ fn sort_filtered(
             let keys: Vec<Option<String>> = filtered
                 .iter()
                 .map(|&idx| {
-                    let u = crate::http_history_path_and_query(&entries[idx].orig_url);
+                    let u = crate::http_history_path_and_query(&entries[idx].borrow().orig_url);
                     (!u.is_empty()).then_some(u)
                 })
                 .collect();
@@ -1814,7 +2122,7 @@ fn sort_filtered(
         HttpHistorySortColumn::Extension => {
             let keys: Vec<Option<String>> = filtered
                 .iter()
-                .map(|&idx| sql::extract_path_extension_sql(&entries[idx].orig_url))
+                .map(|&idx| sql::extract_path_extension_sql(&entries[idx].borrow().orig_url))
                 .collect();
             sort_by_str_keys(filtered, &keys, entries, ascending);
         }
@@ -1823,7 +2131,7 @@ fn sort_filtered(
                 .iter()
                 .map(|&idx| {
                     live_annotation_store
-                        .get(&entries[idx].id)
+                        .get(&entries[idx].borrow().id)
                         .and_then(|a| sql::normalize_note_sql(Some(&a.notes)))
                 })
                 .collect();
@@ -1833,12 +2141,11 @@ fn sort_filtered(
             let keys: Vec<Option<i64>> = filtered
                 .iter()
                 .map(|&idx| {
-                    let e = &entries[idx];
-                    let known = e
-                        .req_sort_head
-                        .as_ref()
-                        .and_then(|r| r.time_known)
-                        .or(e.meta_time_known)
+                    let e = entries[idx].borrow();
+                    let scratch = e.sort_scratch();
+                    let known = scratch
+                        .and_then(|s| s.req_sort_head.as_ref().and_then(|r| r.time_known))
+                        .or_else(|| scratch.and_then(|s| s.meta_time_known))
                         .unwrap_or(true);
                     known.then_some(e.started)
                 })
@@ -1849,18 +2156,19 @@ fn sort_filtered(
             let keys: Vec<Option<i64>> = filtered
                 .iter()
                 .map(|&idx| {
-                    let e = &entries[idx];
+                    let e = entries[idx].borrow();
+                    let scratch = e.sort_scratch();
                     e.pending_idx
                         .and_then(|i| pending[i].capture_metrics.response_received_ms)
                         .and_then(|v| i64::try_from(v).ok())
                         .filter(|&v| v >= 0)
                         .or_else(|| {
-                            e.resp_sort_head
-                                .as_ref()
+                            scratch
+                                .and_then(|s| s.resp_sort_head.as_ref())
                                 .and_then(|r| r.response_received_ms)
                                 .and_then(|v| i64::try_from(v).ok())
                         })
-                        .or(e.meta_response_received_ms)
+                        .or_else(|| scratch.and_then(|s| s.meta_response_received_ms))
                 })
                 .collect();
             sort_by_i64_keys(filtered, &keys, entries, ascending);
@@ -1869,18 +2177,23 @@ fn sort_filtered(
             let keys: Vec<Option<String>> = filtered
                 .iter()
                 .map(|&idx| {
-                    let e = &entries[idx];
+                    let e = entries[idx].borrow();
+                    let scratch = e.sort_scratch();
                     let ip = e
                         .pending_idx
                         .and_then(|i| pending[i].capture_metrics.remote_ip.map(|ip| ip.to_string()))
                         .filter(|ip| !ip.is_empty())
                         .or_else(|| {
-                            e.req_sort_head
-                                .as_ref()
+                            scratch
+                                .and_then(|s| s.req_sort_head.as_ref())
                                 .and_then(|r| r.remote_ip.clone())
                                 .filter(|ip| !ip.is_empty())
                         })
-                        .or_else(|| e.meta_remote_ip.clone().filter(|ip| !ip.is_empty()))
+                        .or_else(|| {
+                            scratch
+                                .and_then(|s| s.meta_remote_ip.clone())
+                                .filter(|ip| !ip.is_empty())
+                        })
                         .unwrap_or_else(|| extract_url_ip_literal(&e.orig_url));
                     (!ip.is_empty()).then_some(ip)
                 })
@@ -1890,7 +2203,7 @@ fn sort_filtered(
         HttpHistorySortColumn::Params => {
             let mut keys: Vec<Option<String>> = Vec::with_capacity(filtered.len());
             for &idx in filtered.iter() {
-                let e = &entries[idx];
+                let e = entries[idx].borrow();
                 let text = compute_params_sort_key(e, pending)?;
                 keys.push((!text.is_empty()).then_some(text));
             }
@@ -1899,21 +2212,21 @@ fn sort_filtered(
         HttpHistorySortColumn::MimeType => {
             let keys: Vec<Option<String>> = filtered
                 .iter()
-                .map(|&idx| compute_mime_sort_key(&entries[idx], pending))
+                .map(|&idx| compute_mime_sort_key(entries[idx].borrow(), pending))
                 .collect();
             sort_by_str_keys(filtered, &keys, entries, ascending);
         }
         HttpHistorySortColumn::Title => {
             let mut keys: Vec<Option<String>> = Vec::with_capacity(filtered.len());
             for &idx in filtered.iter() {
-                keys.push(compute_title_sort_key(&entries[idx], pending)?);
+                keys.push(compute_title_sort_key(entries[idx].borrow(), pending)?);
             }
             sort_by_str_keys(filtered, &keys, entries, ascending);
         }
         HttpHistorySortColumn::Cookies => {
             let keys: Vec<Option<String>> = filtered
                 .iter()
-                .map(|&idx| compute_cookies_sort_key(&entries[idx], pending))
+                .map(|&idx| compute_cookies_sort_key(entries[idx].borrow(), pending))
                 .collect();
             sort_by_str_keys(filtered, &keys, entries, ascending);
         }
@@ -1921,44 +2234,56 @@ fn sort_filtered(
     Ok(())
 }
 
-fn validate_single_sort_entry(entry: &LiveEntry, column: HttpHistorySortColumn) -> Result<()> {
+fn validate_single_sort_entry(
+    entry: &LiveEntry,
+    pending: &[HttpHistoryPending],
+    column: HttpHistorySortColumn,
+) -> Result<()> {
     match column {
         HttpHistorySortColumn::Params => {
-            let _ = compute_params_sort_key(entry, &[])?;
+            let _ = compute_params_sort_key(entry, pending)?;
         }
         HttpHistorySortColumn::Title => {
-            let _ = compute_title_sort_key(entry, &[])?;
+            let _ = compute_title_sort_key(entry, pending)?;
         }
         _ => {}
     }
     Ok(())
 }
 
-fn sort_by_i64_keys(
+fn sort_by_i64_keys<E: Borrow<LiveEntry>>(
     filtered: &mut [usize],
     keys: &[Option<i64>],
-    entries: &[LiveEntry],
+    entries: &[E],
     ascending: bool,
 ) {
     let mut order: Vec<usize> = (0..filtered.len()).collect();
     order.sort_unstable_by(|&ia, &ib| {
-        cmp_opt_i64(keys[ia], keys[ib], ascending)
-            .then_with(|| entries[filtered[ia]].id_str.cmp(&entries[filtered[ib]].id_str))
+        cmp_opt_i64(keys[ia], keys[ib], ascending).then_with(|| {
+            entries[filtered[ia]]
+                .borrow()
+                .id_str
+                .cmp(&entries[filtered[ib]].borrow().id_str)
+        })
     });
     let sorted: Vec<usize> = order.into_iter().map(|i| filtered[i]).collect();
     filtered.copy_from_slice(&sorted);
 }
 
-fn sort_by_str_keys(
+fn sort_by_str_keys<E: Borrow<LiveEntry>>(
     filtered: &mut [usize],
     keys: &[Option<String>],
-    entries: &[LiveEntry],
+    entries: &[E],
     ascending: bool,
 ) {
     let mut order: Vec<usize> = (0..filtered.len()).collect();
     order.sort_unstable_by(|&ia, &ib| {
-        cmp_opt_str_nocase(keys[ia].as_deref(), keys[ib].as_deref(), ascending)
-            .then_with(|| entries[filtered[ia]].id_str.cmp(&entries[filtered[ib]].id_str))
+        cmp_opt_str_nocase(keys[ia].as_deref(), keys[ib].as_deref(), ascending).then_with(|| {
+            entries[filtered[ia]]
+                .borrow()
+                .id_str
+                .cmp(&entries[filtered[ib]].borrow().id_str)
+        })
     });
     let sorted: Vec<usize> = order.into_iter().map(|i| filtered[i]).collect();
     filtered.copy_from_slice(&sorted);
@@ -1968,7 +2293,9 @@ fn compute_params_sort_key(
     e: &LiveEntry,
     pending: &[HttpHistoryPending],
 ) -> Result<String> {
-    if let Some(req) = &e.req_sort_head
+    let scratch = e.sort_scratch();
+    let req_sort_head = scratch.and_then(|s| s.req_sort_head.as_deref());
+    if let Some(req) = req_sort_head
         && (req.params_known.is_some() || req.has_params.is_some() || req.params_error.is_some())
     {
         let known = req.params_known.unwrap_or(req.has_params.is_some());
@@ -1982,7 +2309,7 @@ fn compute_params_sort_key(
             String::new()
         });
     }
-    if e.req_sort_head.is_none()
+    if req_sort_head.is_none()
         && let Some(p_idx) = e.pending_idx
         && let Some(first_req) = &pending[p_idx].first_request
     {
@@ -1992,7 +2319,7 @@ fn compute_params_sort_key(
             Err(_) => "?".into(),
         });
     }
-    if let Some(text) = &e.meta_params_text {
+    if let Some(text) = scratch.and_then(|s| s.meta_params_text.as_ref()) {
         return Ok(text.clone());
     }
     Ok(match filters::url_has_parameters(&e.orig_url, &CancellationToken::new()) {
@@ -2002,15 +2329,18 @@ fn compute_params_sort_key(
 }
 
 fn compute_mime_sort_key(e: &LiveEntry, pending: &[HttpHistoryPending]) -> Option<String> {
-    let mime = if let Some(resp) = &e.resp_sort_head {
+    let scratch = e.sort_scratch();
+    let resp_sort_head = scratch.and_then(|s| s.resp_sort_head.as_deref());
+    let meta_mime = scratch.and_then(|s| s.meta_mime.as_ref());
+    let mime = if let Some(resp) = resp_sort_head {
         resp.mime_type
             .clone()
             .filter(|m| !m.is_empty())
-            .or_else(|| e.meta_mime.clone())
+            .or_else(|| meta_mime.cloned())
             .unwrap_or_else(|| {
                 crate::http::infer_history_display_mime_type(&resp.headers, &[]).to_owned()
             })
-    } else if let Some(m) = &e.meta_mime {
+    } else if let Some(m) = meta_mime {
         m.clone()
     } else if let Some(p_idx) = e.pending_idx
         && let Some(resp) = pending[p_idx]
@@ -2029,12 +2359,17 @@ fn compute_title_sort_key(
     e: &LiveEntry,
     pending: &[HttpHistoryPending],
 ) -> Result<Option<String>> {
-    let (title, title_error) = if let Some(resp) = &e.resp_sort_head {
+    let scratch = e.sort_scratch();
+    let resp_sort_head = scratch.and_then(|s| s.resp_sort_head.as_deref());
+    let meta_mime = scratch.and_then(|s| s.meta_mime.as_ref());
+    let meta_title = scratch.and_then(|s| s.meta_title.as_ref());
+    let meta_title_error = scratch.and_then(|s| s.meta_title_error.as_ref());
+    let (title, title_error) = if let Some(resp) = resp_sort_head {
         let mime = resp
             .mime_type
             .clone()
             .filter(|m| !m.is_empty())
-            .or_else(|| e.meta_mime.clone())
+            .or_else(|| meta_mime.cloned())
             .unwrap_or_else(|| {
                 crate::http::infer_history_display_mime_type(&resp.headers, &[]).to_owned()
             });
@@ -2046,16 +2381,16 @@ fn compute_title_sort_key(
             (String::new(), resp.title_error.clone())
         } else if let Some(t) = &resp.title {
             (t.clone(), None)
-        } else if let Some(t) = &e.meta_title {
-            (t.clone(), e.meta_title_error.clone())
+        } else if let Some(t) = meta_title {
+            (t.clone(), meta_title_error.cloned())
         } else {
             (
                 String::new(),
                 (mime == "html").then(|| "HTTP 原始响应未保存标题分析结果".into()),
             )
         }
-    } else if let Some(t) = &e.meta_title {
-        (t.clone(), e.meta_title_error.clone())
+    } else if let Some(t) = meta_title {
+        (t.clone(), meta_title_error.cloned())
     } else if let Some(p_idx) = e.pending_idx
         && let Some(resp) = pending[p_idx]
             .first_response
@@ -2077,7 +2412,10 @@ fn compute_title_sort_key(
 }
 
 fn compute_cookies_sort_key(e: &LiveEntry, pending: &[HttpHistoryPending]) -> Option<String> {
-    if e.req_sort_head.is_none() && e.resp_sort_head.is_none() {
+    let scratch = e.sort_scratch();
+    let req_sort_head = scratch.and_then(|s| s.req_sort_head.as_deref());
+    let resp_sort_head = scratch.and_then(|s| s.resp_sort_head.as_deref());
+    if req_sort_head.is_none() && resp_sort_head.is_none() {
         if let Some(p_idx) = e.pending_idx
             && let Some(first_req) = &pending[p_idx].first_request
         {
@@ -2098,8 +2436,9 @@ fn compute_cookies_sort_key(e: &LiveEntry, pending: &[HttpHistoryPending]) -> Op
                 return Some(cell);
             }
         }
-        if let Some(cookies) = &e.meta_cookies {
-            let cell = if !cookies.is_empty() || e.meta_cookies_error.is_none() {
+        if let Some(cookies) = scratch.and_then(|s| s.meta_cookies.as_ref()) {
+            let cookies_err = scratch.and_then(|s| s.meta_cookies_error.as_ref());
+            let cell = if !cookies.is_empty() || cookies_err.is_none() {
                 cookies.clone()
             } else {
                 "Cookie 解析失败".into()
@@ -2108,8 +2447,8 @@ fn compute_cookies_sort_key(e: &LiveEntry, pending: &[HttpHistoryPending]) -> Op
         }
     }
     let (cookies, err) = analysis_text(history_cookies(
-        e.req_sort_head.as_ref().map(|r| r.headers.as_slice()),
-        e.resp_sort_head.as_ref().map(|r| r.headers.as_slice()),
+        req_sort_head.map(|r| r.headers.as_slice()),
+        resp_sort_head.map(|r| r.headers.as_slice()),
     ));
     let cell = if !cookies.is_empty() || err.is_none() {
         cookies

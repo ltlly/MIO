@@ -20,9 +20,6 @@ impl Workbench {
                 return;
             }
         };
-        if let Some(cancel) = self.target_pane.query_cancel.take() {
-            cancel.cancel();
-        }
         let query = SiteMapQuery {
             selected_node_key: self.target_pane.tree_state.selected_key.clone(),
             filter: SiteMapFilter {
@@ -34,8 +31,7 @@ impl Workbench {
             offset,
             limit: mio_core::MAX_SITE_MAP_PAGE_LIMIT,
         };
-        self.target_pane.query_revision += 1;
-        let query_revision = self.target_pane.query_revision;
+        let query_revision = self.target_pane.query_revision.wrapping_add(1);
         let cancel = self.shutdown.child_token();
         if self.enqueue(
             Command::QuerySiteMap {
@@ -46,7 +42,10 @@ impl Workbench {
             },
             cx,
         ) {
-            self.target_pane.query_cancel = Some(cancel);
+            if let Some(prev_cancel) = self.target_pane.query_cancel.replace(cancel) {
+                prev_cancel.cancel();
+            }
+            self.target_pane.query_revision = query_revision;
             self.target_pane.items_offset = offset;
             self.target_pane.site_map_loading = true;
         }
@@ -86,8 +85,7 @@ impl Workbench {
             offset,
             limit: mio_core::MAX_SITE_MAP_PAGE_LIMIT,
         };
-        self.target_pane.query_revision += 1;
-        let query_revision = self.target_pane.query_revision;
+        let query_revision = self.target_pane.query_revision.wrapping_add(1);
         let cancel = self.shutdown.child_token();
         if self.enqueue(
             Command::QuerySiteMap {
@@ -98,7 +96,10 @@ impl Workbench {
             },
             cx,
         ) {
-            self.target_pane.query_cancel = Some(cancel);
+            if let Some(prev_cancel) = self.target_pane.query_cancel.replace(cancel) {
+                prev_cancel.cancel();
+            }
+            self.target_pane.query_revision = query_revision;
             self.target_pane.site_map_loading = true;
         }
         cx.notify();

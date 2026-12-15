@@ -385,3 +385,129 @@ async fn http_query_keeps_original_scalars_and_latest_recovery_state_without_cha
         assert!(!state.queries.http.has_worker());
     }
 }
+
+#[tokio::test]
+async fn single_matching_pending_row_sort_by_params_and_title_does_not_panic() {
+    let (events, _receiver) = mpsc::channel(8);
+    let mut state = State::new(events, CancellationToken::new()).unwrap();
+    let mut pending_flow = super::super::tests::completed_flow();
+    pending_flow.summary.source = TrafficSource::Proxy;
+    pending_flow.summary.url = "http://127.0.0.1:9001/fixture/only-pending?a=1".into();
+    pending_flow.request.url = pending_flow.summary.url.clone();
+    pending_flow.response.as_mut().unwrap().headers.push(crate::Header {
+        name: "Content-Type".into(),
+        value: b"text/html".to_vec(),
+    });
+    pending_flow.response.as_mut().unwrap().body = b"<title>Pending Title</title>".to_vec();
+    pending_flow.summary.response_bytes = pending_flow.response.as_ref().unwrap().body.len() as u64;
+    state.storage.recovery.push_back(pending_flow.clone().into());
+
+    for column in [HttpHistorySortColumn::Params, HttpHistorySortColumn::Title] {
+        let mut req = query(state.project, 1);
+        req.sort.column = column;
+        state
+            .command(Command::QueryHttpHistory { query: req })
+            .await
+            .unwrap();
+        complete_next(&mut state).await;
+        let Some(Event::HttpHistoryPage { result: Ok(page), .. }) =
+            state.queries.http.history.result.take()
+        else {
+            panic!("expected successful page for single pending row sorted by {column:?}");
+        };
+        assert_eq!(page.total, 1);
+        assert_eq!(page.rows.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn live_history_index_applies_incremental_deltas_and_survives_non_proxy_writes() {
+    let (events, _receiver) = mpsc::channel(8);
+    let mut state = State::new(events, CancellationToken::new()).unwrap();
+
+    let mut flow1 = super::super::tests::completed_flow();
+    flow1.summary.source = TrafficSource::Proxy;
+    flow1.summary.url = "http://127.0.0.1:9001/fixture/first".into();
+    flow1.request.url = flow1.summary.url.clone();
+    state.store.put(&flow1).unwrap();
+
+    // Cold query populates LiveHistoryIndex cache.
+    state
+        .command(Command::QueryHttpHistory {
+            query: query(state.project, 1),
+        })
+        .await
+        .unwrap();
+    complete_next(&mut state).await;
+    let Some(Event::HttpHistoryPage { result: Ok(page1), .. }) =
+        state.queries.http.history.result.take()
+    else {
+        panic!("expected initial page");
+    };
+    assert_eq!(page1.total, 1);
+    let v_after_cold = state.store.snapshot_history_version().unwrap();
+    assert!(state.queries.http.cached_live_index.is_some());
+
+    // Non-proxy write (workspace save + Repeater flow) must NOT change base_epoch or delta_seq.
+    let mut ws = state.store.workspace().unwrap();
+    ws.revision += 1;
+    state.store.save_workspace(&ws).unwrap();
+    let mut rep_flow = super::super::tests::completed_flow();
+    rep_flow.summary.id = Uuid::new_v4();
+    rep_flow.summary.source = TrafficSource::Repeater;
+    state.store.put(&rep_flow).unwrap();
+    let v_after_non_proxy = state.store.snapshot_history_version().unwrap();
+    assert_eq!(v_after_non_proxy, v_after_cold);
+
+    // New Proxy flow appends a delta (same base_epoch, incremented delta_seq).
+    let mut flow2 = super::super::tests::completed_flow();
+    flow2.summary.id = Uuid::new_v4();
+    flow2.summary.source = TrafficSource::Proxy;
+    flow2.summary.url = "http://127.0.0.1:9001/fixture/second".into();
+    flow2.request.url = flow2.summary.url.clone();
+    state.store.put(&flow2).unwrap();
+    let v_after_proxy = state.store.snapshot_history_version().unwrap();
+    assert_eq!(v_after_proxy.base_epoch, v_after_cold.base_epoch);
+    assert_eq!(
+        state
+            .store
+            .proxy_history_deltas_since(v_after_cold, v_after_proxy),
+        Some(vec![flow2.summary.id])
+    );
+
+    // Next query incrementally patches LiveHistoryIndex and returns both rows.
+    state
+        .command(Command::QueryHttpHistory {
+            query: query(state.project, 2),
+        })
+        .await
+        .unwrap();
+    complete_next(&mut state).await;
+    let Some(Event::HttpHistoryPage { result: Ok(page2), .. }) =
+        state.queries.http.history.result.take()
+    else {
+        panic!("expected incrementally patched page");
+    };
+    assert_eq!(page2.total, 2);
+
+    // Deleting flow1 also applies via incremental delta.
+    state
+        .store
+        .flows_mut()
+        .delete_live_proxy_flows(&[flow1.summary.id])
+        .unwrap();
+    state
+        .command(Command::QueryHttpHistory {
+            query: query(state.project, 3),
+        })
+        .await
+        .unwrap();
+    complete_next(&mut state).await;
+    let Some(Event::HttpHistoryPage { result: Ok(page3), .. }) =
+        state.queries.http.history.result.take()
+    else {
+        panic!("expected incrementally patched page after delete");
+    };
+    assert_eq!(page3.total, 1);
+    assert_eq!(page3.rows[0].id(), HistoryEntryId::Live(flow2.summary.id));
+}

@@ -519,9 +519,7 @@ impl Workbench {
         title: &'static str,
         category: CustomActionCategory,
         ui_state: &Entity<CustomActionsUiState>,
-        active_preset: Option<usize>,
-        has_http_tab: bool,
-        running: bool,
+        (active_preset, has_http_tab, running): (Option<usize>, bool, bool),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut chips = div().flex().flex_wrap().items_center().gap(px(4.));
@@ -1075,18 +1073,14 @@ impl Workbench {
                 "修改当前请求 (Rhai 原地修改草稿 · 点 ▶ 立即执行)：",
                 CustomActionCategory::MutateRequest,
                 &ui_state,
-                active_preset,
-                has_http_tab,
-                running,
+                (active_preset, has_http_tab, running),
                 cx,
             ))
             .child(self.render_custom_actions_preset_group(
                 "分析与提取 (解析请求/响应并输出到下方)：",
                 CustomActionCategory::Inspect,
                 &ui_state,
-                active_preset,
-                has_http_tab,
-                running,
+                (active_preset, has_http_tab, running),
                 cx,
             ));
         let saved_section = self.render_custom_actions_saved_section(

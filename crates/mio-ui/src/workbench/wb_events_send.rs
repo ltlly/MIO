@@ -438,8 +438,8 @@ impl Workbench {
                         self.status = "正在停止 Proxy；等待后台确认。".into();
                     }
                 }
-                if operation == "query_history" {
-                    self.history_loading = false;
+                if matches!(operation, "query_history" | "query_http_history") {
+                    self.clear_history_loading(cx);
                     self.history_dirty = false;
                 }
                 if matches!(operation, "decide" | "decide_websocket") {

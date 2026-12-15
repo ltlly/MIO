@@ -19,6 +19,7 @@ impl FlowsRepo<&mut ProjectStore> {
         write_repeater_completion(&tx, received, record)?;
         tx.commit()?;
         self.0.advance_workspace_cache_changes(before_tc)?;
+        self.0.record_non_proxy_history_changes(before_tc)?;
         Ok(())
     }
 
@@ -46,6 +47,12 @@ impl FlowsRepo<&mut ProjectStore> {
         write_capture_with_port(&tx, record, response_stream, listener_port)?;
         tx.commit()?;
         self.0.advance_workspace_cache_changes(before_tc)?;
+        if record.summary.source == crate::TrafficSource::Proxy {
+            self.0
+                .record_proxy_history_flow_changes(before_tc, &[record.summary.id])?;
+        } else {
+            self.0.record_non_proxy_history_changes(before_tc)?;
+        }
         Ok(())
     }
 
@@ -70,6 +77,12 @@ impl FlowsRepo<&mut ProjectStore> {
         )?;
         tx.commit()?;
         self.0.advance_workspace_cache_changes(before_tc)?;
+        if record.summary.source == crate::TrafficSource::Proxy {
+            self.0
+                .record_proxy_history_flow_changes(before_tc, &[record.summary.id])?;
+        } else {
+            self.0.record_non_proxy_history_changes(before_tc)?;
+        }
         Ok(())
     }
 

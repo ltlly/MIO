@@ -251,6 +251,10 @@ fn parse_gzip_member_header(input: &[u8]) -> Option<usize> {
     Some(pos)
 }
 
+fn is_non_retryable_partial_error(message: &str) -> bool {
+    message.contains("字节限额") || message.contains("内存分配失败")
+}
+
 fn decode_gzip_partial(
     input: &[u8],
     max: usize,
@@ -259,6 +263,9 @@ fn decode_gzip_partial(
     match decode_gzip(input, max, check) {
         Ok(full) => return Ok(full),
         Err(err @ (UnpackError::Cancelled | UnpackError::Deadline)) => return Err(err),
+        Err(UnpackError::Failed(msg)) if is_non_retryable_partial_error(&msg) => {
+            return Err(UnpackError::Failed(msg));
+        }
         Err(UnpackError::Failed(_)) => {}
     }
     let mut offset = 0usize;
@@ -345,6 +352,9 @@ fn decode_deflate_partial(
     match decode_deflate(input, max, check) {
         Ok(full) => return Ok(full),
         Err(err @ (UnpackError::Cancelled | UnpackError::Deadline)) => return Err(err),
+        Err(UnpackError::Failed(msg)) if is_non_retryable_partial_error(&msg) => {
+            return Err(UnpackError::Failed(msg));
+        }
         Err(UnpackError::Failed(_)) => {}
     }
     let mut decoder = Decompress::new(true);
@@ -389,6 +399,9 @@ fn decode_brotli_partial(
     match decode_brotli(input, max, check) {
         Ok(full) => return Ok(full),
         Err(err @ (UnpackError::Cancelled | UnpackError::Deadline)) => return Err(err),
+        Err(UnpackError::Failed(msg)) if is_non_retryable_partial_error(&msg) => {
+            return Err(UnpackError::Failed(msg));
+        }
         Err(UnpackError::Failed(_)) => {}
     }
     let mut state = BrotliState::new_strict(
@@ -487,6 +500,9 @@ fn decode_zstd_partial(
     match decode_zstd(input, max, check) {
         Ok(full) => return Ok(full),
         Err(err @ (UnpackError::Cancelled | UnpackError::Deadline)) => return Err(err),
+        Err(UnpackError::Failed(msg)) if is_non_retryable_partial_error(&msg) => {
+            return Err(UnpackError::Failed(msg));
+        }
         Err(UnpackError::Failed(_)) => {}
     }
     if input.len() < 4 || input[..4] != [0x28, 0xb5, 0x2f, 0xfd] {

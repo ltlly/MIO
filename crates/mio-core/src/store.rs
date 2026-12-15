@@ -1,6 +1,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
+    collections::{HashSet, VecDeque},
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -216,10 +217,30 @@ pub(in crate::store) struct WorkspaceCacheEntry {
     pub(in crate::store) workspace: Arc<Workspace>,
 }
 
+const MAX_HISTORY_DELTA_LOG: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveHistoryVersion {
+    pub(crate) data_version: i64,
+    pub(crate) schema_version: i64,
+    pub(crate) base_epoch: u64,
+    pub(crate) delta_seq: u64,
+}
+
+#[derive(Default)]
+pub(in crate::store) struct HistoryDeltaTracker {
+    initialized: bool,
+    base_epoch: u64,
+    delta_seq: u64,
+    accounted_tc: i64,
+    deltas: VecDeque<(u64, FlowId)>,
+}
+
 #[derive(Default)]
 pub(in crate::store) struct StoreCache {
     pub(in crate::store) workspace: Option<WorkspaceCacheEntry>,
     pub(in crate::store) validated_schema: Option<(i64, i64)>,
+    pub(in crate::store) history_deltas: HistoryDeltaTracker,
 }
 
 pub(in crate::store) fn query_total_changes(conn: &Connection) -> Result<i64> {
@@ -264,7 +285,43 @@ impl ProjectStore {
         Ok(())
     }
 
-    pub(crate) fn snapshot_version(&self) -> Result<(i64, i64, i64)> {
+    pub(in crate::store) fn record_non_proxy_history_changes(&self, before_tc: i64) -> Result<()> {
+        let after_tc = query_total_changes(&self.connection)?;
+        if after_tc != before_tc
+            && let Ok(mut g) = self.cache.lock()
+            && g.history_deltas.initialized
+            && g.history_deltas.accounted_tc == before_tc
+        {
+            g.history_deltas.accounted_tc = after_tc;
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn record_proxy_history_flow_changes(
+        &self,
+        before_tc: i64,
+        flow_ids: &[FlowId],
+    ) -> Result<()> {
+        let after_tc = query_total_changes(&self.connection)?;
+        if let Ok(mut g) = self.cache.lock() {
+            let tracker = &mut g.history_deltas;
+            if tracker.initialized && tracker.accounted_tc == before_tc {
+                if flow_ids.len() + tracker.deltas.len() <= MAX_HISTORY_DELTA_LOG {
+                    for &flow_id in flow_ids {
+                        tracker.delta_seq = tracker.delta_seq.saturating_add(1);
+                        tracker.deltas.push_back((tracker.delta_seq, flow_id));
+                    }
+                } else {
+                    tracker.base_epoch = tracker.base_epoch.saturating_add(1);
+                    tracker.deltas.clear();
+                }
+                tracker.accounted_tc = after_tc;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn snapshot_history_version(&self) -> Result<LiveHistoryVersion> {
         let dv: i64 = self
             .connection
             .pragma_query_value(None, "data_version", |row| row.get(0))?;
@@ -272,7 +329,60 @@ impl ProjectStore {
             .connection
             .pragma_query_value(None, "schema_version", |row| row.get(0))?;
         let tc = query_total_changes(&self.connection)?;
-        Ok((dv, sv, tc))
+        let mut g = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tracker = &mut g.history_deltas;
+        if !tracker.initialized {
+            tracker.initialized = true;
+            tracker.accounted_tc = tc;
+        } else if tracker.accounted_tc != tc {
+            // An untracked or bulk SQL mutation occurred on this connection; force full rebuild.
+            tracker.base_epoch = tracker.base_epoch.saturating_add(1);
+            tracker.deltas.clear();
+            tracker.accounted_tc = tc;
+        }
+        Ok(LiveHistoryVersion {
+            data_version: dv,
+            schema_version: sv,
+            base_epoch: tracker.base_epoch,
+            delta_seq: tracker.delta_seq,
+        })
+    }
+
+    pub(crate) fn proxy_history_deltas_since(
+        &self,
+        cached: LiveHistoryVersion,
+        current: LiveHistoryVersion,
+    ) -> Option<Vec<FlowId>> {
+        if cached.data_version != current.data_version
+            || cached.schema_version != current.schema_version
+            || cached.base_epoch != current.base_epoch
+            || current.delta_seq < cached.delta_seq
+        {
+            return None;
+        }
+        if cached.delta_seq == current.delta_seq {
+            return Some(Vec::new());
+        }
+        let g = self.cache.lock().ok()?;
+        let tracker = &g.history_deltas;
+        if !tracker.initialized || tracker.base_epoch != current.base_epoch {
+            return None;
+        }
+        let first_seq = tracker.deltas.front()?.0;
+        if first_seq > cached.delta_seq.saturating_add(1) {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for &(seq, id) in &tracker.deltas {
+            if seq > cached.delta_seq && seq <= current.delta_seq && seen.insert(id) {
+                ids.push(id);
+            }
+        }
+        Some(ids)
     }
 }
 

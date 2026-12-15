@@ -225,7 +225,7 @@ impl Workbench {
         }
         self.after_save = None;
         self.pending_project_save = None;
-        self.history_loading = false;
+        self.clear_history_loading(cx);
         self.history_dirty = false;
         self.ext_backend_disconnected(window, cx);
         self.intruder_backend_disconnected(cx);

@@ -237,7 +237,7 @@ pub(crate) fn stream_chlz_file(
             ParsedEntry::Flow(flow, msg_count) => {
                 proxy_count += 1;
                 total_messages += msg_count;
-                on_event(StreamExtEvent::ProxyFlow(Box::new(flow)))?;
+                on_event(StreamExtEvent::ProxyFlow(flow))?;
             }
             ParsedEntry::SkippedTunnel => {
                 skipped_tunnels += 1;
@@ -284,7 +284,7 @@ pub(crate) fn stream_chlz_file(
 }
 
 enum ParsedEntry {
-    Flow(ImportedProxyFlow, u64),
+    Flow(Box<ImportedProxyFlow>, u64),
     SkippedTunnel,
     SkippedMalformed,
 }
@@ -796,7 +796,7 @@ fn build_proxy_flow(
 
     let msg_count = if original_response.is_some() { 2 } else { 1 };
     Ok(ParsedEntry::Flow(
-        ImportedProxyFlow {
+        Box::new(ImportedProxyFlow {
             index: seq_idx,
             started_unix_ms,
             time_known,
@@ -810,7 +810,7 @@ fn build_proxy_flow(
             edited_response: None,
             notes: parse_notes(meta),
             highlight: 0,
-        },
+        }),
         msg_count,
     ))
 }

@@ -247,7 +247,7 @@ impl Workbench {
             }
         }
         self.cancel_invalidated_result_transfer("此攻击结果已丢弃。", cx);
-        self.history_loading = false;
+        self.clear_history_loading(cx);
         self.history_dirty = true;
         cx.notify();
     }

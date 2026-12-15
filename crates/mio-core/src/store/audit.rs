@@ -126,6 +126,7 @@ impl super::AuditRepo<&mut ProjectStore> {
         ensure!(!cancel.is_cancelled(), "审计状态更新已取消");
         tx.commit()?;
         self.0.advance_workspace_cache_changes(before_tc)?;
+        self.0.record_non_proxy_history_changes(before_tc)?;
         Ok(())
     }
 

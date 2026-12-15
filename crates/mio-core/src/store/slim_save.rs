@@ -278,11 +278,11 @@ fn select_unpinned_flows_to_drop(
     }
     let want_body_len = options.max_unpinned_body_bytes.is_some();
     let want_head = options.drop_static_asset_flows;
-    let (head_expr, codec_expr, prefix_expr, head_join) = if want_head {
+    let max_body_i64 = crate::http::MAX_BODY as i64;
+    let (head_expr, side_expr, head_join) = if want_head {
         (
             "m1.head",
-            "m1.body_codec",
-            "CASE WHEN m1.body_codec=0 THEN substr(m1.body, 1, 64) ELSE m1.body END",
+            "m1.side",
             "LEFT JOIN main.messages m1 ON m1.flow=f.id AND m1.side=(
                  SELECT min(ms.side) FROM main.messages ms
                  WHERE ms.flow=f.id AND ms.side IN (1, 3)
@@ -290,12 +290,12 @@ fn select_unpinned_flows_to_drop(
              )",
         )
     } else {
-        ("NULL", "NULL", "NULL", "")
+        ("NULL", "NULL", "")
     };
     let sql = format!(
         "SELECT f.id, f.source, f.response_bytes,
                 CASE WHEN f.source IS NULL OR f.response_bytes IS NULL THEN f.summary END,
-                {head_expr}, {codec_expr}, {prefix_expr}
+                {head_expr}, {side_expr}
          FROM main.flows f
          {head_join}
          WHERE f.state NOT IN ('pending', 'intercepted')
@@ -304,8 +304,21 @@ fn select_unpinned_flows_to_drop(
     let mut body_len_stmt = want_body_len
         .then(|| {
             tx.prepare(
-                "SELECT body_codec, CASE WHEN body_codec=0 THEN NULL ELSE body END, length(body)
+                "SELECT body_codec, typeof(body), length(body),
+                        CASE WHEN body_codec=0 OR typeof(body)!='blob' OR length(body)>?2
+                             THEN NULL ELSE body END
                  FROM main.messages WHERE flow=?1 AND side IN (1, 3)",
+            )
+        })
+        .transpose()?;
+    let mut body_prefix_stmt = want_head
+        .then(|| {
+            tx.prepare(
+                "SELECT body_codec, typeof(body), length(body),
+                        CASE WHEN typeof(body)!='blob' OR length(body)>?3 THEN NULL
+                             WHEN body_codec=0 THEN substr(body, 1, 64)
+                             ELSE body END
+                 FROM main.messages WHERE flow=?1 AND side=?2",
             )
         })
         .transpose()?;
@@ -360,13 +373,22 @@ fn select_unpinned_flows_to_drop(
             }
             let mut exceeds = false;
             if let Some(body_stmt) = body_len_stmt.as_mut() {
-                let mut body_rows = body_stmt.query([&raw_id])?;
+                let mut body_rows = body_stmt.query(params![&raw_id, max_body_i64])?;
                 while let Some(body_row) = body_rows.next()? {
                     let codec: u8 = body_row.get(0)?;
+                    let body_type: String = body_row.get(1)?;
+                    ensure!(body_type == "blob", "消息正文类型损坏");
+                    let stored_len: i64 = body_row.get(2)?;
+                    ensure!(
+                        (0..=max_body_i64).contains(&stored_len),
+                        "消息正文超过 {} 字节限额",
+                        crate::http::MAX_BODY
+                    );
                     let raw_len = if codec == super::BODY_CODEC_RAW {
-                        body_row.get::<_, usize>(2)?
+                        stored_len as usize
                     } else {
-                        let stored: Vec<u8> = body_row.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default();
+                        let stored: Vec<u8> =
+                            body_row.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default();
                         decoder
                             .as_mut()
                             .expect("decoder initialized when want_body_len")
@@ -401,9 +423,25 @@ fn select_unpinned_flows_to_drop(
             let mime = match mime_from_ct {
                 Some(mime) => mime,
                 None => {
-                    let codec: u8 = row.get::<_, Option<u8>>(5)?.unwrap_or(super::BODY_CODEC_RAW);
-                    let stored_prefix: Vec<u8> =
-                        row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default();
+                    let side: i64 = row.get::<_, Option<i64>>(5)?.unwrap_or(1);
+                    let (codec, body_type, stored_len, stored_prefix): (
+                        u8,
+                        String,
+                        i64,
+                        Option<Vec<u8>>,
+                    ) = body_prefix_stmt
+                        .as_mut()
+                        .expect("body_prefix_stmt initialized when want_head")
+                        .query_row(params![&raw_id, side, max_body_i64], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })?;
+                    ensure!(body_type == "blob", "消息正文类型损坏");
+                    ensure!(
+                        (0..=max_body_i64).contains(&stored_len),
+                        "消息正文超过 {} 字节限额",
+                        crate::http::MAX_BODY
+                    );
+                    let stored_prefix = stored_prefix.unwrap_or_default();
                     decoder
                         .as_mut()
                         .expect("decoder initialized when want_head")

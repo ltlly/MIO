@@ -512,7 +512,8 @@ pub(super) fn validate_original_heads(
         Ok(())
     };
 
-    let mut stmt = connection.prepare("SELECT flow, side, typeof(head), head FROM messages")?;
+    let mut stmt =
+        connection.prepare("SELECT flow, side, typeof(head), head FROM messages ORDER BY flow, side")?;
     let mut rows = stmt.query([])?;
     let mut scanned = 0usize;
     while let Some(row) = rows.next()? {
@@ -566,19 +567,17 @@ pub(super) fn validate_original_heads(
                     }
                 }
             }
-            1 | 3 => {
-                if side == 3 || !has_side_3 {
-                    has_resp = true;
-                    if side == 3 {
-                        has_side_3 = true;
-                    }
-                    resp_is_blob = row.get_ref(2)?.as_str().ok() == Some("blob");
-                    resp_buf.clear();
-                    if resp_is_blob
-                        && let ValueRef::Blob(bytes) = row.get_ref(3)?
-                    {
-                        resp_buf.extend_from_slice(bytes);
-                    }
+            1 | 3 if side == 3 || !has_side_3 => {
+                has_resp = true;
+                if side == 3 {
+                    has_side_3 = true;
+                }
+                resp_is_blob = row.get_ref(2)?.as_str().ok() == Some("blob");
+                resp_buf.clear();
+                if resp_is_blob
+                    && let ValueRef::Blob(bytes) = row.get_ref(3)?
+                {
+                    resp_buf.extend_from_slice(bytes);
                 }
             }
             _ => {}

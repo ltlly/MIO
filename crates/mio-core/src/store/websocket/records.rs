@@ -186,9 +186,11 @@ impl crate::store::WebSocketRepo<&mut ProjectStore> {
     }
 
     pub fn put_captured(&mut self, record: &CapturedWebSocket) -> Result<()> {
+        let before_tc = crate::store::query_total_changes(&self.0.connection)?;
         let transaction = self.0.connection.transaction()?;
         write_record(&transaction, record)?;
         transaction.commit()?;
+        self.0.record_non_proxy_history_changes(before_tc)?;
         Ok(())
     }
 }

@@ -263,6 +263,7 @@ impl Workbench {
                 self.archive_responses = archive_response::ArchiveResponses::default();
                 self.repeater_history = repeater_history::HistoryNavigation::default();
                 self.history.update(cx, |state, cx| {
+                    state.delegate_mut().loading = false;
                     state.delegate_mut().rows.clear();
                     state.delegate_mut().selected_ids.clear();
                     state.delegate_mut().selected_rows.clear();

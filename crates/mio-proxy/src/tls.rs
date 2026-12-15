@@ -2,11 +2,13 @@ use crate::ProxyError;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rama::crypto::{
     cert::{
-        CertificateAuthorityData, CertificateIdentity, CertificateSubject, CertificateValidity,
-        GeneratedServerAuthConfig, LeafCertRequest, SelfSignedCaConfig, generate_server_auth,
+        CertificateAuthorityData, CertificateIdentity, CertificateSubject, SelfSignedCaConfig,
     },
-    dep::x509_parser::{self, extensions::GeneralName},
-    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    dep::{
+        rcgen,
+        x509_parser::{self, extensions::GeneralName},
+    },
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
 };
 use rama::net::address::Host;
 use rama::tls::{
@@ -25,7 +27,7 @@ use std::{
     fmt::Write as _,
     net::{Ipv4Addr, Ipv6Addr},
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::Mutex;
 
@@ -36,6 +38,10 @@ const MAX_CUSTOM_CERT_CHAIN_LEN: usize = 16;
 const CA_CERT_NOT_BEFORE_SKEW: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const LEAF_CERT_LIFETIME: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 const LEAF_CERT_NOT_BEFORE_SKEW: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// RFC 5280 Appendix A.1 `ub-common-name` upper bound (64 characters).
+const MAX_COMMON_NAME_LEN: usize = 64;
+const CERTIFICATE_CACHE_EXPIRY_MARGIN: Duration = Duration::from_secs(60 * 60);
+const CA_FUTURE_CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) fn shared_crypto_provider() -> &'static Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
@@ -408,6 +414,7 @@ struct CertCacheKey {
 struct CachedCertificate {
     key: CertCacheKey,
     issued: Instant,
+    not_after: Option<SystemTime>,
     config: Arc<ServerConfig>,
 }
 
@@ -476,10 +483,14 @@ impl MitmAuthority {
     pub fn from_pem_pair(cert_pem: &str, key_pem: &str) -> Result<Self, ProxyError> {
         let (certs, key) = parse_server_pem_pair(cert_pem, key_pem)?;
         let issuer = CertificateAuthorityData::try_new(certs, key).map_err(ProxyError::tls)?;
-        Ok(Self {
+        let authority = Self {
             issuer: Arc::new(issuer),
             cache: Arc::new(Mutex::new(VecDeque::new())),
-        })
+        };
+        // Verify up front that this CA can actually mint and sign a valid leaf whose Issuer DN
+        // matches the CA Subject DN (catches expired CAs, unsupported keys, and RDN mismatches).
+        let _ = authority.issue_leaf_chain_der("localhost")?;
+        Ok(authority)
     }
 
     pub fn certificate_der(&self) -> Vec<u8> {
@@ -494,15 +505,20 @@ impl MitmAuthority {
             .collect()
     }
 
-    /// Issue a per-host leaf certificate chain under this CA and cryptographically
-    /// verify every signature link from the leaf up to the top embedded CA cert.
+    /// Issue the per-host TLS certificate chain presented to clients under this CA
+    /// (omitting trailing self-signed root anchors per RFC 8446 §4.4.2) and
+    /// cryptographically verify every signature link from the leaf up to the top
+    /// embedded CA certificate.
     pub fn issue_leaf_chain_der(&self, host: &str) -> Result<Vec<Vec<u8>>, ProxyError> {
         let normalized = crate::route::normalize_host(host);
         let (chain, _) = issue_ca_signed_leaf(&self.issuer, &normalized)?;
-        for pair in chain.windows(2) {
-            let (_, child) = x509_parser::parse_x509_certificate(pair[0].as_ref())
+        let verification_chain: Vec<&[u8]> = std::iter::once(chain[0].as_ref())
+            .chain(self.issuer.certificate_chain().iter().map(AsRef::as_ref))
+            .collect();
+        for pair in verification_chain.windows(2) {
+            let (_, child) = x509_parser::parse_x509_certificate(pair[0])
                 .map_err(|error| ProxyError::Tls(format!("签发证书解析失败：{error}")))?;
-            let (_, parent) = x509_parser::parse_x509_certificate(pair[1].as_ref())
+            let (_, parent) = x509_parser::parse_x509_certificate(pair[1])
                 .map_err(|error| ProxyError::Tls(format!("上级 CA 证书解析失败：{error}")))?;
             if child.issuer() != parent.subject() {
                 return Err(ProxyError::Tls("签发证书链 issuer/subject 不匹配".into()));
@@ -623,10 +639,19 @@ impl MitmAuthority {
             enable_http2: options.enable_http2,
             protocol_filter: options.protocol_filter,
         };
+        let is_entry_fresh = |entry: &CachedCertificate, now_mono: Instant, now_wall: SystemTime| {
+            now_mono.saturating_duration_since(entry.issued) < CERTIFICATE_CACHE_LIFETIME
+                && entry.not_after.is_none_or(|exp| {
+                    now_wall
+                        .checked_add(CERTIFICATE_CACHE_EXPIRY_MARGIN)
+                        .is_some_and(|cutoff| cutoff < exp)
+                })
+        };
         {
-            let now = Instant::now();
+            let now_mono = Instant::now();
+            let now_wall = SystemTime::now();
             let mut cache = self.cache.lock().await;
-            cache.retain(|entry| now.saturating_duration_since(entry.issued) < CERTIFICATE_CACHE_LIFETIME);
+            cache.retain(|entry| is_entry_fresh(entry, now_mono, now_wall));
             if let Some(index) = cache.iter().position(|entry| entry.key == cache_key) {
                 let entry = cache.remove(index).expect("position came from this cache");
                 let config = entry.config.clone();
@@ -639,7 +664,7 @@ impl MitmAuthority {
         let enable_http2 = options.enable_http2;
         let protocol_filter = options.protocol_filter;
         let name_for_signing = name.clone();
-        let config = tokio::task::spawn_blocking(move || {
+        let (config, not_after) = tokio::task::spawn_blocking(move || {
             let (chain, key) = match cert_mode {
                 ListenerCertMode::PerHostCaSigned => {
                     issue_ca_signed_leaf(&issuer, &name_for_signing)?
@@ -650,13 +675,7 @@ impl MitmAuthority {
                     } else {
                         &name_for_signing
                     };
-                    let parsed_host: Host = effective.parse().map_err(ProxyError::tls)?;
-                    let identity =
-                        CertificateIdentity::try_from_host(&parsed_host).map_err(ProxyError::tls)?;
-                    generate_server_auth(GeneratedServerAuthConfig::SelfSignedLeaf(
-                        leaf_cert_request(identity),
-                    ))
-                    .map_err(ProxyError::tls)?
+                    issue_self_signed_leaf(effective)?
                 }
                 ListenerCertMode::SpecificHostname(specific) => {
                     let normalized = crate::route::normalize_host(&specific);
@@ -666,13 +685,18 @@ impl MitmAuthority {
                     parse_server_pem_pair(&cert_pem, &key_pem)?
                 }
             };
-            build_rustls_server_config(chain, key, enable_http2, protocol_filter)
+            let not_after = chain
+                .first()
+                .and_then(|leaf| cert_not_after_system_time(leaf.as_ref()));
+            let config = build_rustls_server_config(chain, key, enable_http2, protocol_filter)?;
+            Ok::<_, ProxyError>((config, not_after))
         })
         .await
         .map_err(|error| ProxyError::Tls(error.to_string()))??;
-        let now = Instant::now();
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
         let mut cache = self.cache.lock().await;
-        cache.retain(|entry| now.saturating_duration_since(entry.issued) < CERTIFICATE_CACHE_LIFETIME);
+        cache.retain(|entry| is_entry_fresh(entry, now_mono, now_wall));
         if let Some(index) = cache.iter().position(|entry| entry.key == cache_key) {
             let entry = cache.remove(index).expect("position came from this cache");
             let existing = entry.config.clone();
@@ -684,7 +708,8 @@ impl MitmAuthority {
         }
         cache.push_back(CachedCertificate {
             key: cache_key,
-            issued: now,
+            issued: now_mono,
+            not_after,
             config: config.clone(),
         });
         Ok(config)
@@ -759,23 +784,153 @@ fn parse_server_pem_pair(
     parse_pem_cert_chain_and_key(cert_bytes, key_bytes, MAX_CUSTOM_CERT_CHAIN_LEN, "服务端")
 }
 
-fn leaf_cert_request(identity: CertificateIdentity) -> LeafCertRequest {
-    let mut request = LeafCertRequest::new(identity);
-    request.config.validity =
-        CertificateValidity::new(LEAF_CERT_LIFETIME, LEAF_CERT_NOT_BEFORE_SKEW);
-    request
+fn build_leaf_cert_params(normalized_host: &str) -> Result<rcgen::CertificateParams, ProxyError> {
+    let host: Host = normalized_host.parse().map_err(ProxyError::tls)?;
+    let identity = CertificateIdentity::try_from_host(&host).map_err(ProxyError::tls)?;
+    let (san, common_name) = match &identity {
+        CertificateIdentity::Dns(domain) => {
+            let dns = domain.as_str();
+            let san = rcgen::SanType::DnsName(dns.try_into().map_err(ProxyError::tls)?);
+            let cn = (dns.len() <= MAX_COMMON_NAME_LEN).then(|| dns.to_owned());
+            (san, cn)
+        }
+        CertificateIdentity::Ip(ip) => {
+            let ip_str = ip.to_string();
+            let cn = (ip_str.len() <= MAX_COMMON_NAME_LEN).then_some(ip_str);
+            (rcgen::SanType::IpAddress(*ip), cn)
+        }
+    };
+
+    let mut params = rcgen::CertificateParams::new(Vec::new()).map_err(ProxyError::tls)?;
+    // Keep leaf Subject clean: set CN for hosts within RFC 5280's 64-char limit,
+    // never inherit the issuing CA's Organization (O=). For longer hostnames the
+    // empty Subject causes rcgen to mark SAN critical per RFC 5280 §4.1.2.6.
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    if let Some(cn) = common_name {
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+    }
+    params.subject_alt_names = vec![san];
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+
+    let now = SystemTime::now();
+    let not_before = now
+        .checked_sub(LEAF_CERT_NOT_BEFORE_SKEW)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let not_after = not_before
+        .checked_add(LEAF_CERT_LIFETIME)
+        .ok_or_else(|| ProxyError::Tls("叶子证书有效期超出时间戳范围".into()))?;
+    params.not_before = not_before.into();
+    params.not_after = not_after.into();
+    Ok(params)
+}
+
+fn is_self_signed_root_cert(cert_der: &[u8]) -> bool {
+    let Ok((remaining, cert)) = x509_parser::parse_x509_certificate(cert_der) else {
+        return false;
+    };
+    if !remaining.is_empty() || !cert.is_ca() || cert.subject() != cert.issuer() {
+        return false;
+    }
+    match cert.verify_signature(Some(cert.public_key())) {
+        Ok(()) => true,
+        Err(x509_parser::error::X509Error::SignatureUnsupportedAlgorithm) => {
+            use x509_parser::extensions::ParsedExtension;
+
+            let mut aki = None;
+            let mut ski = None;
+            for ext in cert.iter_extensions() {
+                match ext.parsed_extension() {
+                    ParsedExtension::AuthorityKeyIdentifier(ext_aki) => {
+                        aki = ext_aki.key_identifier.as_ref().map(|id| id.0);
+                    }
+                    ParsedExtension::SubjectKeyIdentifier(ext_ski) => {
+                        ski = Some(ext_ski.0);
+                    }
+                    _ => {}
+                }
+            }
+            match (aki, ski) {
+                (Some(aki), Some(ski)) => aki == ski,
+                _ => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns the issuer certificates to send in a TLS `Certificate` message,
+/// omitting any trailing self-signed trust-anchor root per RFC 8446 §4.4.2.
+fn presented_issuer_chain<'a>(
+    ca_chain: &'a [CertificateDer<'static>],
+) -> &'a [CertificateDer<'static>] {
+    let mut end = ca_chain.len();
+    while end > 0 && is_self_signed_root_cert(ca_chain[end - 1].as_ref()) {
+        end -= 1;
+    }
+    &ca_chain[..end]
+}
+
+fn issue_self_signed_leaf(
+    normalized_host: &str,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), ProxyError> {
+    let params = build_leaf_cert_params(normalized_host)?;
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(ProxyError::tls)?;
+    let cert = params.self_signed(&leaf_key).map_err(ProxyError::tls)?;
+    Ok((
+        vec![CertificateDer::from(cert)],
+        PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+    ))
 }
 
 fn issue_ca_signed_leaf(
     issuer: &CertificateAuthorityData,
     normalized_host: &str,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), ProxyError> {
-    let host: Host = normalized_host.parse().map_err(ProxyError::tls)?;
-    let identity = CertificateIdentity::try_from_host(&host).map_err(ProxyError::tls)?;
-    let (mut chain, key) = issuer
-        .issue_leaf(leaf_cert_request(identity))
+    let ca_chain = issuer.certificate_chain();
+    let issuer_cert = ca_chain
+        .first()
+        .ok_or_else(|| ProxyError::Tls("CA 证书链不能为空".into()))?;
+
+    let mut params = build_leaf_cert_params(normalized_host)?;
+    let (_, parsed_ca) = x509_parser::parse_x509_certificate(issuer_cert.as_ref())
+        .map_err(|error| ProxyError::Tls(format!("CA 证书解析失败：{error}")))?;
+    let ca_not_before = parsed_ca.validity().not_before.to_datetime();
+    let ca_not_after = parsed_ca.validity().not_after.to_datetime();
+    let now_wall = SystemTime::now();
+    let future_cutoff = now_wall
+        .checked_add(CA_FUTURE_CLOCK_SKEW_TOLERANCE)
+        .unwrap_or(now_wall);
+    if ca_not_after <= now_wall {
+        return Err(ProxyError::Tls("CA 证书已过期，无法签发叶子证书".into()));
+    }
+    if ca_not_before > future_cutoff {
+        return Err(ProxyError::Tls("CA 证书尚未生效，无法签发叶子证书".into()));
+    }
+    params.not_before = params.not_before.max(ca_not_before);
+    params.not_after = params.not_after.min(ca_not_after);
+    if params.not_before >= params.not_after {
+        return Err(ProxyError::Tls("CA 证书有效期无法覆盖签发叶子证书".into()));
+    }
+    params.use_authority_key_identifier_extension = true;
+
+    let issuer_key = rcgen::KeyPair::try_from(issuer.private_key()).map_err(ProxyError::tls)?;
+    let rcgen_issuer =
+        rcgen::Issuer::from_ca_cert_der(issuer_cert, issuer_key).map_err(ProxyError::tls)?;
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(ProxyError::tls)?;
-    for ca_cert in issuer.certificate_chain() {
+    let leaf = params
+        .signed_by(&leaf_key, &rcgen_issuer)
+        .map_err(ProxyError::tls)?;
+
+    let presented_ca_certs = presented_issuer_chain(ca_chain);
+    let mut chain = Vec::with_capacity(1 + presented_ca_certs.len());
+    chain.push(CertificateDer::from(leaf));
+    for ca_cert in presented_ca_certs {
         if !chain
             .iter()
             .any(|existing| existing.as_ref() == ca_cert.as_ref())
@@ -783,7 +938,18 @@ fn issue_ca_signed_leaf(
             chain.push(ca_cert.clone());
         }
     }
-    Ok((chain, key))
+    Ok((
+        chain,
+        PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+    ))
+}
+
+fn cert_not_after_system_time(cert_der: &[u8]) -> Option<SystemTime> {
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der).ok()?;
+    let ts = cert.validity().not_after.timestamp();
+    u64::try_from(ts)
+        .ok()
+        .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)))
 }
 
 fn build_rustls_server_config(
@@ -1302,6 +1468,7 @@ impl UpstreamTls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rama::crypto::cert::{GeneratedServerAuthConfig, LeafCertRequest, generate_server_auth};
     use rama::tls::rustls::client::RustlsTlsConnectorConfig;
 
     #[test]
@@ -1383,9 +1550,19 @@ mod tests {
         assert_eq!(imported.certificate_chain_der(), chain);
         let (leaf_chain, _) =
             issue_ca_signed_leaf(&imported.issuer, "lab.example.invalid").unwrap();
-        assert_eq!(leaf_chain.len(), 3);
+        // Presented TLS chain includes leaf + intermediate, omitting the trailing self-signed root.
+        assert_eq!(leaf_chain.len(), 2);
         assert_eq!(leaf_chain[1].as_ref(), inter_cert.der().as_ref());
-        assert_eq!(leaf_chain[2].as_ref(), root_cert.der().as_ref());
+        let (_, parsed_leaf) = x509_parser::parse_x509_certificate(leaf_chain[0].as_ref()).unwrap();
+        assert_eq!(parsed_leaf.subject().to_string(), "CN=lab.example.invalid");
+        assert_eq!(parsed_leaf.subject().iter_organization().count(), 0);
+        // Intermediate-only import (without trailing root) keeps the intermediate intact.
+        let inter_only =
+            MitmAuthority::from_pem_pair(&inter_cert.pem(), &inter_key.serialize_pem()).unwrap();
+        let (inter_only_chain, _) =
+            issue_ca_signed_leaf(&inter_only.issuer, "lab.example.invalid").unwrap();
+        assert_eq!(inter_only_chain.len(), 2);
+        assert_eq!(inter_only_chain[1].as_ref(), inter_cert.der().as_ref());
     }
 
     #[tokio::test]
@@ -1852,8 +2029,131 @@ mod tests {
     fn issue_leaf_chain_der_verifies_signed_chain_for_generated_ca() {
         let ca = MitmAuthority::generate().unwrap();
         let chain = ca.issue_leaf_chain_der("lab.example.invalid.").unwrap();
-        assert_eq!(chain.len(), 2);
-        assert_eq!(chain[1], ca.certificate_der());
+        // Self-signed root CA is omitted from the presented TLS chain (RFC 8446 §4.4.2),
+        // while `issue_leaf_chain_der` still verifies the leaf against the root CA.
+        assert_eq!(chain.len(), 1);
+        let (_, leaf) = x509_parser::parse_x509_certificate(&chain[0]).unwrap();
+        assert_eq!(leaf.subject().to_string(), "CN=lab.example.invalid");
+        assert_eq!(leaf.subject().iter_organization().count(), 0);
+        let root_der = ca.certificate_der();
+        let (_, root) = x509_parser::parse_x509_certificate(&root_der).unwrap();
+        assert_eq!(leaf.issuer(), root.subject());
+        leaf.verify_signature(Some(root.public_key())).unwrap();
         assert!(ca.issue_leaf_chain_der("").is_err());
+    }
+
+    #[test]
+    fn leaf_subject_sets_cn_without_inheriting_ca_org_and_handles_long_dns_and_ips() {
+        let ca = MitmAuthority::generate().unwrap();
+
+        // Standard DNS host: CN=<host>, no inherited CA O=, non-critical SAN.
+        let (dns_chain, _) = issue_ca_signed_leaf(&ca.issuer, "api.example.invalid").unwrap();
+        let (_, dns_leaf) = x509_parser::parse_x509_certificate(dns_chain[0].as_ref()).unwrap();
+        assert_eq!(dns_leaf.subject().to_string(), "CN=api.example.invalid");
+        assert_eq!(dns_leaf.subject().iter_organization().count(), 0);
+        let dns_san = dns_leaf.subject_alternative_name().unwrap().unwrap();
+        assert!(!dns_san.critical);
+
+        // IPv4 and IPv6 hosts: CN=<ip>, no inherited CA O=, IP SAN.
+        for ip in ["127.0.0.1", "::1"] {
+            let (ip_chain, _) = issue_ca_signed_leaf(&ca.issuer, ip).unwrap();
+            let (_, ip_leaf) = x509_parser::parse_x509_certificate(ip_chain[0].as_ref()).unwrap();
+            assert_eq!(ip_leaf.subject().to_string(), format!("CN={ip}"));
+            assert_eq!(ip_leaf.subject().iter_organization().count(), 0);
+        }
+
+        // DNS host exceeding RFC 5280's 64-char ub-common-name limit:
+        // empty Subject + critical SAN carrying the full hostname.
+        let long_host = format!("{}.{}.example.invalid", "a".repeat(30), "b".repeat(30));
+        assert!(long_host.len() > MAX_COMMON_NAME_LEN);
+        let (long_chain, _) = issue_ca_signed_leaf(&ca.issuer, &long_host).unwrap();
+        let (_, long_leaf) = x509_parser::parse_x509_certificate(long_chain[0].as_ref()).unwrap();
+        assert_eq!(long_leaf.subject().iter().count(), 0);
+        let long_san = long_leaf.subject_alternative_name().unwrap().unwrap();
+        assert!(long_san.critical);
+        let long_info = parse_observed_cert(&long_host, 443, long_chain[0].as_ref()).unwrap();
+        assert_eq!(long_info.sans, vec![long_host]);
+
+        // Self-signed mode shares the same clean Subject profile.
+        let (self_chain, _) = issue_self_signed_leaf("self.example.invalid").unwrap();
+        let (_, self_leaf) = x509_parser::parse_x509_certificate(self_chain[0].as_ref()).unwrap();
+        assert_eq!(self_leaf.subject().to_string(), "CN=self.example.invalid");
+        assert_eq!(self_leaf.subject().iter_organization().count(), 0);
+    }
+
+    #[test]
+    fn presented_issuer_chain_retains_cross_signed_ca_with_same_subject_dn() {
+        let mut root_params = rcgen::CertificateParams::default();
+        root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        root_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        root_params.distinguished_name = rcgen::DistinguishedName::new();
+        root_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Shared Name CA");
+        let root_key = rcgen::KeyPair::generate().unwrap();
+        let root_cert = root_params.self_signed(&root_key).unwrap();
+        let root_issuer = rcgen::Issuer::new(root_params, root_key);
+
+        // Same Subject DN as the root, but signed by a different keypair (not self-signed).
+        let mut cross_params = rcgen::CertificateParams::default();
+        cross_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        cross_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        cross_params.distinguished_name = rcgen::DistinguishedName::new();
+        cross_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Shared Name CA");
+        let cross_key = rcgen::KeyPair::generate().unwrap();
+        let cross_cert = cross_params.signed_by(&cross_key, &root_issuer).unwrap();
+
+        let cross_der = CertificateDer::from(cross_cert.der().as_ref().to_vec());
+        let root_der = CertificateDer::from(root_cert.der().as_ref().to_vec());
+        assert!(is_self_signed_root_cert(root_der.as_ref()));
+        assert!(!is_self_signed_root_cert(cross_der.as_ref()));
+
+        let full = vec![cross_der.clone(), root_der];
+        let presented = presented_issuer_chain(&full);
+        assert_eq!(presented.len(), 1);
+        assert_eq!(presented[0].as_ref(), cross_der.as_ref());
+    }
+
+    #[test]
+    fn expired_ca_is_rejected_on_import_and_leaf_issuance() {
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Expired Test CA");
+        let now = SystemTime::now();
+        params.not_before = (now - Duration::from_secs(10 * 24 * 60 * 60)).into();
+        params.not_after = (now - Duration::from_secs(24 * 60 * 60)).into();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+
+        assert!(MitmAuthority::from_pem_pair(&cert.pem(), &key.serialize_pem()).is_err());
+
+        let loaded = MitmAuthority::from_der_chain(
+            vec![cert.der().as_ref().to_vec()],
+            key.serialize_der(),
+        )
+        .unwrap();
+        assert!(loaded.issue_leaf_chain_der("lab.example.invalid").is_err());
+    }
+
+    #[test]
+    fn normalize_host_canonicalizes_ipv6_literals() {
+        assert_eq!(crate::route::normalize_host("[0:0:0:0:0:0:0:1]"), "::1");
+        assert_eq!(crate::route::normalize_host("[::1]"), "::1");
+        assert_eq!(crate::route::normalize_host("EXAMPLE.INVALID."), "example.invalid");
     }
 }

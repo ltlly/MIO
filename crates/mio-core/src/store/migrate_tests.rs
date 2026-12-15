@@ -699,3 +699,96 @@ fn v1_project_with_repeater_navigation_history_migrates_cleanly() {
     assert_eq!(reopened.flows().read(rep_flow.summary.id).unwrap(), rep_flow);
     reopened.close().unwrap();
 }
+
+#[test]
+fn open_cleans_orphan_wal_left_beside_delete_mode_v2_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("orphan-wal.mio");
+    let mut store = ProjectStore::create(Some(&path)).unwrap();
+    let flow = make_flow(
+        Uuid::new_v4(),
+        100,
+        make_req("https://example.invalid/orphan-wal", Vec::new(), None),
+        Some(make_resp(200, b"{\"ok\":true}".to_vec(), Some("application/json"))),
+    );
+    store.flows_mut().put(&flow).unwrap();
+    store.checkpoint().unwrap();
+    // Simulate a freshly persisted v2 DB in DELETE mode.
+    store
+        .connection
+        .execute_batch("PRAGMA journal_mode=DELETE;")
+        .unwrap();
+    store.close().unwrap();
+
+    // Plant a stale v1-style WAL header/frame next to the DELETE-mode v2 DB.
+    let wal_path = sqlite_sidecar_path(&path, "-wal");
+    let shm_path = sqlite_sidecar_path(&path, "-shm");
+    fs::write(&wal_path, vec![0x37, 0x7f, 0x06, 0x82, 0, 0, 0, 0]).unwrap();
+    fs::write(&shm_path, vec![0u8; 64]).unwrap();
+
+    let reopened = ProjectStore::open(&path).unwrap();
+    assert_eq!(reopened.flows().read(flow.summary.id).unwrap(), flow);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn v1_migration_preserves_extra_columns_custom_indexes_and_backfills_denorm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("extra-cols.mio");
+    let mut store = ProjectStore::create(Some(&path)).unwrap();
+    let flow = make_flow(
+        Uuid::new_v4(),
+        101,
+        make_req("https://example.invalid/extra", Vec::new(), None),
+        Some(make_resp(200, b"hello-world".to_vec(), Some("text/plain"))),
+    );
+    store.flows_mut().put(&flow).unwrap();
+    store.checkpoint().unwrap();
+    // Downgrade to v1 with an extra column + custom index on flows and NULL denorm columns.
+    store
+        .connection
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF;
+             ALTER TABLE flows ADD COLUMN custom_tag TEXT;
+             UPDATE flows SET custom_tag='keep-me', capture_number=NULL, response_length=NULL;
+             CREATE INDEX idx_flows_custom_tag ON flows(custom_tag);
+             CREATE TABLE messages_v1 (flow TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE, side INTEGER NOT NULL, head BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY(flow, side)) WITHOUT ROWID;
+             INSERT INTO messages_v1(flow, side, head, body) SELECT flow, side, head, body FROM messages;
+             DROP TABLE messages;
+             ALTER TABLE messages_v1 RENAME TO messages;
+             PRAGMA user_version = {LEGACY_SCHEMA};
+             PRAGMA foreign_keys=ON;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA journal_mode=DELETE;"
+        ))
+        .unwrap();
+    store.close().unwrap();
+
+    let reopened = ProjectStore::open(&path).unwrap();
+    let ver: i32 = reopened
+        .connection
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, SCHEMA);
+    let (tag, cap_num, resp_len): (Option<String>, Option<i64>, Option<i64>) = reopened
+        .connection
+        .query_row(
+            "SELECT custom_tag, capture_number, response_length FROM flows WHERE id=?1",
+            [flow.summary.id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(tag.as_deref(), Some("keep-me"));
+    assert!(cap_num.is_some_and(|n| n > 0));
+    assert!(resp_len.is_some_and(|n| n > 0));
+    let idx_exists: bool = reopened
+        .connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_flows_custom_tag')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(idx_exists);
+    reopened.close().unwrap();
+}

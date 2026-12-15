@@ -160,6 +160,7 @@ impl crate::store::SiteMapRepo<&mut crate::store::ProjectStore> {
         transaction.commit()?;
         if !unchanged {
             self.0.advance_workspace_cache_changes(before_tc)?;
+            self.0.record_non_proxy_history_changes(before_tc)?;
         }
         let node_key = tree::parse_site_map_url(&detail.record.request.url).context("站点地图 URL 无效")?.full_key;
         Ok(SiteMapEntryReceipt { entry_id, revision, node_key, row })

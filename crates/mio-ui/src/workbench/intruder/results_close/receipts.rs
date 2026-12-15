@@ -191,7 +191,7 @@ impl Workbench {
                 self.finish_intruder_result_close(cx);
             }
         }
-        self.history_loading = false;
+        self.clear_history_loading(cx);
         self.history_dirty = true;
         self.refresh_history_after_intruder_retention(window, cx);
         cx.notify();

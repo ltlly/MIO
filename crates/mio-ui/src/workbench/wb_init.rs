@@ -86,7 +86,12 @@ impl Workbench {
                             }
                             // Automatic refresh preserves errors until an explicit action acknowledges them.
                             let error = view.error.take();
-                            if view.history_dirty && !view.history_loading {
+                            if view.history_dirty
+                                && !view.history_loading
+                                && (cfg!(test)
+                                    || !view.has_traffic
+                                    || view.is_http_history_visible(cx))
+                            {
                                 let offset = view.history.read(cx).delegate().offset;
                                 view.query_history(offset, window, cx);
                             }

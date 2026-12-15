@@ -15,7 +15,8 @@ const ZLIB_HEADER: &[u8; 2] = b"Z\x01";
 const COMPACT_RAW_HEADER: &[u8; 2] = b"P\x02";
 const COMPACT_ZSTD_HEADER: &[u8; 2] = b"P\x03";
 const MIN_ZSTD_BYTES: usize = 64;
-const MAX_COMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+// Base64 expands a worst-case incompressible MAX_BODY (16 MiB) to ~21.3 MiB plus JSON framing.
+const MAX_COMPRESSED_BYTES: usize = 24 * 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 mod b64_bytes {
@@ -241,7 +242,7 @@ fn encode_compact_struct(compact: &CompactFlowProvenance) -> Result<Vec<u8>> {
     };
     ensure!(
         out.len() <= MAX_COMPRESSED_BYTES,
-        "修改溯源链编码超过 16 MiB 限额"
+        "修改溯源链编码超过 24 MiB 限额"
     );
     Ok(out)
 }
@@ -664,6 +665,7 @@ impl super::FlowsRepo<&mut ProjectStore> {
         write_flow_provenance(&tx, flow_id, provenance)?;
         tx.commit()?;
         self.0.advance_workspace_cache_changes(before_tc)?;
+        self.0.record_non_proxy_history_changes(before_tc)?;
         Ok(())
     }
 }

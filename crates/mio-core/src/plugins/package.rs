@@ -44,8 +44,7 @@ impl VerifiedPackage {
             bail!("插件包必须是目录或单文件归档（.tar.gz / .tgz / .mio-plugin）");
         };
         let manifest_path = work_dir.join("manifest.json");
-        let manifest_bytes = read_manifest(&manifest_path)?;
-        let manifest_modified = fs::metadata(&manifest_path)?.modified()?;
+        let (manifest_bytes, manifest_modified) = read_manifest_with_mtime(&manifest_path)?;
         let manifest: PluginManifest =
             serde_json::from_slice(&manifest_bytes).context("插件 manifest 无效")?;
         ensure!(
@@ -240,21 +239,33 @@ fn is_native_executable_magic(magic: [u8; 4]) -> bool {
         || &magic[..2] == b"MZ"
 }
 
-pub(crate) fn read_manifest(path: &Path) -> Result<Vec<u8>> {
+fn read_manifest_with_mtime(path: &Path) -> Result<(Vec<u8>, std::time::SystemTime)> {
     #[cfg(not(unix))]
     if let Ok(meta) = fs::symlink_metadata(path) {
-        ensure!(meta.is_file(), "插件 manifest 必须是普通文件");
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "插件 manifest 必须是普通文件"
+        );
     }
-    // Nonblocking open prevents a replaced FIFO from trapping discovery or shutdown before fstat.
+    // O_NOFOLLOW + O_NONBLOCK prevents symlink escapes and FIFO traps before fstat.
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = opts.open(path)?;
-    ensure!(file.metadata()?.is_file(), "插件 manifest 必须是普通文件");
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            bail!("插件 manifest 必须是普通文件（不能是符号链接）");
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "插件 manifest 必须是普通文件");
+    let modified = meta.modified()?;
     let mut bytes = Vec::new();
     file.take((MAX_MANIFEST_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -262,7 +273,11 @@ pub(crate) fn read_manifest(path: &Path) -> Result<Vec<u8>> {
         bytes.len() <= MAX_MANIFEST_BYTES,
         "插件 manifest 超过 16 KiB"
     );
-    Ok(bytes)
+    Ok((bytes, modified))
+}
+
+pub(crate) fn read_manifest(path: &Path) -> Result<Vec<u8>> {
+    read_manifest_with_mtime(path).map(|(bytes, _)| bytes)
 }
 /// Only construct after an explicit native-program trust UI and per-capability consent.
 #[derive(Clone, Debug)]

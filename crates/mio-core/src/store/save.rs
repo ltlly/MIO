@@ -75,6 +75,7 @@ impl<S: std::ops::Deref<Target = ProjectStore>> MetadataRepo<S> {
 impl MetadataRepo<&mut ProjectStore> {
     pub fn save_workspace(&mut self, workspace: &Workspace) -> Result<()> {
         self.0.intruder().validate_session_workspace(workspace)?;
+        let before_tc = query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -82,11 +83,13 @@ impl MetadataRepo<&mut ProjectStore> {
         write_workspace(&transaction, workspace)?;
         transaction.commit()?;
         self.0.update_workspace_cache(workspace);
+        self.0.record_non_proxy_history_changes(before_tc)?;
         Ok(())
     }
 
     pub(crate) fn reconcile_ipc_workspace(&mut self, workspace: &Workspace) -> Result<()> {
         self.0.intruder().validate_session_workspace(workspace)?;
+        let before_tc = query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -94,6 +97,7 @@ impl MetadataRepo<&mut ProjectStore> {
         write_workspace_with_mode(&transaction, workspace, true)?;
         transaction.commit()?;
         self.0.update_workspace_cache(workspace);
+        self.0.record_non_proxy_history_changes(before_tc)?;
         Ok(())
     }
 }
@@ -169,6 +173,28 @@ impl ProjectStore {
         intruder_mutations: &[IntruderMutation],
         cancel: &CancellationToken,
     ) -> Result<ProjectSaveReceipt> {
+        self.save_with_notes_and_provenance(
+            destination,
+            edits,
+            records,
+            websocket_records,
+            intruder_mutations,
+            &[],
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_with_notes_and_provenance(
+        &mut self,
+        destination: Option<&Path>,
+        edits: ProjectEdits<'_>,
+        records: &[CapturedFlow],
+        websocket_records: &[CapturedWebSocket],
+        intruder_mutations: &[IntruderMutation],
+        pending_provenance: &[(FlowId, crate::FlowProvenance)],
+        cancel: &CancellationToken,
+    ) -> Result<ProjectSaveReceipt> {
         ensure!(!cancel.is_cancelled(), "项目保存已取消");
         let (workspace, notes, http_notes, highlights) = edits;
         websocket_notes::validate_changes(notes)?;
@@ -200,11 +226,12 @@ impl ProjectStore {
                 "项目快照未完成",
                 &format!("快照已保存在 {}，但无法切换到新项目", destination.display()),
                 |staged| {
-                    staged.apply_pending_with_notes(
+                    staged.apply_pending_with_notes_and_provenance(
                         edits,
                         records,
                         websocket_records,
                         intruder_mutations,
+                        pending_provenance,
                         cancel,
                     )
                 },
@@ -219,11 +246,12 @@ impl ProjectStore {
                     .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })?;
-            let receipts = self.apply_pending_with_notes(
+            let receipts = self.apply_pending_with_notes_and_provenance(
                 edits,
                 records,
                 websocket_records,
                 intruder_mutations,
+                pending_provenance,
                 cancel,
             )?;
             let _ = self.checkpoint_passive_if_needed();
@@ -342,6 +370,25 @@ impl ProjectStore {
         intruder_mutations: &[IntruderMutation],
         cancel: &CancellationToken,
     ) -> Result<NotesSaveReceipt> {
+        self.apply_pending_with_notes_and_provenance(
+            edits,
+            records,
+            websocket_records,
+            intruder_mutations,
+            &[],
+            cancel,
+        )
+    }
+
+    fn apply_pending_with_notes_and_provenance(
+        &mut self,
+        edits: ProjectEdits<'_>,
+        records: &[CapturedFlow],
+        websocket_records: &[CapturedWebSocket],
+        intruder_mutations: &[IntruderMutation],
+        pending_provenance: &[(FlowId, crate::FlowProvenance)],
+        cancel: &CancellationToken,
+    ) -> Result<NotesSaveReceipt> {
         ensure!(!cancel.is_cancelled(), "项目保存已取消");
         let (workspace, notes, http_notes, highlights) = edits;
         if workspace.is_none()
@@ -351,6 +398,7 @@ impl ProjectStore {
             && records.is_empty()
             && websocket_records.is_empty()
             && intruder_mutations.is_empty()
+            && pending_provenance.is_empty()
         {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
@@ -394,6 +442,16 @@ impl ProjectStore {
             websocket::write_record(&tx, record)?;
         }
         intruder::write_recovery(&tx, intruder_mutations)?;
+        for (flow_id, prov) in pending_provenance {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.flows WHERE id=?1)",
+                [flow_id.to_string()],
+                |row| row.get(0),
+            )?;
+            if exists {
+                provenance::write_flow_provenance(&tx, *flow_id, prov)?;
+            }
+        }
         let mut receipts = Vec::with_capacity(notes.len());
         for note in notes {
             let saved = websocket_notes::write(
@@ -414,8 +472,14 @@ impl ProjectStore {
         tx.commit()?;
         if let Some(workspace) = workspace {
             self.update_workspace_cache(workspace);
-        } else if !records.is_empty() || !websocket_records.is_empty() {
+        } else if !records.is_empty()
+            || !websocket_records.is_empty()
+            || !pending_provenance.is_empty()
+        {
             self.advance_workspace_cache_changes(before_tc)?;
+        }
+        if records.is_empty() && websocket_records.is_empty() {
+            self.record_non_proxy_history_changes(before_tc)?;
         }
         Ok((receipts, http_receipts, highlight_receipts))
     }

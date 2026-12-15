@@ -11,6 +11,24 @@ impl Workbench {
         error.trim() == "HTTP 历史查询已取消"
     }
 
+    pub(in crate::workbench) fn clear_history_loading(&mut self, cx: &mut Context<Self>) {
+        self.history_loading = false;
+        self.history.update(cx, |table, cx| {
+            if table.delegate().loading {
+                table.delegate_mut().loading = false;
+                cx.notify();
+            }
+        });
+    }
+
+    pub(in crate::workbench) fn is_http_history_visible(&self, cx: &App) -> bool {
+        (self.tool == Tool::Proxy && self.proxy_page == ProxyPage::History)
+            || self
+                .http_filter
+                .detached_history_window
+                .is_some_and(|handle| cx.windows().contains(&handle))
+    }
+
     pub(in crate::workbench) fn refresh_pending_http_selection(
         &mut self,
         window: &mut Window,

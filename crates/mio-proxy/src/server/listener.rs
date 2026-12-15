@@ -9,17 +9,53 @@ use tokio::io::AsyncReadExt;
 
 use super::*;
 
+#[derive(Clone)]
+struct HandshakeNotifyingService<S> {
+    inner: S,
+    handshake_done: Arc<tokio::sync::Notify>,
+}
+
+impl<S, IO> Service<IO> for HandshakeNotifyingService<S>
+where
+    S: Service<IO>,
+    IO: Send + 'static,
+{
+    type Output = S::Output;
+    type Error = S::Error;
+
+    async fn serve(&self, io: IO) -> Result<Self::Output, Self::Error> {
+        self.handshake_done.notify_one();
+        self.inner.serve(io).await
+    }
+}
+
 impl State {
+    fn http1_header_read_timeout(&self) -> Duration {
+        self.config
+            .limits
+            .request_timeout
+            .clamp(Duration::from_secs(5), Duration::from_secs(30))
+    }
+
+    fn tls_handshake_timeout(&self) -> Duration {
+        self.config
+            .limits
+            .request_timeout
+            .clamp(Duration::from_secs(10), Duration::from_secs(30))
+    }
+
     pub(super) async fn serve_http_connection<IO, S>(&self, io: IO, service: S)
     where
         IO: Io + ExtensionsRef,
         S: Service<Request, Output = Response, Error = Infallible> + Clone,
     {
+        let header_timeout = self.http1_header_read_timeout();
         if self.config.http.enable_http2 {
             let mut server = HttpServer::auto(self.exec.clone());
             server
                 .http1_mut()
-                .set_keep_alive(self.config.http.http1_keep_alive);
+                .set_keep_alive(self.config.http.http1_keep_alive)
+                .set_header_read_timeout(header_timeout);
             server.h2_mut().set_max_concurrent_streams(
                 self.config.limits.max_connections.min(u32::MAX as usize) as u32,
             );
@@ -32,7 +68,8 @@ impl State {
             let mut server = HttpServer::new_http1(self.exec.clone());
             server
                 .http1_mut()
-                .set_keep_alive(self.config.http.http1_keep_alive);
+                .set_keep_alive(self.config.http.http1_keep_alive)
+                .set_header_read_timeout(header_timeout);
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => {},
@@ -52,25 +89,60 @@ impl State {
         IO: Io + Unpin + ExtensionsRef,
         S: Service<Request, Output = Response, Error = Infallible> + Clone,
     {
+        let header_timeout = self.http1_header_read_timeout();
+        let handshake_timeout = self.tls_handshake_timeout();
+        let handshake_done = Arc::new(tokio::sync::Notify::new());
         if self.config.http.enable_http2 {
             let mut server = HttpServer::auto(self.exec.clone());
             server
                 .http1_mut()
-                .set_keep_alive(self.config.http.http1_keep_alive);
+                .set_keep_alive(self.config.http.http1_keep_alive)
+                .set_header_read_timeout(header_timeout);
             server.h2_mut().set_max_concurrent_streams(
                 self.config.limits.max_connections.min(u32::MAX as usize) as u32,
             );
-            TlsAcceptorService::new(tls_config, server.service(service), store_client_hello)
-                .serve(io)
-                .await
+            let wrapped = HandshakeNotifyingService {
+                inner: server.service(service),
+                handshake_done: Arc::clone(&handshake_done),
+            };
+            let acceptor = TlsAcceptorService::new(tls_config, wrapped, store_client_hello);
+            let fut = acceptor.serve(io);
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => Ok(()),
+                res = &mut fut => res,
+                _ = async {
+                    tokio::select! {
+                        _ = handshake_done.notified() => std::future::pending::<()>().await,
+                        _ = tokio::time::sleep(handshake_timeout) => {}
+                    }
+                } => Err(ProxyError::Tls("TLS 握手超时".into()).into()),
+            }
         } else {
             let mut server = HttpServer::new_http1(self.exec.clone());
             server
                 .http1_mut()
-                .set_keep_alive(self.config.http.http1_keep_alive);
-            TlsAcceptorService::new(tls_config, server.service(service), store_client_hello)
-                .serve(io)
-                .await
+                .set_keep_alive(self.config.http.http1_keep_alive)
+                .set_header_read_timeout(header_timeout);
+            let wrapped = HandshakeNotifyingService {
+                inner: server.service(service),
+                handshake_done: Arc::clone(&handshake_done),
+            };
+            let acceptor = TlsAcceptorService::new(tls_config, wrapped, store_client_hello);
+            let fut = acceptor.serve(io);
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => Ok(()),
+                res = &mut fut => res,
+                _ = async {
+                    tokio::select! {
+                        _ = handshake_done.notified() => std::future::pending::<()>().await,
+                        _ = tokio::time::sleep(handshake_timeout) => {}
+                    }
+                } => Err(ProxyError::Tls("TLS 握手超时".into()).into()),
+            }
         }
     }
 }

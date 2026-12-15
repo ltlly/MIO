@@ -505,45 +505,50 @@ pub(super) fn parameterized_live_request(
     cancel: &CancellationToken,
 ) -> Result<bool> {
     let id = id.to_string();
-    let head: Option<(u8, Option<Vec<u8>>)> = connection
+    type RawParamRow = (Option<Vec<u8>>, String, Option<usize>, Option<Vec<u8>>, u8);
+    let row: Option<RawParamRow> = connection
         .query_row(
-            "SELECT side,CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END
-         FROM messages WHERE flow=?1 AND side IN (0,2) ORDER BY side DESC LIMIT 1",
-            params![&id, crate::store::MAX_MESSAGE_HEAD_BYTES as i64],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "SELECT CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END,
+                    typeof(body),
+                    length(body),
+                    CASE WHEN typeof(body)='blob' AND length(body)<=?3 THEN body END,
+                    body_codec
+             FROM messages WHERE flow=?1 AND side IN (0,2) ORDER BY side DESC LIMIT 1",
+            params![
+                &id,
+                crate::store::MAX_MESSAGE_HEAD_BYTES as i64,
+                crate::intruder::MAX_AUTO_BYTES as i64,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
-    if let Some((side, head)) = head {
+    if let Some((head, kind, length, stored_body, codec)) = row {
         let head: crate::store::OwnedRequestHead =
             serde_json::from_slice(&head.context("HTTP 历史原始请求头损坏或超过 4 MiB 限额")?)?;
         ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
-        let (kind, length, stored_body, codec): (String, Option<usize>, Option<Vec<u8>>, u8) = connection
-            .query_row(
-                "SELECT typeof(body),length(body),CASE WHEN typeof(body)='blob' AND length(body)<=?2 THEN body END,body_codec
-             FROM messages WHERE flow=?1 AND side=?3",
-                params![&id, crate::intruder::MAX_AUTO_BYTES as i64, side],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
         ensure!(kind == "blob", "HTTP 原始请求正文不是二进制");
         ensure!(
             length.is_some_and(|length| length <= crate::intruder::MAX_AUTO_BYTES),
             crate::intruder::AutomaticParameterLimit("Auto § 最多解析 4 MiB（MIO 资源限额）")
         );
+        if codec == crate::store::BODY_CODEC_RAW && length == Some(0) {
+            return Ok(false);
+        }
         let stored = stored_body.context("HTTP 原始请求正文缺失")?;
-        let body = decoder.decode_to_vec(
-            codec,
-            &stored,
-            crate::intruder::MAX_AUTO_BYTES,
-        )
-        .map_err(|err| {
-            if err.downcast_ref::<crate::store::body_codec::BodyTooLarge>().is_some() {
-                anyhow::Error::new(crate::intruder::AutomaticParameterLimit(
-                    "Auto § 最多解析 4 MiB（MIO 资源限额）",
-                ))
-            } else {
-                err
-            }
-        })?;
+        let body = decoder
+            .decode_to_vec(codec, &stored, crate::intruder::MAX_AUTO_BYTES)
+            .map_err(|err| {
+                if err
+                    .downcast_ref::<crate::store::body_codec::BodyTooLarge>()
+                    .is_some()
+                {
+                    anyhow::Error::new(crate::intruder::AutomaticParameterLimit(
+                        "Auto § 最多解析 4 MiB（MIO 资源限额）",
+                    ))
+                } else {
+                    err
+                }
+            })?;
         history_body_has_parameters(&head.headers, &body, cancel)
     } else {
         let pending = pending.context("HTTP 参数筛选缺少原始请求；未使用编辑版替代")?;

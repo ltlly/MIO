@@ -239,6 +239,8 @@ impl crate::store::FlowsRepo<&mut ProjectStore> {
         }
         tx.commit()?;
         self.0.advance_workspace_cache_changes(before_tc)?;
+        self.0
+            .record_proxy_history_flow_changes(before_tc, &unique_ids)?;
         Ok((unique_ids, audit_changed))
     }
 

@@ -233,6 +233,25 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.history_dirty
+            && !self.history_loading
+            && self.project.is_some()
+            && self.backend_available()
+            && self.transition.is_none()
+        {
+            let entity = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = entity.update(cx, |view, cx| {
+                    if view.history_dirty
+                        && !view.history_loading
+                        && view.is_http_history_visible(cx)
+                    {
+                        let offset = view.history.read(cx).delegate().offset;
+                        view.query_history(offset, window, cx);
+                    }
+                });
+            });
+        }
         let detail = if let Some(detail) = self.render_imported_history(cx) {
             detail
         } else if self.detail_error.is_none()

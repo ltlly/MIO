@@ -349,6 +349,7 @@ impl crate::store::ExtArchiveRepo<&mut ProjectStore> {
         let result = (|| {
             ensure!(!changes.is_empty(), "外部归档 HTTP 高亮修改批次为空");
             ensure!(!cancel.is_cancelled(), "外部归档 HTTP 高亮修改已取消");
+            let before_tc = crate::store::query_total_changes(&self.0.connection)?;
             let transaction = self
                 .0
                 .connection
@@ -357,6 +358,7 @@ impl crate::store::ExtArchiveRepo<&mut ProjectStore> {
             let saved = write_batch(&transaction, changes, cancel)?;
             ensure!(!cancel.is_cancelled(), "外部归档 HTTP 高亮修改已取消");
             transaction.commit()?;
+            self.0.record_non_proxy_history_changes(before_tc)?;
             Ok(saved)
         })();
         result.map_err(|error: anyhow::Error| ExtHttpHighlightError {

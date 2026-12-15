@@ -513,3 +513,61 @@ fn history_version_dropdown_replaces_title_and_switches_request_and_response_ind
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn query_http_history_error_clears_both_workbench_and_delegate_loading(cx: &mut TestAppContext) {
+    let mut fixture = fixture(cx, vec![], 64);
+    let _ = query(&mut fixture);
+    cx.read(|cx| {
+        let view = fixture.view.read(cx);
+        assert!(view.history_loading);
+        assert!(view.history.read(cx).delegate().loading);
+    });
+    fixture
+        .events
+        .try_send(Event::Error {
+            project: Some(fixture.project),
+            operation: "query_http_history",
+            message: "synthetic query failure".into(),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let view = fixture.view.read(cx);
+        assert!(!view.history_loading);
+        assert!(!view.history.read(cx).delegate().loading);
+    });
+}
+
+#[gpui_kit::test]
+fn target_site_map_enqueue_failure_preserves_inflight_revision_and_cancel(cx: &mut TestAppContext) {
+    let mut fixture = fixture(cx, vec![], 1);
+    // Initial QueryHttpHistory occupies the single command slot.
+    let _ = query(&mut fixture);
+
+    // Enqueue first site map query (now occupies the single command slot).
+    cx.update_window(fixture.window, |_, window, cx| {
+        fixture.view.update(cx, |view, cx| {
+            view.refresh_target_site_map(0, window, cx);
+        });
+    })
+    .unwrap();
+    let (first_rev, first_cancel) = cx.read(|cx| {
+        let pane = &fixture.view.read(cx).target_pane;
+        assert!(pane.site_map_loading);
+        (pane.query_revision, pane.query_cancel.clone().unwrap())
+    });
+
+    // Trigger a second refresh while the command queue is full; enqueue fails.
+    cx.update_window(fixture.window, |_, window, cx| {
+        fixture.view.update(cx, |view, cx| {
+            view.refresh_target_site_map(0, window, cx);
+        });
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let pane = &fixture.view.read(cx).target_pane;
+        assert_eq!(pane.query_revision, first_rev);
+        assert!(!first_cancel.is_cancelled());
+    });
+}

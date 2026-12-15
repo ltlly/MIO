@@ -298,13 +298,12 @@ impl<'de> DeserializeSeed<'de> for SourceFieldSeed<'_> {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
                 let mut count = 0usize;
                 let mut plugin_str = false;
-                let mut seen: Vec<Cow<'de, str>> = Vec::new();
+                let mut seen_small: Vec<Cow<'de, str>> = Vec::new();
+                let mut seen_large: Option<HashSet<Cow<'de, str>>> = None;
                 while let Some(BorrowedOrOwnedStr(key)) = map.next_key::<BorrowedOrOwnedStr<'de>>()? {
                     count += 1;
-                    if seen.iter().any(|k| k.as_ref() == key.as_ref()) {
+                    if !insert_unique_key(&mut seen_small, &mut seen_large, key.clone()) {
                         *self.0 = true;
-                    } else {
-                        seen.push(key.clone());
                     }
                     if key.as_ref() == "Plugin" {
                         struct IsStr<'a>(&'a mut bool);
@@ -518,7 +517,7 @@ pub(in crate::store) fn classify_and_validate_flow_summary(
                         _ => status_ok = false,
                     },
                     "response_bytes" => match map.next_value_seed(AnyScalarCheck { dup: &mut dup_any })? {
-                        ScalarKind::Uint(v) => response_bytes = Some(v),
+                        ScalarKind::Uint(v) if v <= i64::MAX as u64 => response_bytes = Some(v),
                         ScalarKind::Int(v) if v >= 0 => response_bytes = Some(v as u64),
                         _ => response_bytes = None,
                     },
@@ -605,7 +604,8 @@ impl<'de> DeserializeSeed<'de> for CaptureContentTypeHeader<'_> {
                 let mut saw_value = false;
                 let mut is_ct = false;
                 let mut pending_value: Option<Vec<u8>> = None;
-                let mut unknown_keys: Vec<Cow<'de, str>> = Vec::new();
+                let mut unknown_small: Vec<Cow<'de, str>> = Vec::new();
+                let mut unknown_large: Option<HashSet<Cow<'de, str>>> = None;
                 while let Some(BorrowedOrOwnedStr(key)) = map.next_key::<BorrowedOrOwnedStr<'de>>()? {
                     match key.as_ref() {
                         "name" => {
@@ -631,10 +631,8 @@ impl<'de> DeserializeSeed<'de> for CaptureContentTypeHeader<'_> {
                             saw_value = true;
                         }
                         _ => {
-                            if unknown_keys.iter().any(|k| k.as_ref() == key.as_ref()) {
+                            if !insert_unique_key(&mut unknown_small, &mut unknown_large, key) {
                                 *self.1 = true;
-                            } else {
-                                unknown_keys.push(key);
                             }
                             map.next_value_seed(TrackDupJsonValue(self.1))?;
                         }

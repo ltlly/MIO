@@ -52,7 +52,9 @@ pub(crate) fn loading_spinner(
         use gpui_kit::{Animation, AnimationExt as _, Transformation, percentage};
         icon.with_animation(
             (id, 1usize),
-            Animation::new(std::time::Duration::from_millis(750)).repeat(),
+            Animation::new(std::time::Duration::from_millis(750))
+                .repeat()
+                .with_max_fps(30.0),
             |this, delta| this.transform(Transformation::rotate(percentage(delta))),
         )
         .into_any_element()

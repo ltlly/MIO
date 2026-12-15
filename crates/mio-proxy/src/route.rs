@@ -72,9 +72,14 @@ pub(crate) fn strip_host_brackets(raw: &str) -> &str {
 }
 
 pub(crate) fn normalize_host(raw: &str) -> String {
-    strip_host_brackets(raw.trim().trim_end_matches('.'))
+    let lowered = strip_host_brackets(raw.trim().trim_end_matches('.'))
         .trim_end_matches('.')
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    if let Ok(ip) = lowered.parse::<std::net::IpAddr>() {
+        ip.to_string()
+    } else {
+        lowered
+    }
 }
 
 pub(crate) fn format_host_for_authority(host: &str) -> String {

@@ -670,7 +670,7 @@ pub(crate) fn http_history_snapshot_cached(
     path: &Path,
     query: &HttpHistoryQuery,
     pending: &[HttpHistoryPending],
-    cached_index: Option<Arc<LiveHistoryIndex>>,
+    cached_index: Option<(Arc<LiveHistoryIndex>, Vec<Uuid>)>,
     cancel: &CancellationToken,
 ) -> Result<(HttpHistoryResult, Option<Arc<LiveHistoryIndex>>)> {
     query.validate()?;
@@ -685,7 +685,10 @@ pub(crate) fn http_history_snapshot_cached(
     )?;
     let interrupt = cancel.clone();
     connection.progress_handler(1000, Some(move || interrupt.is_cancelled()));
-    query_connection_cached(&connection, query, pending, cached_index.as_ref(), cancel)
+    let cached_ref = cached_index
+        .as_ref()
+        .map(|(index, deltas)| (index, deltas.as_slice()));
+    query_connection_cached(&connection, query, pending, cached_ref, cancel)
 }
 
 #[cfg(test)]
@@ -713,7 +716,7 @@ fn query_connection_cached(
     connection: &Connection,
     query: &HttpHistoryQuery,
     pending: &[HttpHistoryPending],
-    cached_index: Option<&Arc<LiveHistoryIndex>>,
+    cached_index: Option<(&Arc<LiveHistoryIndex>, &[Uuid])>,
     cancel: &CancellationToken,
 ) -> Result<(HttpHistoryResult, Option<Arc<LiveHistoryIndex>>)> {
     query.validate()?;

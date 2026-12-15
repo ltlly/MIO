@@ -11,6 +11,50 @@ pub(in crate::store) fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBu
     PathBuf::from(raw)
 }
 
+pub(in crate::store) fn is_sqlite_ro_wal_recovery_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen
+                )
+        )
+    })
+}
+
+fn remove_orphan_wal_sidecars_if_delete_mode(
+    connection: &mut Connection,
+    path: &Path,
+) -> Result<()> {
+    let wal_path = sqlite_sidecar_path(path, "-wal");
+    let shm_path = sqlite_sidecar_path(path, "-shm");
+    if !wal_path.exists() && !shm_path.exists() {
+        return Ok(());
+    }
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
+    let journal_mode: String = tx.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if journal_mode.eq_ignore_ascii_case("delete") {
+        // Under EXCLUSIVE lock on a journal_mode=DELETE database (header bytes 18..20 == 1,1),
+        // any surviving -wal/-shm files are stale orphans from an interrupted file replacement
+        // and must be removed before switching to WAL mode so SQLite cannot replay stale frames.
+        for sidecar in [&wal_path, &shm_path] {
+            match fs::remove_file(sidecar) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("清理残留 WAL 文件 {} 失败", sidecar.display())
+                    });
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(in crate::store) fn create_all_schema(
     connection: &Connection,
     include_secondary_indexes: bool,
@@ -158,7 +202,10 @@ impl ProjectStore {
             };
             match inspect(ro_flags) {
                 Ok(legacy) => legacy,
-                Err(_) if sqlite_sidecar_path(path, "-wal").exists() && !sqlite_sidecar_path(path, "-shm").exists() => {
+                Err(err)
+                    if is_sqlite_ro_wal_recovery_error(&err)
+                        && sqlite_sidecar_path(path, "-wal").exists() =>
+                {
                     inspect(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?
                 }
                 Err(err) => return Err(err),
@@ -168,7 +215,8 @@ impl ProjectStore {
             migrate::migrate_v1_to_v2(path)?;
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let connection = Connection::open_with_flags(path, flags).context("不能打开项目文件")?;
+        let mut connection =
+            Connection::open_with_flags(path, flags).context("不能打开项目文件")?;
         connection.busy_timeout(STORE_BUSY_TIMEOUT)?;
         connection.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
         let id = {
@@ -188,6 +236,7 @@ impl ProjectStore {
             id
         };
         connection.pragma_update(None, "query_only", false)?;
+        remove_orphan_wal_sidecars_if_delete_mode(&mut connection, path)?;
         let store = Self {
             cache: Mutex::new(StoreCache::default()),
             connection,

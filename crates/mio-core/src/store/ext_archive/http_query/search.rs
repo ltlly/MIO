@@ -173,12 +173,13 @@ pub(crate) fn global_search_snapshot(
                 let mut top_hits: BinaryHeap<RankedHit> = BinaryHeap::with_capacity(hit_budget.min(1024));
                 let mut decoder = crate::store::body_codec::ReusableBodyDecoder::new();
 
+                type RawSideSlot = Option<(Vec<u8>, Vec<u8>, u8)>;
                 let mut cur_flow = String::new();
                 let mut cur_rank: Option<usize> = None;
-                let mut sides: [Option<(Vec<u8>, Vec<u8>, u8)>; 4] = [None, None, None, None];
+                let mut sides: [RawSideSlot; 4] = [None, None, None, None];
 
                 let flush_live = |rank: usize,
-                                  sides: &mut [Option<(Vec<u8>, Vec<u8>, u8)>; 4],
+                                  sides: &mut [RawSideSlot; 4],
                                   seen_req: &mut [bool],
                                   decoder: &mut crate::store::body_codec::ReusableBodyDecoder,
                                   top_hits: &mut BinaryHeap<RankedHit>,
@@ -247,7 +248,17 @@ pub(crate) fn global_search_snapshot(
                                 let orig_resp_body = decoder.decode_to_vec(orig_resp_codec, &orig_resp_stored, MAX_BODY)?;
                                 let (orig_resp, _) = super::super::super::response_with_stream((orig_resp_head, orig_resp_body))?;
                                 let orig_resp_raw = crate::response_to_raw(&orig_resp);
-                                matched = try_field("原始响应", &orig_resp_raw);
+                                if try_field("原始响应", &orig_resp_raw) {
+                                    matched = true;
+                                } else if let Some(decoded) = crate::http::decompress_http_body_by_headers(
+                                    &orig_resp.headers,
+                                    &orig_resp.body,
+                                    MAX_BODY,
+                                    true,
+                                ) && try_field("原始响应（解压）", &decoded)
+                                {
+                                    matched = true;
+                                }
                             }
                             if !matched {
                                 let _ = try_field("备注", notes.as_bytes());
@@ -295,9 +306,16 @@ pub(crate) fn global_search_snapshot(
                 };
 
                 let mut msg_stmt = transaction.prepare(
-                    "SELECT flow, side, CASE WHEN typeof(head)='blob' AND length(head)<=?1 THEN head END, body, body_codec FROM messages",
+                    "SELECT flow, side,
+                            CASE WHEN typeof(head)='blob' AND length(head)<=?1 THEN head END,
+                            CASE WHEN typeof(body)='blob' AND length(body)<=?2 THEN body END,
+                            body_codec
+                     FROM messages ORDER BY flow, side",
                 )?;
-                let mut msg_rows = msg_stmt.query([crate::store::MAX_MESSAGE_HEAD_BYTES as i64])?;
+                let mut msg_rows = msg_stmt.query(params![
+                    crate::store::MAX_MESSAGE_HEAD_BYTES as i64,
+                    MAX_BODY as i64,
+                ])?;
                 let mut scanned = 0usize;
                 while let Some(row) = msg_rows.next()? {
                     if scanned.is_multiple_of(1024) {
@@ -333,7 +351,9 @@ pub(crate) fn global_search_snapshot(
                         let head: Vec<u8> = row
                             .get::<_, Option<Vec<u8>>>(2)?
                             .context("搜索流量消息头损坏或超限")?;
-                        let body: Vec<u8> = row.get(3)?;
+                        let body: Vec<u8> = row
+                            .get::<_, Option<Vec<u8>>>(3)?
+                            .context("搜索流量消息正文损坏或超过 16 MiB 限额")?;
                         let codec: u8 = row.get(4)?;
                         sides[side_idx] = Some((head, body, codec));
                     }
@@ -436,11 +456,15 @@ pub(crate) fn global_search_snapshot(
                 ("WebSocket 原始消息", orig), ("备注", notes.as_bytes())])?;
         }
         let mut ws_stmt = transaction.prepare("SELECT w.id,w.revision,w.flow,w.sequence,w.direction,w.kind,w.payload_bytes,
-            w.observed,COALESCE(f.url,''),w.ordinal,COALESCE(c.id,1),c.listener_port,p.body,o.body,COALESCE(n.text,''),COALESCE(n.revision,0)
+            w.observed,COALESCE(f.url,''),w.ordinal,COALESCE(c.id,1),c.listener_port,
+            CASE WHEN p.body IS NULL THEN NULL WHEN typeof(p.body)='blob' AND length(p.body)<=?1 THEN p.body END,
+            CASE WHEN o.body IS NULL THEN NULL WHEN typeof(o.body)='blob' AND length(o.body)<=?1 THEN o.body END,
+            COALESCE(n.text,''),COALESCE(n.revision,0),
+            p.body IS NOT NULL, o.body IS NOT NULL
             FROM websocket_messages w LEFT JOIN flows f ON f.id=w.flow LEFT JOIN websocket_connections c ON f.id=c.flow
             LEFT JOIN websocket_payloads p ON w.id=p.message LEFT JOIN websocket_originals o ON w.id=o.message
             LEFT JOIN websocket_notes n ON w.id=n.message ORDER BY w.ordinal ASC")?;
-        let mut ws_rows = ws_stmt.query([])?;
+        let mut ws_rows = ws_stmt.query([MAX_BODY as i64])?;
         while let Some(row) = ws_rows.next()? {
             ensure!(!is_cancelled(), "全局搜索已取消");
             let id = Uuid::parse_str(row.get_ref(0)?.as_str()?)?;
@@ -452,8 +476,19 @@ pub(crate) fn global_search_snapshot(
             };
             let url: String = row.get(8)?;
             let ordinal: u64 = row.get(9)?;
-            let payload: Vec<u8> = row.get::<_, Option<Vec<u8>>>(12)?.unwrap_or_default();
+            let has_payload: bool = row.get(16)?;
+            let payload_opt: Option<Vec<u8>> = row.get(12)?;
+            ensure!(
+                !has_payload || payload_opt.is_some(),
+                "全局搜索 WebSocket 正文损坏或超过 16 MiB 限额"
+            );
+            let payload = payload_opt.unwrap_or_default();
+            let has_orig: bool = row.get(17)?;
             let original_opt: Option<Vec<u8>> = row.get(13)?;
+            ensure!(
+                !has_orig || original_opt.is_some(),
+                "全局搜索 WebSocket 原始正文损坏或超过 16 MiB 限额"
+            );
             let notes: String = row.get(14)?;
             let mut hit = global_hit(crate::GlobalSearchTarget::ProxyWebSocket(id), "Proxy · WebSocket",
                 ordinal.to_string(), format!("{direction:?}"), url.clone(), None, &notes);
@@ -1063,10 +1098,8 @@ pub(super) fn load_live_raw_messages(
         crate::store::MAX_MESSAGE_HEAD_BYTES as i64,
         MAX_BODY as i64,
     ])?;
-    let mut req_cur = None;
-    let mut req_orig = None;
-    let mut resp_cur = None;
-    let mut resp_orig = None;
+    type RawSide = Option<(Vec<u8>, Vec<u8>, u8)>;
+    let mut sides: [RawSide; 4] = [None, None, None, None];
     while let Some(row) = rows.next()? {
         ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
         let side: u8 = row.get(0)?;
@@ -1077,30 +1110,16 @@ pub(super) fn load_live_raw_messages(
             .get::<_, Option<Vec<u8>>>(2)?
             .context("HTTP 历史消息正文损坏或超过 16 MiB 限额")?;
         let codec: u8 = row.get(3)?;
-        let body = decoder.decode_to_vec(codec, &stored_body, MAX_BODY)
-            .context("HTTP 历史消息正文损坏或超过 16 MiB 限额")?;
-        match side {
-            0 => {
-                let req = super::super::super::request_from_parts((head, body))?;
-                req_cur = Some(crate::request_to_raw(&req));
-            }
-            1 => {
-                let resp = super::super::super::response_from_parts((head, body))?;
-                resp_cur = Some(crate::response_to_raw(&resp));
-            }
-            2 => {
-                let req = super::super::super::request_from_parts((head, body))?;
-                req_orig = Some(crate::request_to_raw(&req));
-            }
-            3 => {
-                let resp = super::super::super::response_from_parts((head, body))?;
-                resp_orig = Some(crate::response_to_raw(&resp));
-            }
-            _ => {}
+        if (side as usize) < 4 {
+            sides[side as usize] = Some((head, stored_body, codec));
         }
     }
-    let req_raw = if let Some(raw) = req_orig.or(req_cur) {
-        Some(raw)
+    let req_raw = if let Some((head, stored_body, codec)) = sides[2].take().or_else(|| sides[0].take()) {
+        let body = decoder
+            .decode_to_vec(codec, &stored_body, MAX_BODY)
+            .context("HTTP 历史消息正文损坏或超过 16 MiB 限额")?;
+        let req = super::super::super::request_from_parts((head, body))?;
+        Some(crate::request_to_raw(&req))
     } else if let Some(pending) = pending {
         let request = pending
             .first_request
@@ -1115,8 +1134,12 @@ pub(super) fn load_live_raw_messages(
     } else {
         None
     };
-    let resp_raw = if let Some(raw) = resp_orig.or(resp_cur) {
-        Some(raw)
+    let resp_raw = if let Some((head, stored_body, codec)) = sides[3].take().or_else(|| sides[1].take()) {
+        let body = decoder
+            .decode_to_vec(codec, &stored_body, MAX_BODY)
+            .context("HTTP 历史消息正文损坏或超过 16 MiB 限额")?;
+        let resp = super::super::super::response_from_parts((head, body))?;
+        Some(crate::response_to_raw(&resp))
     } else if let Some(pending) = pending {
         if let Some(expected_status) = pending.first_response_status {
             let response = pending

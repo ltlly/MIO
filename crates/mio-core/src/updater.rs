@@ -1462,7 +1462,7 @@ impl PreparedUpdate {
         }
         match info.asset_sha256.as_deref() {
             Some(expected) => self.sha256_hex.eq_ignore_ascii_case(expected),
-            None => true,
+            None => false,
         }
     }
 
@@ -2036,6 +2036,239 @@ where
     Ok(())
 }
 
+const UPDATE_ARCHIVE_MAX_ENTRIES: usize = 4096;
+const UPDATE_ARCHIVE_MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
+const UPDATE_ZIP_MAX_CD_BYTES: usize = 32 * 1024 * 1024;
+
+fn validate_update_archive_entry_path(raw: &str) -> Result<()> {
+    ensure!(!raw.is_empty(), "更新包包含空路径条目");
+    ensure!(
+        !raw.contains('\0') && !raw.contains('\\') && !raw.contains(':'),
+        "更新包条目路径包含非法字符：{raw}"
+    );
+    ensure!(!raw.starts_with('/'), "更新包包含绝对路径条目：{raw}");
+    for segment in raw.split('/') {
+        ensure!(segment != "..", "更新包包含父目录跳转路径：{raw}");
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn validate_zip_update_archive(path: &Path) -> Result<()> {
+    let mut file = fs::File::open(path).context("无法打开待校验 ZIP 更新包")?;
+    let file_len = file.metadata()?.len();
+    ensure!(file_len >= 22 && file_len <= ASSET_MAX_BYTES as u64, "ZIP 更新包大小异常");
+    let tail_len = file_len.min(65_557) as usize;
+    file.seek(SeekFrom::End(-(tail_len as i64)))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)?;
+
+    let eocd_pos = (0..=tail.len().saturating_sub(22))
+        .rev()
+        .find(|&pos| tail[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06])
+        .context("ZIP 更新包缺少中央目录结束标记")?;
+    let eocd = &tail[eocd_pos..];
+    let disk_no = u16::from_le_bytes([eocd[4], eocd[5]]);
+    let cd_disk = u16::from_le_bytes([eocd[6], eocd[7]]);
+    let entry_count = u16::from_le_bytes([eocd[10], eocd[11]]);
+    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]);
+    let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
+    ensure!(disk_no == 0 && cd_disk == 0, "不支持分卷 ZIP 更新包");
+    ensure!(
+        entry_count != u16::MAX && cd_size != u32::MAX && cd_offset != u32::MAX,
+        "ZIP 更新包超出标准大小范围"
+    );
+    ensure!(
+        (entry_count as usize) <= UPDATE_ARCHIVE_MAX_ENTRIES,
+        "ZIP 更新包条目数超过安全上限"
+    );
+    ensure!(
+        (cd_size as usize) <= UPDATE_ZIP_MAX_CD_BYTES,
+        "ZIP 更新包中央目录超过安全上限"
+    );
+    let cd_end = u64::from(cd_offset)
+        .checked_add(u64::from(cd_size))
+        .context("ZIP 更新包中央目录偏移溢出")?;
+    ensure!(cd_end <= file_len, "ZIP 更新包中央目录越界");
+
+    file.seek(SeekFrom::Start(u64::from(cd_offset)))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd)?;
+
+    let mut pos = 0usize;
+    let mut seen = 0usize;
+    let mut total_unpacked = 0u64;
+    while pos < cd.len() {
+        ensure!(
+            pos + 46 <= cd.len() && cd[pos..pos + 4] == [0x50, 0x4b, 0x01, 0x02],
+            "ZIP 更新包中央目录条目损坏"
+        );
+        let version_made_by = u16::from_le_bytes([cd[pos + 4], cd[pos + 5]]);
+        let uncompressed_size = u32::from_le_bytes([
+            cd[pos + 24],
+            cd[pos + 25],
+            cd[pos + 26],
+            cd[pos + 27],
+        ]);
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes([
+            cd[pos + 38],
+            cd[pos + 39],
+            cd[pos + 40],
+            cd[pos + 41],
+        ]);
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        let next = name_end + extra_len + comment_len;
+        ensure!(next <= cd.len(), "ZIP 更新包条目边界越界");
+        let name = std::str::from_utf8(&cd[name_start..name_end])
+            .context("ZIP 更新包条目名称不是有效 UTF-8")?;
+        validate_update_archive_entry_path(name)?;
+        if (version_made_by >> 8) == 3 {
+            let unix_mode = (ext_attr >> 16) & 0o170000;
+            ensure!(
+                !matches!(unix_mode, 0o120000 | 0o010000 | 0o020000 | 0o060000),
+                "ZIP 更新包包含符号链接或特殊设备条目：{name}"
+            );
+        }
+        total_unpacked = total_unpacked
+            .checked_add(u64::from(uncompressed_size))
+            .context("ZIP 更新包解压体积溢出")?;
+        ensure!(
+            total_unpacked <= UPDATE_ARCHIVE_MAX_UNPACKED_BYTES,
+            "ZIP 更新包解压总大小超过安全上限"
+        );
+        seen += 1;
+        ensure!(
+            seen <= UPDATE_ARCHIVE_MAX_ENTRIES,
+            "ZIP 更新包条目数超过安全上限"
+        );
+        pos = next;
+    }
+    ensure!(seen == entry_count as usize, "ZIP 更新包条目数与目录声明不一致");
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn validate_targz_update_archive(path: &Path) -> Result<()> {
+    let file = fs::File::open(path).context("无法打开待校验 tar.gz 更新包")?;
+    let mut gz = flate2::read::GzDecoder::new(file);
+    let mut header = [0u8; 512];
+    let mut entries = 0usize;
+    let mut total_unpacked = 0u64;
+    let mut next_long_name: Option<String> = None;
+    let mut next_pax_path: Option<String> = None;
+
+    loop {
+        let mut read = 0usize;
+        while read < 512 {
+            let n = gz.read(&mut header[read..])?;
+            if n == 0 {
+                if read == 0 {
+                    return Ok(());
+                }
+                bail!("tar.gz 更新包头截断");
+            }
+            read += n;
+        }
+        if header.iter().all(|&b| b == 0) {
+            return Ok(());
+        }
+        let size_raw = std::str::from_utf8(&header[124..136])
+            .context("tar.gz 条目大小编码无效")?
+            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        let size = if size_raw.is_empty() {
+            0u64
+        } else {
+            u64::from_str_radix(size_raw, 8).context("tar.gz 条目大小无效")?
+        };
+        let typeflag = header[156];
+        let raw_name = {
+            let end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
+            let name = std::str::from_utf8(&header[..end])
+                .context("tar.gz 条目名称不是有效 UTF-8")?;
+            let prefix_end = header[345..500]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(155);
+            let prefix = std::str::from_utf8(&header[345..345 + prefix_end])
+                .context("tar.gz 条目前缀不是有效 UTF-8")?;
+            if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+        let padded = size.div_ceil(512).saturating_mul(512);
+        match typeflag {
+            b'1' | b'2' | b'3' | b'4' | b'6' | b'K' => {
+                bail!("tar.gz 更新包包含不允许的链接或特殊文件条目：{raw_name}");
+            }
+            b'L' => {
+                ensure!(size <= 64 * 1024, "tar.gz 长路径头过大");
+                let mut buf = vec![0u8; padded as usize];
+                gz.read_exact(&mut buf)?;
+                let name = std::str::from_utf8(&buf[..size as usize])
+                    .context("tar.gz 长路径不是有效 UTF-8")?
+                    .trim_end_matches('\0')
+                    .to_owned();
+                next_long_name = Some(name);
+                continue;
+            }
+            b'x' | b'g' => {
+                ensure!(size <= 256 * 1024, "tar.gz PAX 扩展头过大");
+                let mut buf = vec![0u8; padded as usize];
+                gz.read_exact(&mut buf)?;
+                let pax = std::str::from_utf8(&buf[..size as usize])
+                    .context("tar.gz PAX 头不是有效 UTF-8")?;
+                for line in pax.lines() {
+                    if let Some((_, kv)) = line.split_once(' ') {
+                        if kv.starts_with("linkpath=") {
+                            bail!("tar.gz 更新包 PAX 头包含链接路径");
+                        }
+                        if let Some(p) = kv.strip_prefix("path=") {
+                            ensure!(typeflag == b'x', "tar.gz 更新包不允许全局 PAX path");
+                            next_pax_path = Some(p.to_owned());
+                        }
+                    }
+                }
+                continue;
+            }
+            0 | b'0' | b'5' => {
+                let effective_name = next_pax_path
+                    .take()
+                    .or_else(|| next_long_name.take())
+                    .unwrap_or(raw_name);
+                validate_update_archive_entry_path(&effective_name)?;
+                entries += 1;
+                ensure!(
+                    entries <= UPDATE_ARCHIVE_MAX_ENTRIES,
+                    "tar.gz 更新包条目数超过安全上限"
+                );
+                total_unpacked = total_unpacked
+                    .checked_add(size)
+                    .context("tar.gz 更新包解压体积溢出")?;
+                ensure!(
+                    total_unpacked <= UPDATE_ARCHIVE_MAX_UNPACKED_BYTES,
+                    "tar.gz 更新包解压总大小超过安全上限"
+                );
+                let mut remaining = padded;
+                let mut sink = [0u8; 8192];
+                while remaining > 0 {
+                    let want = remaining.min(sink.len() as u64) as usize;
+                    gz.read_exact(&mut sink[..want])?;
+                    remaining -= want as u64;
+                }
+            }
+            other => {
+                bail!("tar.gz 更新包包含未知条目类型 {other}：{raw_name}");
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn prepare_staged_update_from_file(
     archive: NamedTempFile,
@@ -2051,6 +2284,7 @@ fn prepare_staged_update_from_file(
     let extract_dir = staging_dir.path().join("extracted");
     fs::create_dir_all(&extract_dir)?;
     stage_archive_file(archive, &zip_path)?;
+    validate_zip_update_archive(&zip_path)?;
 
     let status = std::process::Command::new("/usr/bin/ditto")
         .args(["-x", "-k"])
@@ -2065,7 +2299,8 @@ fn prepare_staged_update_from_file(
         .context("更新包中缺少 MIO.app")?;
     let new_exe = new_app.join("Contents/MacOS/mio");
     ensure!(
-        new_exe.is_file(),
+        fs::symlink_metadata(&new_exe)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file()),
         "更新包中的 MIO.app 缺少可执行文件 Contents/MacOS/mio"
     );
 
@@ -2144,7 +2379,9 @@ if [ -e "$dst" ]; then
   mv "$dst" "$bak" || exit 1
 fi
 if ! mv "$src" "$dst"; then
+  rm -rf "$dst"
   [ -e "$bak" ] && mv "$bak" "$dst"
+  rm -rf "$stage"
   exit 1
 fi
 launch_ok=0
@@ -2210,7 +2447,12 @@ fn prepare_staged_update_from_file(
     let extract_dir = staging_dir.path().join("extracted");
     fs::create_dir_all(&extract_dir)?;
 
-    let status = std::process::Command::new("tar")
+    validate_targz_update_archive(archive.path())?;
+    let tar_bin = ["/usr/bin/tar", "/bin/tar"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .unwrap_or("/usr/bin/tar");
+    let status = std::process::Command::new(tar_bin)
         .arg("-xzf")
         .arg(archive.path())
         .arg("-C")
@@ -2298,12 +2540,17 @@ fn prepare_staged_update_from_file(
     fs::create_dir_all(&extract_dir)?;
     stage_archive_file(archive, &zip_path)?;
 
+    validate_zip_update_archive(&zip_path)?;
     let expand_script = staging_dir.path().join("expand.ps1");
     fs::write(
         &expand_script,
         "param([string]$Zip, [string]$Dest)\nExpand-Archive -LiteralPath $Zip -DestinationPath $Dest -Force\n",
     )?;
-    let status = std::process::Command::new("powershell")
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+    let status = std::process::Command::new(ps_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -3072,5 +3319,141 @@ mod tests {
 
         stop.cancel();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn prepared_update_matches_info_rejects_missing_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = PreparedUpdate {
+            version: "9.9.9".into(),
+            asset_name: "MIO-v9.9.9-macos-arm64.zip".into(),
+            sha256_hex: "a".repeat(64),
+            staging_dir: dir.path().to_path_buf(),
+            #[cfg(target_os = "macos")]
+            platform: PlatformPreparedUpdate::MacOs {
+                src: dir.path().join("MIO.app"),
+                dst: dir.path().join("dst"),
+                relaunch: dir.path().join("dst"),
+                use_open: "1",
+            },
+            #[cfg(target_os = "linux")]
+            platform: PlatformPreparedUpdate::Linux {
+                new_bin: dir.path().join("mio"),
+                current_exe: dir.path().join("cur"),
+            },
+            #[cfg(target_os = "windows")]
+            platform: PlatformPreparedUpdate::Windows {
+                new_exe: dir.path().join("mio.exe"),
+                current_exe: dir.path().join("cur.exe"),
+            },
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            platform: PlatformPreparedUpdate::Unsupported,
+        };
+        let mut info = UpdateInfo {
+            current_version: "0.3.16".into(),
+            latest_version: "9.9.9".into(),
+            tag_name: "v9.9.9".into(),
+            release_notes: String::new(),
+            html_url: String::new(),
+            asset_name: "MIO-v9.9.9-macos-arm64.zip".into(),
+            asset_url: String::new(),
+            checksums_url: None,
+            asset_sha256: None,
+            asset_size: 100,
+        };
+        assert!(!prepared.matches_info(&info));
+        info.asset_sha256 = Some("A".repeat(64));
+        assert!(prepared.matches_info(&info));
+    }
+
+    #[test]
+    fn update_archive_validators_reject_traversal_and_symlinks() {
+        fn build_single_entry_zip(name: &str, unix_mode: u32) -> Vec<u8> {
+            let name_bytes = name.as_bytes();
+            let mut out = Vec::new();
+            // Local file header
+            out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            let cd_offset = out.len() as u32;
+            // Central directory header
+            out.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            out.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // Unix
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra_len
+            out.extend_from_slice(&0u16.to_le_bytes()); // comment_len
+            out.extend_from_slice(&0u16.to_le_bytes()); // disk_start
+            out.extend_from_slice(&0u16.to_le_bytes()); // internal_attr
+            out.extend_from_slice(&(unix_mode << 16).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            let cd_size = (out.len() as u32) - cd_offset;
+            // EOCD
+            out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok_zip = dir.path().join("ok.zip");
+        fs::write(&ok_zip, build_single_entry_zip("MIO.app/Contents/MacOS/mio", 0o100755)).unwrap();
+        validate_zip_update_archive(&ok_zip).unwrap();
+
+        let slip_zip = dir.path().join("slip.zip");
+        fs::write(&slip_zip, build_single_entry_zip("../escape", 0o100644)).unwrap();
+        assert!(validate_zip_update_archive(&slip_zip).is_err());
+
+        let sym_zip = dir.path().join("sym.zip");
+        fs::write(&sym_zip, build_single_entry_zip("MIO.app/link", 0o120777)).unwrap();
+        assert!(validate_zip_update_archive(&sym_zip).is_err());
+
+        fn build_single_entry_targz(name: &str, typeflag: u8) -> Vec<u8> {
+            let mut tar = vec![0u8; 1536];
+            let nb = name.as_bytes();
+            tar[..nb.len()].copy_from_slice(nb);
+            tar[100..107].copy_from_slice(b"0000755");
+            tar[124..135].copy_from_slice(b"00000000000");
+            tar[156] = typeflag;
+            tar[257..263].copy_from_slice(b"ustar\0");
+            tar[263..265].copy_from_slice(b"00");
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&tar).unwrap();
+            enc.finish().unwrap()
+        }
+
+        let ok_tgz = dir.path().join("ok.tar.gz");
+        fs::write(&ok_tgz, build_single_entry_targz("bin/mio", b'0')).unwrap();
+        validate_targz_update_archive(&ok_tgz).unwrap();
+
+        let slip_tgz = dir.path().join("slip.tar.gz");
+        fs::write(&slip_tgz, build_single_entry_targz("../evil", b'0')).unwrap();
+        assert!(validate_targz_update_archive(&slip_tgz).is_err());
+
+        let sym_tgz = dir.path().join("sym.tar.gz");
+        fs::write(&sym_tgz, build_single_entry_targz("bin/link", b'2')).unwrap();
+        assert!(validate_targz_update_archive(&sym_tgz).is_err());
     }
 }

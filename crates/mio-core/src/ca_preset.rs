@@ -167,8 +167,13 @@ mod tests {
             let leaf_chain = authority
                 .issue_leaf_chain_der("lab.example.invalid")
                 .unwrap_or_else(|error| panic!("{} 签发 leaf 链失败：{error}", preset.id));
-            assert_eq!(leaf_chain.len(), preset.chain_len + 1);
-            assert_eq!(&leaf_chain[1..], chain.as_slice());
+            // Presented TLS chain sends leaf + intermediates, omitting the trailing self-signed root.
+            assert_eq!(leaf_chain.len(), preset.chain_len, "{}", preset.id);
+            assert_eq!(&leaf_chain[1..], &chain[..chain.len() - 1]);
+            let leaf_info =
+                mio_proxy::parse_observed_cert("lab.example.invalid", 443, &leaf_chain[0]).unwrap();
+            assert_eq!(leaf_info.subject, "CN=lab.example.invalid");
+            assert_eq!(leaf_info.sans, vec!["lab.example.invalid"]);
 
             let dir = tempfile::tempdir().unwrap();
             let identity_dir = dir.path().join("identity");
@@ -181,8 +186,8 @@ mod tests {
             let reloaded_leaf_chain = reloaded
                 .issue_leaf_chain_der("lab.example.invalid")
                 .unwrap();
-            assert_eq!(reloaded_leaf_chain.len(), preset.chain_len + 1);
-            assert_eq!(&reloaded_leaf_chain[1..], chain.as_slice());
+            assert_eq!(reloaded_leaf_chain.len(), preset.chain_len);
+            assert_eq!(&reloaded_leaf_chain[1..], &chain[..chain.len() - 1]);
         }
     }
 }

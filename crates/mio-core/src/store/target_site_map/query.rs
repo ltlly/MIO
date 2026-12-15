@@ -18,7 +18,8 @@ struct HeadHeadersOnly {
 }
 
 fn bytes_may_contain_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if haystack.contains(&b'\\') {
+    // Only JSON unicode escapes (\uXXXX) can spell an ASCII header name like Referer/Location.
+    if haystack.windows(2).any(|w| w == b"\\u" || w == b"\\U") {
         return true;
     }
     if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
@@ -285,7 +286,7 @@ impl<S: std::ops::Deref<Target = crate::store::ProjectStore>> crate::store::Site
                 let mut msg_stmt = transaction.prepare(
                     "SELECT flow, side, typeof(head), length(head),
                         CASE WHEN typeof(head)='blob' AND length(head)<=?1 THEN head END
-                     FROM messages",
+                     FROM messages ORDER BY flow, side",
                 )?;
                 let mut msg_rows = msg_stmt.query([max_head])?;
                 let mut cur_flow = String::new();
@@ -318,10 +319,11 @@ impl<S: std::ops::Deref<Target = crate::store::ProjectStore>> crate::store::Site
                                             &parsed.headers,
                                         );
                                     }
-                                } else if side == 2 && entry.referer.is_some() {
-                                    if serde_json::from_slice::<HeadHeadersOnly>(bytes).is_ok() {
-                                        entry.referer = None;
-                                    }
+                                } else if side == 2
+                                    && entry.referer.is_some()
+                                    && serde_json::from_slice::<HeadHeadersOnly>(bytes).is_ok()
+                                {
+                                    entry.referer = None;
                                 }
                             }
                         }
@@ -333,10 +335,11 @@ impl<S: std::ops::Deref<Target = crate::store::ProjectStore>> crate::store::Site
                                     if let Ok(parsed) = serde_json::from_slice::<HeadHeadersOnly>(bytes) {
                                         entry.location_headers = Some(parsed.headers);
                                     }
-                                } else if side == 3 && entry.location_headers.is_some() {
-                                    if serde_json::from_slice::<HeadHeadersOnly>(bytes).is_ok() {
-                                        entry.location_headers = None;
-                                    }
+                                } else if side == 3
+                                    && entry.location_headers.is_some()
+                                    && serde_json::from_slice::<HeadHeadersOnly>(bytes).is_ok()
+                                {
+                                    entry.location_headers = None;
                                 }
                             }
                         }

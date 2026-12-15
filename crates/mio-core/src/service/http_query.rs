@@ -11,7 +11,7 @@ type Output = Result<HistoryWorkerOutput>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct LiveHistoryCacheToken {
     project: ProjectKey,
-    version: (i64, i64, i64),
+    version: store::LiveHistoryVersion,
 }
 
 pub(super) trait AsyncHistoryQuery: Clone + Send + 'static {
@@ -251,7 +251,7 @@ impl DerefMut for QueryState {
 }
 
 pub(super) enum Signal {
-    Finished(std::result::Result<Output, JoinError>),
+    Finished(Box<std::result::Result<Output, JoinError>>),
     Ready(mpsc::OwnedPermit<Event>),
     GlobalSearchFinished(std::result::Result<Result<GlobalSearchResult>, JoinError>),
     GlobalSearchReady(mpsc::OwnedPermit<Event>),
@@ -368,7 +368,7 @@ impl QueryState {
         tokio::select! {
             biased;
             signal = self.history.next_signal(events, reclaim_only) => match signal {
-                QuerySignal::Finished(result) => Signal::Finished(result),
+                QuerySignal::Finished(result) => Signal::Finished(Box::new(result)),
                 QuerySignal::Ready(permit) => Signal::Ready(permit),
             },
             signal = self.global_search.next_signal(events, reclaim_only) => match signal {
@@ -560,9 +560,12 @@ impl State {
 
     fn start_http_query(&mut self, query: HttpHistoryQuery) {
         debug_assert!(self.queries.http.history.active.is_none());
-        let snapshot = self
-            .check_project(query.project)
-            .and_then(|()| Ok((self.http_recovery_snapshot()?, self.store.snapshot_version()?)));
+        let snapshot = self.check_project(query.project).and_then(|()| {
+            Ok((
+                self.http_recovery_snapshot()?,
+                self.store.snapshot_history_version()?,
+            ))
+        });
         let (pending, version) = match snapshot {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -579,8 +582,12 @@ impl State {
             .http
             .cached_live_index
             .as_ref()
-            .filter(|(cached_token, _)| *cached_token == token)
-            .map(|(_, index)| Arc::clone(index));
+            .filter(|(cached_token, _)| cached_token.project == query.project)
+            .and_then(|(cached_token, index)| {
+                self.store
+                    .proxy_history_deltas_since(cached_token.version, version)
+                    .map(|deltas| (Arc::clone(index), deltas))
+            });
         let path = self.store.query_path();
         let cancel = self.cancel.child_token();
         let worker_cancel = cancel.clone();
@@ -609,7 +616,11 @@ impl State {
                 if let Ok(Ok((_, new_index))) = result.as_mut()
                     && let Some((token, idx)) = new_index.take()
                     && token.project == self.project
-                    && self.store.snapshot_version().ok() == Some(token.version)
+                    && let Ok(current_version) = self.store.snapshot_history_version()
+                    && self
+                        .store
+                        .proxy_history_deltas_since(token.version, current_version)
+                        .is_some()
                 {
                     self.queries.http.cached_live_index = Some((token, idx));
                 }
@@ -617,7 +628,7 @@ impl State {
                     .queries
                     .http
                     .history
-                    .finish_and_take_next(result, self.project)
+                    .finish_and_take_next(*result, self.project)
                 {
                     self.start_http_query(latest);
                 }

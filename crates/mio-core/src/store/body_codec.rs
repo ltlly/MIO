@@ -5,7 +5,6 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::ZlibDecoder;
-use zstd::stream::read::Decoder as ZstdDecoder;
 use zstd::zstd_safe::{self, DCtx, InBuffer, OutBuffer, ResetDirective};
 
 pub(in crate::store) const BODY_CODEC_RAW: u8 = 0;
@@ -51,25 +50,16 @@ pub(in crate::store) fn decode_zstd_bounded(
     max_bytes: usize,
     label: &'static str,
 ) -> Result<Vec<u8>> {
-    let mut decoder =
-        ZstdDecoder::with_buffer(stored).with_context(|| format!("{label} zstd 解压初始化失败"))?;
+    let mut decoder = ReusableBodyDecoder::new();
     let mut out = Vec::new();
-    let mut buf = [0u8; STREAM_CHUNK];
-    loop {
-        let space = STREAM_CHUNK.min(max_bytes.saturating_sub(out.len()).saturating_add(1));
-        let n = decoder
-            .read(&mut buf[..space])
-            .with_context(|| format!("{label} zstd 解压失败"))?;
-        if n == 0 {
-            break;
-        }
-        if n > max_bytes.saturating_sub(out.len()) {
+    if let Some(fcs) = zstd_frame_content_size(stored) {
+        if fcs > max_bytes as u64 {
             return Err(BodyTooLarge { label, max_bytes }.into());
         }
-        out.extend_from_slice(&buf[..n]);
+        let reserve_cap = stored.len().saturating_mul(8).max(64 * 1024);
+        out.reserve((fcs as usize).min(reserve_cap));
     }
-    let remaining = decoder.finish();
-    ensure!(remaining.is_empty(), "{label} zstd 压缩流含尾随数据");
+    decoder.stream_zstd_count_with_label(stored, max_bytes, label, Some((max_bytes, &mut out)))?;
     Ok(out)
 }
 
@@ -79,9 +69,11 @@ fn decode_zlib_bounded(stored: &[u8], max_bytes: usize, label: &'static str) -> 
     let mut buf = [0u8; STREAM_CHUNK];
     loop {
         let space = STREAM_CHUNK.min(max_bytes.saturating_sub(out.len()).saturating_add(1));
-        let n = decoder
-            .read(&mut buf[..space])
-            .with_context(|| format!("{label} zlib 解压失败"))?;
+        let n = match decoder.read(&mut buf[..space]) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).with_context(|| format!("{label} zlib 解压失败")),
+        };
         if n == 0 {
             break;
         }
@@ -145,12 +137,8 @@ pub(in crate::store) fn decoded_message_body_len(
             Ok(total)
         }
         BODY_CODEC_ZSTD => {
-            let mut decoder =
-                ZstdDecoder::with_buffer(stored).context("消息正文 zstd 解压初始化失败")?;
-            let total = count_decoded_bytes(&mut decoder, max_bytes, "消息正文 zstd")?;
-            let remaining = decoder.finish();
-            ensure!(remaining.is_empty(), "消息正文 zstd 压缩流含尾随数据");
-            Ok(total)
+            let mut decoder = ReusableBodyDecoder::new();
+            decoder.stream_zstd_count(stored, max_bytes, None)
         }
         _ => bail!("不支持的消息正文压缩编码 {codec}"),
     }
@@ -221,7 +209,11 @@ impl ReusableBodyDecoder {
                         }
                         .into());
                     }
-                    return Ok(fcs as usize);
+                    if fcs > 0
+                        && zstd_safe::find_frame_compressed_size(stored) == Ok(stored.len())
+                    {
+                        return Ok(fcs as usize);
+                    }
                 }
                 self.stream_zstd_count(stored, max_bytes, None)
             }
@@ -260,14 +252,17 @@ impl ReusableBodyDecoder {
                         }
                         .into());
                     }
-                    if fcs == 0 || max_prefix == 0 {
-                        return Ok(());
+                    if fcs > 0
+                        && zstd_safe::find_frame_compressed_size(stored) == Ok(stored.len())
+                    {
+                        if max_prefix == 0 {
+                            return Ok(());
+                        }
+                        return self.stream_zstd_prefix(stored, max_prefix, out);
                     }
-                    self.stream_zstd_prefix(stored, max_prefix, out)
-                } else {
-                    self.stream_zstd_count(stored, max_total, Some((max_prefix, out)))?;
-                    Ok(())
                 }
+                self.stream_zstd_count(stored, max_total, Some((max_prefix, out)))?;
+                Ok(())
             }
             BODY_CODEC_ZLIB => {
                 let mut decoder = ZlibDecoder::new(stored);
@@ -335,7 +330,8 @@ impl ReusableBodyDecoder {
                         }
                         .into());
                     }
-                    out.reserve(fcs as usize);
+                    let reserve_cap = stored.len().saturating_mul(8).max(64 * 1024);
+                    out.reserve((fcs as usize).min(reserve_cap));
                 }
                 self.stream_zstd_count(stored, max_bytes, Some((max_bytes, out)))?;
                 Ok(())
@@ -397,11 +393,21 @@ impl ReusableBodyDecoder {
         &mut self,
         stored: &[u8],
         max_bytes: usize,
+        prefix_out: Option<(usize, &mut Vec<u8>)>,
+    ) -> Result<usize> {
+        self.stream_zstd_count_with_label(stored, max_bytes, "消息正文 zstd", prefix_out)
+    }
+
+    fn stream_zstd_count_with_label(
+        &mut self,
+        stored: &[u8],
+        max_bytes: usize,
+        label: &'static str,
         mut prefix_out: Option<(usize, &mut Vec<u8>)>,
     ) -> Result<usize> {
         self.dctx
             .reset(ResetDirective::SessionOnly)
-            .map_err(|code| anyhow::anyhow!("消息正文 zstd 重置失败: {code}"))?;
+            .map_err(|code| anyhow::anyhow!("{label} zstd 重置失败: {code}"))?;
         let mut in_buf = InBuffer::around(stored);
         let mut chunk = [0u8; STREAM_CHUNK];
         let mut total = 0usize;
@@ -412,30 +418,26 @@ impl ReusableBodyDecoder {
             let ret = self
                 .dctx
                 .decompress_stream(&mut out_buf, &mut in_buf)
-                .map_err(|code| anyhow::anyhow!("消息正文 zstd 解压失败: {code}"))?;
+                .map_err(|code| anyhow::anyhow!("{label} zstd 解压失败: {code}"))?;
             let produced = out_buf.pos();
             if produced > 0 {
                 if produced > max_bytes.saturating_sub(total) {
-                    return Err(BodyTooLarge {
-                        label: "消息正文 zstd",
-                        max_bytes,
-                    }
-                    .into());
+                    return Err(BodyTooLarge { label, max_bytes }.into());
                 }
-                if let Some((limit, out)) = prefix_out.as_mut() {
-                    if out.len() < *limit {
-                        let take = (*limit - out.len()).min(produced);
-                        out.extend_from_slice(&chunk[..take]);
-                    }
+                if let Some((limit, out)) = prefix_out.as_mut()
+                    && out.len() < *limit
+                {
+                    let take = (*limit - out.len()).min(produced);
+                    out.extend_from_slice(&chunk[..take]);
                 }
                 total += produced;
             }
             if ret == 0 {
-                ensure!(in_buf.pos() == stored.len(), "消息正文 zstd 压缩流含尾随数据");
+                ensure!(in_buf.pos() == stored.len(), "{label} zstd 压缩流含尾随数据");
                 return Ok(total);
             }
             if produced == 0 && in_buf.pos() == prev_in {
-                bail!("消息正文 zstd 压缩流截断");
+                bail!("{label} zstd 压缩流截断");
             }
         }
     }
