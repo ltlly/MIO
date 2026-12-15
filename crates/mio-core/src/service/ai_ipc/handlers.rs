@@ -827,19 +827,46 @@ impl State {
     }
 
     async fn ipc_ca_preset_use(&mut self, preset_id: &str) -> Result<AiIpcPayload> {
-        let preset = resolve_ca_preset(preset_id)?;
-        self.command(Command::ImportCa {
-            cert_pem: preset.pem.to_string(),
-            key_pem: String::new(),
+        let trimmed = preset_id.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            let local_ca = self.local_authority().await?;
+            self.proxy.preferred_ca_preset = None;
+            let (primary, fallbacks) = self.build_authority_pool_from_local(local_ca.clone()).await?;
+            for proxy in self.proxy.handles() {
+                proxy.set_authority_pool(primary.clone(), fallbacks.clone());
+            }
+            let der = local_ca.certificate_der();
+            let fingerprint = authority::fingerprint_sha256(&der);
+            self.emit(Event::CaRegenerated {
+                fingerprint: fingerprint.clone(),
+            })
+            .await;
+            let subject = mio_proxy::UpstreamTls::certificate_display_name(&der)
+                .unwrap_or_else(|_| "MIO local CA".into());
+            return Ok(AiIpcPayload::CaPresetApplied {
+                preset_id: "auto".into(),
+                ca_fingerprint: fingerprint,
+                ca_subject: subject,
+            });
+        }
+        let preset = resolve_ca_preset(trimmed)?;
+        let local_ca = self.local_authority().await?;
+        self.proxy.preferred_ca_preset = Some(preset);
+        let (primary, fallbacks) = self.build_authority_pool_from_local(local_ca).await?;
+        for proxy in self.proxy.handles() {
+            proxy.set_authority_pool(primary.clone(), fallbacks.clone());
+        }
+        let der = primary.certificate_der();
+        let fingerprint = authority::fingerprint_sha256(&der);
+        self.emit(Event::CaRegenerated {
+            fingerprint: fingerprint.clone(),
         })
-        .await?;
-        let ca = self.authority().await?;
-        let der = ca.certificate_der();
+        .await;
         let subject = mio_proxy::UpstreamTls::certificate_display_name(&der)
             .unwrap_or_else(|_| preset.display_name.to_string());
         Ok(AiIpcPayload::CaPresetApplied {
             preset_id: preset.id.to_string(),
-            ca_fingerprint: authority::fingerprint_sha256(&der),
+            ca_fingerprint: fingerprint,
             ca_subject: subject,
         })
     }

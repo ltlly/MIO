@@ -23,13 +23,13 @@ use rama::tls::{
 };
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt::Write as _,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 const CERTIFICATE_CACHE_LIMIT: usize = 1024;
 const CLIENT_TLS_CACHE_LIMIT: usize = 64;
@@ -42,6 +42,11 @@ const LEAF_CERT_NOT_BEFORE_SKEW: Duration = Duration::from_secs(14 * 24 * 60 * 6
 const MAX_COMMON_NAME_LEN: usize = 64;
 const CERTIFICATE_CACHE_EXPIRY_MARGIN: Duration = Duration::from_secs(60 * 60);
 const CA_FUTURE_CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5 * 60);
+const AUTO_CA_CLIENT_CACHE_LIMIT: usize = 256;
+const AUTO_CA_HOST_CACHE_LIMIT: usize = 512;
+const AUTO_CA_EXHAUSTED_COOLDOWN: Duration = Duration::from_secs(60);
+const AUTO_CA_PROMOTE_HOST_THRESHOLD: usize = 2;
+const MAX_AUTO_CA_POOL: usize = 64;
 
 pub(crate) fn shared_crypto_provider() -> &'static Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
@@ -404,7 +409,7 @@ impl UpstreamTlsOptions {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct CertCacheKey {
     identity: String,
     enable_http2: bool,
@@ -418,11 +423,62 @@ struct CachedCertificate {
     config: Arc<ServerConfig>,
 }
 
+struct InFlightCertGuard {
+    in_flight: Arc<Mutex<HashMap<CertCacheKey, Arc<Notify>>>>,
+    key: Option<CertCacheKey>,
+    notify: Arc<Notify>,
+}
+
+impl InFlightCertGuard {
+    async fn finish(mut self) {
+        if let Some(key) = self.key.take() {
+            self.in_flight.lock().await.remove(&key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+impl Drop for InFlightCertGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            if let Ok(mut guard) = self.in_flight.try_lock() {
+                guard.remove(&key);
+            } else {
+                let in_flight = Arc::clone(&self.in_flight);
+                let notify = Arc::clone(&self.notify);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        in_flight.lock().await.remove(&key);
+                        notify.notify_waiters();
+                    });
+                    return;
+                }
+            }
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+fn extract_chain_subject_dn_ders(issuer: &CertificateAuthorityData) -> Arc<[Vec<u8>]> {
+    let mut dns = Vec::new();
+    for cert in issuer.certificate_chain() {
+        if let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert.as_ref()) {
+            let raw = parsed.subject().as_raw().to_vec();
+            if !raw.is_empty() && !dns.iter().any(|existing| existing == &raw) {
+                dns.push(raw);
+            }
+        }
+    }
+    Arc::from(dns)
+}
+
 /// A private issuing identity. Exporting its public certificate does not trust it.
 #[derive(Clone)]
 pub struct MitmAuthority {
     issuer: Arc<CertificateAuthorityData>,
+    subject_dn_ders: Arc<[Vec<u8>]>,
     cache: Arc<Mutex<VecDeque<CachedCertificate>>>,
+    in_flight: Arc<Mutex<HashMap<CertCacheKey, Arc<Notify>>>>,
 }
 
 impl std::fmt::Debug for MitmAuthority {
@@ -445,9 +501,12 @@ impl MitmAuthority {
             ..SelfSignedCaConfig::default()
         };
         let issuer = CertificateAuthorityData::generate(config).map_err(ProxyError::tls)?;
+        let subject_dn_ders = extract_chain_subject_dn_ders(&issuer);
         Ok(Self {
             issuer: Arc::new(issuer),
+            subject_dn_ders,
             cache: Arc::new(Mutex::new(VecDeque::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -472,9 +531,12 @@ impl MitmAuthority {
         let private_key = PrivateKeyDer::try_from(private_key).map_err(ProxyError::tls)?;
         let issuer =
             CertificateAuthorityData::try_new(certs, private_key).map_err(ProxyError::tls)?;
+        let subject_dn_ders = extract_chain_subject_dn_ders(&issuer);
         Ok(Self {
             issuer: Arc::new(issuer),
+            subject_dn_ders,
             cache: Arc::new(Mutex::new(VecDeque::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -483,14 +545,27 @@ impl MitmAuthority {
     pub fn from_pem_pair(cert_pem: &str, key_pem: &str) -> Result<Self, ProxyError> {
         let (certs, key) = parse_server_pem_pair(cert_pem, key_pem)?;
         let issuer = CertificateAuthorityData::try_new(certs, key).map_err(ProxyError::tls)?;
+        let subject_dn_ders = extract_chain_subject_dn_ders(&issuer);
         let authority = Self {
             issuer: Arc::new(issuer),
+            subject_dn_ders,
             cache: Arc::new(Mutex::new(VecDeque::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
         };
         // Verify up front that this CA can actually mint and sign a valid leaf whose Issuer DN
         // matches the CA Subject DN (catches expired CAs, unsupported keys, and RDN mismatches).
         let _ = authority.issue_leaf_chain_der("localhost")?;
         Ok(authority)
+    }
+
+    pub(crate) fn matches_chain(&self, other: &Self) -> bool {
+        let a = self.issuer.certificate_chain();
+        let b = other.issuer.certificate_chain();
+        a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.as_ref() == y.as_ref())
+    }
+
+    pub(crate) fn subject_dn_ders(&self) -> &[Vec<u8>] {
+        &self.subject_dn_ders
     }
 
     pub fn certificate_der(&self) -> Vec<u8> {
@@ -565,47 +640,6 @@ impl MitmAuthority {
         Ok(STANDARD.encode(digest))
     }
 
-    pub(crate) async fn connect_server_config(
-        &self,
-        host: &str,
-        options: &ListenerTlsOptions,
-        observed_sni: Arc<std::sync::Mutex<Option<String>>>,
-    ) -> Result<TlsServerConfig, ProxyError> {
-        let name = crate::route::normalize_host(host);
-        if name.parse::<std::net::IpAddr>().is_ok() {
-            return Ok(TlsServerConfig::new().with_dynamic_config(Arc::new(
-                InvisibleSniCertificate {
-                    ca: self.clone(),
-                    options: options.clone(),
-                    fallback_host: name,
-                    observed_sni,
-                },
-            )));
-        }
-        let config = self.resolve_rustls_server_config(&name, options).await?;
-        let enforce_sni_match = matches!(options.cert_mode, ListenerCertMode::PerHostCaSigned);
-        Ok(TlsServerConfig::new().with_dynamic_config(Arc::new(ConnectCertificate {
-            name,
-            enforce_sni_match,
-            config,
-            observed_sni,
-        })))
-    }
-
-    pub(crate) fn invisible_server_config(
-        &self,
-        options: ListenerTlsOptions,
-        fallback_host: String,
-        observed_sni: Arc<std::sync::Mutex<Option<String>>>,
-    ) -> TlsServerConfig {
-        TlsServerConfig::new().with_dynamic_config(Arc::new(InvisibleSniCertificate {
-            ca: self.clone(),
-            options,
-            fallback_host: crate::route::normalize_host(&fallback_host),
-            observed_sni,
-        }))
-    }
-
     pub(crate) async fn resolve_rustls_server_config(
         &self,
         host: &str,
@@ -647,24 +681,44 @@ impl MitmAuthority {
                         .is_some_and(|cutoff| cutoff < exp)
                 })
         };
-        {
-            let now_mono = Instant::now();
-            let now_wall = SystemTime::now();
-            let mut cache = self.cache.lock().await;
-            cache.retain(|entry| is_entry_fresh(entry, now_mono, now_wall));
-            if let Some(index) = cache.iter().position(|entry| entry.key == cache_key) {
-                let entry = cache.remove(index).expect("position came from this cache");
-                let config = entry.config.clone();
-                cache.push_back(entry);
-                return Ok(config);
+        let in_flight_guard = loop {
+            {
+                let now_mono = Instant::now();
+                let now_wall = SystemTime::now();
+                let mut cache = self.cache.lock().await;
+                cache.retain(|entry| is_entry_fresh(entry, now_mono, now_wall));
+                if let Some(index) = cache.iter().position(|entry| entry.key == cache_key) {
+                    let entry = cache.remove(index).expect("position came from this cache");
+                    let config = entry.config.clone();
+                    cache.push_back(entry);
+                    return Ok(config);
+                }
             }
-        }
+            let waiter = {
+                let mut in_flight = self.in_flight.lock().await;
+                if let Some(existing) = in_flight.get(&cache_key) {
+                    Some(Arc::clone(existing))
+                } else {
+                    let notify = Arc::new(Notify::new());
+                    in_flight.insert(cache_key.clone(), Arc::clone(&notify));
+                    break InFlightCertGuard {
+                        in_flight: Arc::clone(&self.in_flight),
+                        key: Some(cache_key.clone()),
+                        notify,
+                    };
+                }
+            };
+            if let Some(notify) = waiter {
+                notify.notified().await;
+            }
+        };
+
         let issuer = self.issuer.clone();
         let cert_mode = options.cert_mode.clone();
         let enable_http2 = options.enable_http2;
         let protocol_filter = options.protocol_filter;
         let name_for_signing = name.clone();
-        let (config, not_after) = tokio::task::spawn_blocking(move || {
+        let minted = tokio::task::spawn_blocking(move || {
             let (chain, key) = match cert_mode {
                 ListenerCertMode::PerHostCaSigned => {
                     issue_ca_signed_leaf(&issuer, &name_for_signing)?
@@ -692,27 +746,44 @@ impl MitmAuthority {
             Ok::<_, ProxyError>((config, not_after))
         })
         .await
-        .map_err(|error| ProxyError::Tls(error.to_string()))??;
-        let now_mono = Instant::now();
-        let now_wall = SystemTime::now();
-        let mut cache = self.cache.lock().await;
-        cache.retain(|entry| is_entry_fresh(entry, now_mono, now_wall));
-        if let Some(index) = cache.iter().position(|entry| entry.key == cache_key) {
-            let entry = cache.remove(index).expect("position came from this cache");
-            let existing = entry.config.clone();
-            cache.push_back(entry);
-            return Ok(existing);
-        }
-        while cache.len() >= CERTIFICATE_CACHE_LIMIT {
-            cache.pop_front();
-        }
-        cache.push_back(CachedCertificate {
-            key: cache_key,
-            issued: now_mono,
-            not_after,
-            config: config.clone(),
-        });
-        Ok(config)
+        .map_err(|error| ProxyError::Tls(error.to_string()));
+        let (config, not_after) = match minted {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(error)) => {
+                in_flight_guard.finish().await;
+                return Err(error);
+            }
+            Err(error) => {
+                in_flight_guard.finish().await;
+                return Err(error);
+            }
+        };
+
+        let resolved = {
+            let now_mono = Instant::now();
+            let now_wall = SystemTime::now();
+            let mut cache = self.cache.lock().await;
+            cache.retain(|entry| is_entry_fresh(entry, now_mono, now_wall));
+            if let Some(index) = cache.iter().position(|entry| entry.key == cache_key) {
+                let entry = cache.remove(index).expect("position came from this cache");
+                let existing = entry.config.clone();
+                cache.push_back(entry);
+                existing
+            } else {
+                while cache.len() >= CERTIFICATE_CACHE_LIMIT {
+                    cache.pop_front();
+                }
+                cache.push_back(CachedCertificate {
+                    key: cache_key,
+                    issued: now_mono,
+                    not_after,
+                    config: config.clone(),
+                });
+                config
+            }
+        };
+        in_flight_guard.finish().await;
+        Ok(resolved)
     }
 }
 
@@ -978,41 +1049,604 @@ fn build_rustls_server_config(
     Ok(Arc::new(config))
 }
 
-struct ConnectCertificate {
-    name: String,
-    enforce_sni_match: bool,
-    config: Arc<ServerConfig>,
-    observed_sni: Arc<std::sync::Mutex<Option<String>>>,
+#[inline]
+fn is_grease_u16(value: u16) -> bool {
+    (value & 0x0f0f) == 0x0a0a && (value >> 8) == (value & 0xff)
 }
 
-impl DynamicConfigProvider for ConnectCertificate {
-    async fn get_config(
-        &self,
-        hello: rustls::server::ClientHello<'_>,
-    ) -> Result<Arc<ServerConfig>, rama::error::BoxError> {
-        if let Some(sni) = hello.server_name() {
-            let normalized_sni = crate::route::normalize_host(sni);
-            *crate::lock_unpoison(&self.observed_sni) = Some(normalized_sni.clone());
-            if self.enforce_sni_match && normalized_sni != self.name {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "TLS SNI does not match CONNECT authority",
-                )
-                .into());
-            }
-        }
-        Ok(self.config.clone())
+#[inline]
+fn all_candidates_mask(len: usize) -> u64 {
+    if len >= 64 {
+        u64::MAX
+    } else if len == 0 {
+        0
+    } else {
+        (1u64 << len) - 1
     }
 }
 
-struct InvisibleSniCertificate {
-    ca: MitmAuthority,
-    options: ListenerTlsOptions,
-    fallback_host: String,
-    observed_sni: Arc<std::sync::Mutex<Option<String>>>,
+fn client_hello_profile_hash(hello: &rustls::server::ClientHello<'_>) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"cs:");
+    for suite in hello.cipher_suites() {
+        let raw = u16::from(*suite);
+        if !is_grease_u16(raw) {
+            hasher.update(raw.to_be_bytes());
+        }
+    }
+    hasher.update(b"|ss:");
+    for scheme in hello.signature_schemes() {
+        let raw = u16::from(*scheme);
+        if !is_grease_u16(raw) {
+            hasher.update(raw.to_be_bytes());
+        }
+    }
+    hasher.update(b"|ng:");
+    if let Some(groups) = hello.named_groups() {
+        for group in groups {
+            let raw = u16::from(*group);
+            if !is_grease_u16(raw) {
+                hasher.update(raw.to_be_bytes());
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
 }
 
-impl DynamicConfigProvider for InvisibleSniCertificate {
+fn match_certificate_authorities_hint(
+    authorities: &[MitmAuthority],
+    hello: &rustls::server::ClientHello<'_>,
+) -> Option<usize> {
+    let advertised = hello.certificate_authorities()?;
+    if advertised.is_empty() {
+        return None;
+    }
+    for (idx, ca) in authorities.iter().enumerate() {
+        let dns = ca.subject_dn_ders();
+        if advertised
+            .iter()
+            .any(|hint| dns.iter().any(|dn| dn.as_slice() == hint.as_ref()))
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ClientCaKey {
+    peer_ip: IpAddr,
+    tls_profile_hash: [u8; 16],
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedCaAttempt {
+    pub(crate) generation: u64,
+    pub(crate) client_key: ClientCaKey,
+    pub(crate) target_host: String,
+    pub(crate) candidate_index: usize,
+    pub(crate) candidate_count: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ClientCaEntry {
+    verified_idx: Option<usize>,
+    rejected_mask: u64,
+    exhausted_at: Option<Instant>,
+    host_switch_votes: Vec<(String, usize)>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HostCaEntry {
+    verified_idx: Option<usize>,
+    rejected_mask: u64,
+    exhausted_at: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct AutoCaSelectorState {
+    generation: u64,
+    clients: VecDeque<(ClientCaKey, ClientCaEntry)>,
+    hosts: VecDeque<((ClientCaKey, String), HostCaEntry)>,
+}
+
+impl AutoCaSelectorState {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            clients: VecDeque::new(),
+            hosts: VecDeque::new(),
+        }
+    }
+
+    fn get_client_mut(&mut self, key: ClientCaKey) -> Option<&mut ClientCaEntry> {
+        let pos = self.clients.iter().position(|(k, _)| *k == key)?;
+        let item = self.clients.remove(pos)?;
+        self.clients.push_back(item);
+        self.clients.back_mut().map(|(_, entry)| entry)
+    }
+
+    fn upsert_client(&mut self, key: ClientCaKey) -> &mut ClientCaEntry {
+        if let Some(pos) = self.clients.iter().position(|(k, _)| *k == key) {
+            let item = self.clients.remove(pos).expect("position valid");
+            self.clients.push_back(item);
+            return &mut self.clients.back_mut().expect("just pushed").1;
+        }
+        while self.clients.len() >= AUTO_CA_CLIENT_CACHE_LIMIT {
+            self.clients.pop_front();
+        }
+        self.clients.push_back((key, ClientCaEntry::default()));
+        &mut self.clients.back_mut().expect("just pushed").1
+    }
+
+    fn get_host_mut(&mut self, key: ClientCaKey, host: &str) -> Option<&mut HostCaEntry> {
+        let pos = self
+            .hosts
+            .iter()
+            .position(|((k, h), _)| *k == key && h == host)?;
+        let item = self.hosts.remove(pos)?;
+        self.hosts.push_back(item);
+        self.hosts.back_mut().map(|(_, entry)| entry)
+    }
+
+    fn upsert_host(&mut self, key: ClientCaKey, host: &str) -> &mut HostCaEntry {
+        if let Some(pos) = self
+            .hosts
+            .iter()
+            .position(|((k, h), _)| *k == key && h == host)
+        {
+            let item = self.hosts.remove(pos).expect("position valid");
+            self.hosts.push_back(item);
+            return &mut self.hosts.back_mut().expect("just pushed").1;
+        }
+        while self.hosts.len() >= AUTO_CA_HOST_CACHE_LIMIT {
+            self.hosts.pop_front();
+        }
+        self.hosts
+            .push_back(((key, host.to_owned()), HostCaEntry::default()));
+        &mut self.hosts.back_mut().expect("just pushed").1
+    }
+
+    fn remove_host(&mut self, key: ClientCaKey, host: &str) {
+        if let Some(pos) = self
+            .hosts
+            .iter()
+            .position(|((k, h), _)| *k == key && h == host)
+        {
+            self.hosts.remove(pos);
+        }
+    }
+}
+
+fn first_untried_candidate(len: usize, rejected_mask: u64, hint: Option<usize>) -> usize {
+    if let Some(idx) = hint
+        && idx < len
+        && (rejected_mask & (1u64 << idx)) == 0
+    {
+        return idx;
+    }
+    for idx in 0..len {
+        if (rejected_mask & (1u64 << idx)) == 0 {
+            return idx;
+        }
+    }
+    0
+}
+
+/// Ordered pool of issuing CAs with automatic per-client selection.
+///
+/// Index `0` is the primary CA; indices `1..` are automatic fallback CAs tried
+/// transparently when a client rejects the primary CA during TLS handshakes.
+#[derive(Clone, Debug)]
+pub struct MitmAuthorityPool {
+    authorities: Arc<[MitmAuthority]>,
+    selector: Arc<std::sync::Mutex<AutoCaSelectorState>>,
+}
+
+impl MitmAuthorityPool {
+    pub fn new(primary: MitmAuthority, fallbacks: Vec<MitmAuthority>) -> Self {
+        Self::with_generation(primary, fallbacks, 1)
+    }
+
+    pub fn single(primary: MitmAuthority) -> Self {
+        Self::new(primary, Vec::new())
+    }
+
+    fn with_generation(
+        primary: MitmAuthority,
+        fallbacks: Vec<MitmAuthority>,
+        generation: u64,
+    ) -> Self {
+        let mut list = Vec::with_capacity(1 + fallbacks.len());
+        list.push(primary);
+        for candidate in fallbacks {
+            if list.len() >= MAX_AUTO_CA_POOL {
+                break;
+            }
+            if !list.iter().any(|existing| existing.matches_chain(&candidate)) {
+                list.push(candidate);
+            }
+        }
+        Self {
+            authorities: Arc::from(list),
+            selector: Arc::new(std::sync::Mutex::new(AutoCaSelectorState::new(generation))),
+        }
+    }
+
+    /// Replaces the primary CA while retaining existing fallbacks (deduplicated)
+    /// and resetting learned per-client trust mappings.
+    pub fn with_primary(&self, primary: MitmAuthority) -> Self {
+        let next_gen = crate::lock_unpoison(&self.selector)
+            .generation
+            .wrapping_add(1)
+            .max(1);
+        let fallbacks = self.authorities.iter().skip(1).cloned().collect();
+        Self::with_generation(primary, fallbacks, next_gen)
+    }
+
+    pub fn primary(&self) -> &MitmAuthority {
+        &self.authorities[0]
+    }
+
+    pub fn len(&self) -> usize {
+        self.authorities.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.authorities.is_empty()
+    }
+
+    pub(crate) fn select_for_client(
+        &self,
+        peer_ip: IpAddr,
+        hello: &rustls::server::ClientHello<'_>,
+        target_host: &str,
+    ) -> (MitmAuthority, SelectedCaAttempt) {
+        let count = self.authorities.len();
+        let host_key = crate::route::normalize_host(target_host);
+        if count <= 1 {
+            return (
+                self.authorities[0].clone(),
+                SelectedCaAttempt {
+                    generation: 0,
+                    client_key: ClientCaKey {
+                        peer_ip,
+                        tls_profile_hash: [0u8; 16],
+                    },
+                    target_host: host_key,
+                    candidate_index: 0,
+                    candidate_count: count,
+                },
+            );
+        }
+        let client_key = ClientCaKey {
+            peer_ip,
+            tls_profile_hash: client_hello_profile_hash(hello),
+        };
+        let ca_hint = match_certificate_authorities_hint(&self.authorities, hello);
+        let now = Instant::now();
+        let mut state = crate::lock_unpoison(&self.selector);
+        let generation = state.generation;
+        let chosen = if let Some(host_entry) = state.get_host_mut(client_key, &host_key) {
+            if host_entry
+                .exhausted_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= AUTO_CA_EXHAUSTED_COOLDOWN)
+            {
+                host_entry.verified_idx = None;
+                host_entry.rejected_mask = 0;
+                host_entry.exhausted_at = None;
+            }
+            if let Some(idx) = host_entry.verified_idx.filter(|&i| i < count) {
+                idx
+            } else {
+                first_untried_candidate(count, host_entry.rejected_mask, ca_hint)
+            }
+        } else if let Some(client_entry) = state.get_client_mut(client_key) {
+            if client_entry
+                .exhausted_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= AUTO_CA_EXHAUSTED_COOLDOWN)
+            {
+                client_entry.verified_idx = None;
+                client_entry.rejected_mask = 0;
+                client_entry.exhausted_at = None;
+            }
+            if let Some(idx) = client_entry.verified_idx.filter(|&i| i < count) {
+                idx
+            } else {
+                first_untried_candidate(count, client_entry.rejected_mask, ca_hint)
+            }
+        } else {
+            ca_hint.unwrap_or(0)
+        };
+        drop(state);
+        (
+            self.authorities[chosen].clone(),
+            SelectedCaAttempt {
+                generation,
+                client_key,
+                target_host: host_key,
+                candidate_index: chosen,
+                candidate_count: count,
+            },
+        )
+    }
+
+    pub(crate) fn record_handshake_success(&self, attempt: &SelectedCaAttempt) {
+        let count = self.authorities.len();
+        if attempt.candidate_count <= 1 || attempt.candidate_index >= count {
+            return;
+        }
+        let mut state = crate::lock_unpoison(&self.selector);
+        if state.generation != attempt.generation {
+            return;
+        }
+        let bit = 1u64 << attempt.candidate_index;
+        let existing_verified = state
+            .get_client_mut(attempt.client_key)
+            .and_then(|entry| entry.verified_idx)
+            .filter(|&i| i < count);
+        match existing_verified {
+            None => {
+                let entry = state.upsert_client(attempt.client_key);
+                entry.verified_idx = Some(attempt.candidate_index);
+                entry.exhausted_at = None;
+                entry.rejected_mask &= !bit;
+                entry.host_switch_votes.clear();
+                state.remove_host(attempt.client_key, &attempt.target_host);
+            }
+            Some(prev) if prev == attempt.candidate_index => {
+                let entry = state.upsert_client(attempt.client_key);
+                entry.exhausted_at = None;
+                entry.rejected_mask &= !bit;
+                state.remove_host(attempt.client_key, &attempt.target_host);
+            }
+            Some(_) => {
+                {
+                    let host_entry = state.upsert_host(attempt.client_key, &attempt.target_host);
+                    host_entry.verified_idx = Some(attempt.candidate_index);
+                    host_entry.exhausted_at = None;
+                    host_entry.rejected_mask &= !bit;
+                }
+                let should_promote = {
+                    let entry = state.upsert_client(attempt.client_key);
+                    if let Some((_, vote)) = entry
+                        .host_switch_votes
+                        .iter_mut()
+                        .find(|(h, _)| h == &attempt.target_host)
+                    {
+                        *vote = attempt.candidate_index;
+                    } else {
+                        if entry.host_switch_votes.len() >= 16 {
+                            entry.host_switch_votes.remove(0);
+                        }
+                        entry
+                            .host_switch_votes
+                            .push((attempt.target_host.clone(), attempt.candidate_index));
+                    }
+                    entry
+                        .host_switch_votes
+                        .iter()
+                        .filter(|(_, idx)| *idx == attempt.candidate_index)
+                        .count()
+                        >= AUTO_CA_PROMOTE_HOST_THRESHOLD
+                };
+                if should_promote {
+                    let entry = state.upsert_client(attempt.client_key);
+                    entry.verified_idx = Some(attempt.candidate_index);
+                    entry.exhausted_at = None;
+                    entry.rejected_mask &= !bit;
+                    entry.host_switch_votes.clear();
+                    state.hosts.retain(|((k, _), h_entry)| {
+                        *k != attempt.client_key
+                            || h_entry.verified_idx != Some(attempt.candidate_index)
+                    });
+                }
+            }
+        }
+    }
+
+    /// Records that the client rejected the certificate issued by `attempt.candidate_index`.
+    /// Returns `true` when every candidate in the pool has now been rejected for this target.
+    pub(crate) fn record_handshake_rejection(&self, attempt: &SelectedCaAttempt) -> bool {
+        let count = self.authorities.len();
+        if attempt.candidate_count <= 1 || attempt.candidate_index >= count {
+            return true;
+        }
+        let mut state = crate::lock_unpoison(&self.selector);
+        if state.generation != attempt.generation {
+            return false;
+        }
+        let bit = 1u64 << attempt.candidate_index;
+        let all_mask = all_candidates_mask(count);
+        let now = Instant::now();
+        let client_has_verified = state
+            .get_client_mut(attempt.client_key)
+            .and_then(|entry| entry.verified_idx)
+            .is_some_and(|i| i < count);
+        if !client_has_verified {
+            let entry = state.upsert_client(attempt.client_key);
+            if entry
+                .exhausted_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= AUTO_CA_EXHAUSTED_COOLDOWN)
+            {
+                entry.rejected_mask = 0;
+                entry.exhausted_at = None;
+            }
+            entry.rejected_mask |= bit;
+            if (entry.rejected_mask & all_mask) == all_mask {
+                entry.exhausted_at = Some(now);
+                return true;
+            }
+            return false;
+        }
+        let host_entry = state.upsert_host(attempt.client_key, &attempt.target_host);
+        if host_entry
+            .exhausted_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= AUTO_CA_EXHAUSTED_COOLDOWN)
+        {
+            host_entry.verified_idx = None;
+            host_entry.rejected_mask = 0;
+            host_entry.exhausted_at = None;
+        }
+        if host_entry.verified_idx == Some(attempt.candidate_index) {
+            host_entry.verified_idx = None;
+        }
+        host_entry.rejected_mask |= bit;
+        if (host_entry.rejected_mask & all_mask) == all_mask {
+            host_entry.exhausted_at = Some(now);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn connect_server_config(
+        &self,
+        host: &str,
+        peer_ip: IpAddr,
+        options: &ListenerTlsOptions,
+        observed_sni: Arc<std::sync::Mutex<Option<String>>>,
+        selected_attempt: Arc<std::sync::Mutex<Option<SelectedCaAttempt>>>,
+    ) -> TlsServerConfig {
+        let name = crate::route::normalize_host(host);
+        let is_ip = name.parse::<IpAddr>().is_ok();
+        let enforce_sni_match =
+            !is_ip && matches!(options.cert_mode, ListenerCertMode::PerHostCaSigned);
+        TlsServerConfig::new().with_dynamic_config(Arc::new(DynamicMitmCertificate {
+            pool: self.clone(),
+            options: options.clone(),
+            peer_ip,
+            connect_host: (!is_ip).then(|| name.clone()),
+            fallback_host: name,
+            enforce_sni_match,
+            observed_sni,
+            selected_attempt,
+        }))
+    }
+
+    pub(crate) fn invisible_server_config(
+        &self,
+        peer_ip: IpAddr,
+        options: ListenerTlsOptions,
+        fallback_host: String,
+        observed_sni: Arc<std::sync::Mutex<Option<String>>>,
+        selected_attempt: Arc<std::sync::Mutex<Option<SelectedCaAttempt>>>,
+    ) -> TlsServerConfig {
+        TlsServerConfig::new().with_dynamic_config(Arc::new(DynamicMitmCertificate {
+            pool: self.clone(),
+            options,
+            peer_ip,
+            connect_host: None,
+            fallback_host: crate::route::normalize_host(&fallback_host),
+            enforce_sni_match: false,
+            observed_sni,
+            selected_attempt,
+        }))
+    }
+}
+
+fn classify_fatal_alert_message(msg: &str) -> Option<bool> {
+    let rest = msg.split_once("received fatal alert: ")?.1;
+    let alert_name = rest
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    Some(matches!(
+        alert_name,
+        "UnknownCA"
+            | "BadCertificate"
+            | "CertificateUnknown"
+            | "CertificateRevoked"
+            | "CertificateExpired"
+            | "UnsupportedCertificate"
+            | "CertificateUnobtainable"
+            | "BadCertificateStatusResponse"
+            | "AccessDenied"
+            | "DecryptError"
+            | "HandshakeFailure"
+            | "InternalError"
+    ))
+}
+
+pub(crate) fn is_client_cert_rejection_error(
+    err: &(dyn std::error::Error + 'static),
+    attempt_recorded: bool,
+) -> bool {
+    use rustls::AlertDescription;
+
+    let mut saw_abrupt_close = false;
+    let mut saw_invalid_input = false;
+    let mut saw_proxy_non_cert = false;
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if let Some(tls_err) = e.downcast_ref::<rustls::Error>() {
+            return matches!(
+                tls_err,
+                rustls::Error::AlertReceived(
+                    AlertDescription::UnknownCA
+                        | AlertDescription::BadCertificate
+                        | AlertDescription::CertificateUnknown
+                        | AlertDescription::CertificateRevoked
+                        | AlertDescription::CertificateExpired
+                        | AlertDescription::UnsupportedCertificate
+                        | AlertDescription::CertificateUnobtainable
+                        | AlertDescription::BadCertificateStatusResponse
+                        | AlertDescription::AccessDenied
+                        | AlertDescription::DecryptError
+                        | AlertDescription::HandshakeFailure
+                        | AlertDescription::InternalError
+                )
+            );
+        }
+        if let Some(proxy_err) = e.downcast_ref::<ProxyError>()
+            && matches!(
+                proxy_err,
+                ProxyError::Cancelled | ProxyError::Timeout | ProxyError::Tls(_)
+            )
+        {
+            saw_proxy_non_cert = true;
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            match io_err.kind() {
+                std::io::ErrorKind::InvalidInput => {
+                    saw_invalid_input = true;
+                }
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted => {
+                    saw_abrupt_close = true;
+                }
+                _ => {}
+            }
+        }
+        // `rama::error::OpaqueError` erases inner error types behind `Box<dyn Error>` while
+        // preserving `Display`; match rustls's canonical fatal-alert formatting as fallback.
+        if let Some(is_cert_alert) = classify_fatal_alert_message(&e.to_string()) {
+            return is_cert_alert;
+        }
+        cur = e.source();
+    }
+    if saw_proxy_non_cert || saw_invalid_input {
+        return false;
+    }
+    attempt_recorded && saw_abrupt_close
+}
+
+struct DynamicMitmCertificate {
+    pool: MitmAuthorityPool,
+    options: ListenerTlsOptions,
+    peer_ip: IpAddr,
+    connect_host: Option<String>,
+    fallback_host: String,
+    enforce_sni_match: bool,
+    observed_sni: Arc<std::sync::Mutex<Option<String>>>,
+    selected_attempt: Arc<std::sync::Mutex<Option<SelectedCaAttempt>>>,
+}
+
+impl DynamicConfigProvider for DynamicMitmCertificate {
     async fn get_config(
         &self,
         hello: rustls::server::ClientHello<'_>,
@@ -1021,18 +1655,43 @@ impl DynamicConfigProvider for InvisibleSniCertificate {
             .server_name()
             .map(crate::route::normalize_host)
             .filter(|name| !name.is_empty());
-        if let Some(ref host) = sni {
+        if let Some(host) = &sni {
             *crate::lock_unpoison(&self.observed_sni) = Some(host.clone());
-        }
-        let target_host = sni.as_deref().unwrap_or_else(|| {
-            if self.fallback_host.is_empty() {
-                "localhost"
-            } else {
-                &self.fallback_host
+            if self.enforce_sni_match
+                && let Some(expected) = &self.connect_host
+                && host != expected
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "TLS SNI does not match CONNECT authority",
+                )
+                .into());
             }
-        });
-        self.ca
-            .resolve_rustls_server_config(target_host, &self.options)
+        }
+        let target_host = if let Some(expected) = &self.connect_host {
+            expected.as_str()
+        } else if let Some(host) = &sni {
+            host.as_str()
+        } else if !self.fallback_host.is_empty() {
+            self.fallback_host.as_str()
+        } else {
+            "localhost"
+        };
+        let uses_ca_pool = matches!(
+            self.options.cert_mode,
+            ListenerCertMode::PerHostCaSigned | ListenerCertMode::SpecificHostname(_)
+        );
+        if !uses_ca_pool {
+            return self
+                .pool
+                .primary()
+                .resolve_rustls_server_config(target_host, &self.options)
+                .await
+                .map_err(Into::into);
+        }
+        let (ca, attempt) = self.pool.select_for_client(self.peer_ip, &hello, target_host);
+        *crate::lock_unpoison(&self.selected_attempt) = Some(attempt);
+        ca.resolve_rustls_server_config(target_host, &self.options)
             .await
             .map_err(Into::into)
     }
@@ -1597,6 +2256,31 @@ mod tests {
             self_signed.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
+
+        // Single-flight leaf generation deduplicates concurrent cold-cache requests.
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let ca_clone = ca.clone();
+            joins.push(tokio::spawn(async move {
+                ca_clone
+                    .resolve_rustls_server_config(
+                        "concurrent.example.invalid",
+                        &ListenerTlsOptions::default(),
+                    )
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut configs = Vec::new();
+        for handle in joins {
+            configs.push(handle.await.unwrap());
+        }
+        for cfg in &configs[1..] {
+            assert!(
+                Arc::ptr_eq(&configs[0], cfg),
+                "concurrent cold-cache leaf issuance must converge on one ServerConfig"
+            );
+        }
 
         let fixed = ca
             .resolve_rustls_server_config(

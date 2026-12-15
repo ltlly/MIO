@@ -45,14 +45,15 @@ curl -x http://127.0.0.1:8080 http://mio/cert.pem -o mio-root-ca.crt
 mio-cli ca export /tmp/mio-root-ca.crt --pem
 ```
 
-### Built-in CA Presets
+### Built-in CA Auto-Selection
 
-`crates/mio-core/src/ca_preset.rs` ships embedded issuing CA bundles for clients whose system trust store already contains the anchor and does not enforce revocation (old Android devices without updated CA stores). Selection imports the bundle through the same `Command::ImportCa` path, so the listener hot-swaps to the preset CA and serves per-host leaves signed by it.
+`crates/mio-core/src/ca_preset.rs` ships embedded issuing CA bundles for clients whose system trust store already contains the anchor and does not enforce revocation (old Android devices without updated CA stores). Proxy listeners automatically manage a CA pool (`MitmAuthorityPool`) containing the persistent local `MIO local CA` plus the embedded bundles, adapting per client during TLS handshakes without manual switching in Settings and without overwriting `identity/authority.json`.
 
 ```sh
 mio-cli ca presets
-mio-cli ca use emudhra-emsign-dv-g3b   # emSign ECC Root CA - G3 chain
-mio-cli ca use emudhra-aaa-dv-g3b      # AAA Certificate Services cross-sign chain
+mio-cli ca use auto                    # restore default automatic priority (local CA first)
+mio-cli ca use emudhra-emsign-dv-g3b   # prefer emSign ECC Root CA - G3 chain in memory
+mio-cli ca use emudhra-aaa-dv-g3b      # prefer AAA Certificate Services cross-sign chain in memory
 mio-cli serve --listen 127.0.0.1:8080 --ca-preset emudhra-emsign-dv-g3b
 ```
 

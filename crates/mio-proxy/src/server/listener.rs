@@ -13,6 +13,7 @@ use super::*;
 struct HandshakeNotifyingService<S> {
     inner: S,
     handshake_done: Arc<tokio::sync::Notify>,
+    handshake_completed: Arc<AtomicBool>,
 }
 
 impl<S, IO> Service<IO> for HandshakeNotifyingService<S>
@@ -24,9 +25,50 @@ where
     type Error = S::Error;
 
     async fn serve(&self, io: IO) -> Result<Self::Output, Self::Error> {
+        self.handshake_completed.store(true, Ordering::Release);
         self.handshake_done.notify_one();
         self.inner.serve(io).await
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_tls_handshake_outcome(
+    serve_result: Result<(), rama::error::BoxError>,
+    handshake_completed: bool,
+    served_any: bool,
+    ca_pool: &MitmAuthorityPool,
+    selected_attempt: &Arc<std::sync::Mutex<Option<crate::tls::SelectedCaAttempt>>>,
+    state: &State,
+    effective_host: impl FnOnce() -> String,
+    port: u16,
+) -> Result<(), ProxyError> {
+    let attempt = crate::lock_unpoison(selected_attempt).clone();
+    if handshake_completed && let Some(attempt) = &attempt {
+        ca_pool.record_handshake_success(attempt);
+    }
+    serve_result
+        .or_else(|err| {
+            if !handshake_completed
+                && let Some(attempt) = &attempt
+                && crate::tls::is_client_cert_rejection_error(err.as_ref(), true)
+            {
+                let exhausted = ca_pool.record_handshake_rejection(attempt);
+                if served_any || is_benign_tunnel_disconnect(err.as_ref()) {
+                    return Ok(());
+                }
+                if exhausted {
+                    state.notify_client_tls_failure(effective_host(), port);
+                }
+                return Err(err);
+            }
+            if served_any || is_benign_tunnel_disconnect(err.as_ref()) {
+                Ok(())
+            } else {
+                state.notify_client_tls_failure(effective_host(), port);
+                Err(err)
+            }
+        })
+        .map_err(ProxyError::network)
 }
 
 impl State {
@@ -84,7 +126,7 @@ impl State {
         tls_config: TlsServerConfig,
         service: S,
         store_client_hello: bool,
-    ) -> Result<(), rama::error::BoxError>
+    ) -> (Result<(), rama::error::BoxError>, bool)
     where
         IO: Io + Unpin + ExtensionsRef,
         S: Service<Request, Output = Response, Error = Infallible> + Clone,
@@ -92,7 +134,8 @@ impl State {
         let header_timeout = self.http1_header_read_timeout();
         let handshake_timeout = self.tls_handshake_timeout();
         let handshake_done = Arc::new(tokio::sync::Notify::new());
-        if self.config.http.enable_http2 {
+        let handshake_completed = Arc::new(AtomicBool::new(false));
+        let res = if self.config.http.enable_http2 {
             let mut server = HttpServer::auto(self.exec.clone());
             server
                 .http1_mut()
@@ -104,6 +147,7 @@ impl State {
             let wrapped = HandshakeNotifyingService {
                 inner: server.service(service),
                 handshake_done: Arc::clone(&handshake_done),
+                handshake_completed: Arc::clone(&handshake_completed),
             };
             let acceptor = TlsAcceptorService::new(tls_config, wrapped, store_client_hello);
             let fut = acceptor.serve(io);
@@ -128,6 +172,7 @@ impl State {
             let wrapped = HandshakeNotifyingService {
                 inner: server.service(service),
                 handshake_done: Arc::clone(&handshake_done),
+                handshake_completed: Arc::clone(&handshake_completed),
             };
             let acceptor = TlsAcceptorService::new(tls_config, wrapped, store_client_hello);
             let fut = acceptor.serve(io);
@@ -143,7 +188,8 @@ impl State {
                     }
                 } => Err(ProxyError::Tls("TLS 握手超时".into()).into()),
             }
-        }
+        };
+        (res, handshake_completed.load(Ordering::Acquire))
     }
 }
 
@@ -415,7 +461,7 @@ pub async fn start(
                     _ = state.events.closed() => break,
                     result = listener.accept() => result,
                 };
-                let (stream, _) = match accepted {
+                let (stream, peer_addr) = match accepted {
                     Ok(pair) => pair,
                     Err(err)
                         if matches!(
@@ -438,6 +484,7 @@ pub async fn start(
                         }
                     }
                 };
+                let peer_ip = peer_addr.ip();
                 let _ = stream.set_nodelay(true);
                 let state = state.clone();
                 tasks.spawn(async move {
@@ -450,13 +497,13 @@ pub async fn start(
                     .await
                     {
                         Ok(Some(socks5::SOCKS5_LEAD_BYTE)) => {
-                            socks5::serve_socks5(stream, state, permit).await;
+                            socks5::serve_socks5(stream, peer_ip, state, permit).await;
                             return;
                         }
                         Ok(Some(socks5::TLS_CLIENT_HELLO_LEAD_BYTE))
                             if state.config.network.invisible_proxying =>
                         {
-                            serve_invisible_tls(stream, state, permit).await;
+                            serve_invisible_tls(stream, peer_ip, state, permit).await;
                             return;
                         }
                         Ok(Some(_)) => {}
@@ -486,7 +533,11 @@ pub async fn start(
                     let service = service_fn(move |request: Request| {
                         let state = service_state.clone();
                         let permit = permit.clone();
-                        async move { Ok::<_, Infallible>(handle_entry(request, state, permit).await) }
+                        async move {
+                            Ok::<_, Infallible>(
+                                handle_entry(request, peer_ip, state, permit).await,
+                            )
+                        }
                     });
                     state.serve_http_connection(io, service).await;
                 });
@@ -582,6 +633,7 @@ pub(super) fn parse_client_hello_sni(data: &[u8]) -> Option<String> {
 
 async fn serve_invisible_tls(
     mut stream: tokio::net::TcpStream,
+    peer_ip: IpAddr,
     state: Arc<State>,
     permit: Arc<tokio::sync::OwnedSemaphorePermit>,
 ) {
@@ -659,11 +711,14 @@ async fn serve_invisible_tls(
         initial_prefix = prefix;
     }
     let observed_sni = Arc::new(std::sync::Mutex::new(None::<String>));
-    let ca = state.dynamic.borrow().ca.clone();
-    let tls_config = ca.invisible_server_config(
+    let selected_attempt = Arc::new(std::sync::Mutex::new(None));
+    let ca_pool = state.dynamic.borrow().ca_pool.clone();
+    let tls_config = ca_pool.invisible_server_config(
+        peer_ip,
         state.listener_tls_options(),
         fallback_host.clone(),
         observed_sni.clone(),
+        selected_attempt.clone(),
     );
     let rewound = rama::io::PrefixedIo::new(
         std::io::Cursor::new(initial_prefix),
@@ -707,25 +762,24 @@ async fn serve_invisible_tls(
         }
     });
     let run = async {
-        let serve_result = state
+        let (serve_result, handshake_completed) = state
             .serve_tls_http_connection(io, tls_config, service, true)
             .await;
-        serve_result
-            .or_else(|err| {
-                if served_any.load(Ordering::Relaxed)
-                    || is_benign_tunnel_disconnect(err.as_ref())
-                {
-                    Ok(())
-                } else {
-                    let sni_host = crate::lock_unpoison(&observed_sni)
-                        .clone()
-                        .unwrap_or_else(|| fallback_host.clone());
-                    let port = state.config.network.redirect_to_port.unwrap_or(443);
-                    state.notify_client_tls_failure(sni_host, port);
-                    Err(err)
-                }
-            })
-            .map_err(ProxyError::network)
+        let port = state.config.network.redirect_to_port.unwrap_or(443);
+        finish_tls_handshake_outcome(
+            serve_result,
+            handshake_completed,
+            served_any.load(Ordering::Relaxed),
+            &ca_pool,
+            &selected_attempt,
+            &state,
+            || {
+                crate::lock_unpoison(&observed_sni)
+                    .clone()
+                    .unwrap_or_else(|| fallback_host.clone())
+            },
+            port,
+        )
     };
     tokio::select! {
         biased;
@@ -855,6 +909,7 @@ async fn read_tunnel_prefix(
 
 async fn handle_entry(
     request: Request,
+    peer_ip: IpAddr,
     state: Arc<State>,
     permit: Arc<tokio::sync::OwnedSemaphorePermit>,
 ) -> Response {
@@ -992,13 +1047,15 @@ async fn handle_entry(
                         .await;
                     }
                     let observed_sni = Arc::new(Mutex::new(None::<String>));
-                    let ca = task_state.dynamic.borrow().ca.clone();
-                    let config = tokio::time::timeout(
-                        task_state.config.limits.request_timeout,
-                        ca.connect_server_config(&tls_host, &tls_options, observed_sni.clone()),
-                    )
-                    .await
-                    .map_err(|_| ProxyError::Timeout)??;
+                    let selected_attempt = Arc::new(Mutex::new(None));
+                    let ca_pool = task_state.dynamic.borrow().ca_pool.clone();
+                    let config = ca_pool.connect_server_config(
+                        &tls_host,
+                        peer_ip,
+                        &tls_options,
+                        observed_sni.clone(),
+                        selected_attempt.clone(),
+                    );
                     let served_any = Arc::new(AtomicBool::new(false));
                     let served_flag = served_any.clone();
                     let handler_state = task_state.clone();
@@ -1030,31 +1087,29 @@ async fn handle_entry(
                             )
                         }
                     });
-                    let serve_result = task_state
+                    let (serve_result, handshake_completed) = task_state
                         .serve_tls_http_connection(rewound, config, service, true)
                         .await;
-                    serve_result
-                        .or_else(|err| {
-                            if served_any.load(Ordering::Relaxed)
-                                || is_benign_tunnel_disconnect(err.as_ref())
-                            {
-                                Ok(())
-                            } else {
-                                let observed = crate::lock_unpoison(&observed_sni).clone();
-                                let effective_host = if let Some(ref sni) = observed {
-                                    tunnel_request.url = format!(
-                                        "{}:{tls_port}",
-                                        crate::route::format_host_for_authority(sni)
-                                    );
-                                    sni.clone()
-                                } else {
-                                    tls_host.clone()
-                                };
-                                task_state.notify_client_tls_failure(effective_host, tls_port);
-                                Err(err)
-                            }
-                        })
-                        .map_err(ProxyError::network)
+                    let observed_for_err = crate::lock_unpoison(&observed_sni).clone();
+                    let outcome = finish_tls_handshake_outcome(
+                        serve_result,
+                        handshake_completed,
+                        served_any.load(Ordering::Relaxed),
+                        &ca_pool,
+                        &selected_attempt,
+                        &task_state,
+                        || observed_for_err.clone().unwrap_or_else(|| tls_host.clone()),
+                        tls_port,
+                    );
+                    if outcome.is_err()
+                        && let Some(sni) = &observed_for_err
+                    {
+                        tunnel_request.url = format!(
+                            "{}:{tls_port}",
+                            crate::route::format_host_for_authority(sni)
+                        );
+                    }
+                    outcome
                 }
                 .await;
                 if let Err(error) = outcome
@@ -1131,7 +1186,7 @@ fn maybe_serve_local_ca_portal(request: &Request, state: &State) -> Option<Respo
     let path_cow = uri.path_or_root();
     let path = path_cow.as_ref();
     let head_only = request.method() == Method::HEAD;
-    let ca = state.dynamic.borrow().ca.clone();
+    let ca = state.dynamic.borrow().ca_pool.primary().clone();
     match path {
         "/cert" | "/cert.der" | "/mio-ca.cer" | "/cacert.der" => {
             let der = ca.certificate_der();

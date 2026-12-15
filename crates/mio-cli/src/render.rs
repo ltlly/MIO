@@ -306,9 +306,15 @@ pub(super) fn render_human(payload: &AiIpcPayload, opts: &RenderOptions) {
             ca_fingerprint,
             ca_subject,
         } => {
-            println!(
-                "已切换 Proxy CA 为内置预置 {preset_id}（CN={ca_subject}，SHA-256={ca_fingerprint}）"
-            );
+            if preset_id == "auto" {
+                println!(
+                    "已恢复 Proxy CA 自动适配（优先本地持久化 CA，CN={ca_subject}，SHA-256={ca_fingerprint}）"
+                );
+            } else {
+                println!(
+                    "已设置优先 Proxy CA 为内置预置 {preset_id}（本地持久化 CA 未覆盖，仍自动回退；CN={ca_subject}，SHA-256={ca_fingerprint}）"
+                );
+            }
         }
         AiIpcPayload::ProxyControl {
             proxy_running,

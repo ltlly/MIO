@@ -72,10 +72,17 @@ pub(crate) fn resolved_identity_dir(preferences_path: Option<&Path>) -> Result<P
     if let Some(prefs) = preferences_path
         && let Ok(default_cfg_dir) =
             crate::fs_atomic::platform_app_dir(crate::fs_atomic::AppDirKind::Config)
-        && prefs.parent() != Some(default_cfg_dir.as_path())
         && let Some(parent) = prefs.parent()
     {
-        return Ok(parent.join("identity"));
+        let same_dir = parent == default_cfg_dir.as_path()
+            || fs::canonicalize(parent).ok().is_some_and(|a| {
+                fs::canonicalize(&default_cfg_dir)
+                    .ok()
+                    .is_some_and(|b| a == b)
+            });
+        if !same_dir {
+            return Ok(parent.join("identity"));
+        }
     }
     default_identity_dir()
 }
@@ -108,6 +115,52 @@ pub(crate) fn load_if_changed_at(
     }
     let (authority, stamp) = load_at_with_stamp(directory)?;
     Ok(Some((authority, stamp)))
+}
+
+/// Loads `authority.json` when changed on disk; if the stored issuing cert matches
+/// `should_migrate` (e.g. a legacy built-in preset previously written over `authority.json`),
+/// atomically replaces it once under `authority.lock` with a single persistent local CA
+/// using double-checked locking so concurrent processes converge on the same CA.
+pub(crate) fn load_or_migrate_local_if_changed_at<F>(
+    directory: &Path,
+    current: Option<&AuthorityStamp>,
+    should_migrate: F,
+) -> Result<Option<(MitmAuthority, AuthorityStamp)>>
+where
+    F: Fn(&str) -> bool,
+{
+    let Some((authority, stamp)) = load_if_changed_at(directory, current)? else {
+        return Ok(None);
+    };
+    if !should_migrate(&fingerprint_sha256(&authority.certificate_der())) {
+        return Ok(Some((authority, stamp)));
+    }
+    ensure_identity_dir(directory)?;
+    let _lock = crate::fs_atomic::acquire_sidecar_lock(directory, "authority.lock", "CA 密钥")?;
+    let path = directory.join("authority.json");
+    if path.exists() {
+        let (rechecked, rechecked_stamp) = read_existing_at(&path)?;
+        if !should_migrate(&fingerprint_sha256(&rechecked.certificate_der())) {
+            return Ok(Some((rechecked, rechecked_stamp)));
+        }
+    }
+    let fresh = MitmAuthority::generate()?;
+    let (stored, cert_chain) = stored_authority(&fresh)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(&serde_json::to_vec(&stored)?)?;
+    file.as_file().sync_all()?;
+    file.persist(&path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    fs::File::open(directory)?.sync_all()?;
+    let meta = fs::symlink_metadata(&path)?;
+    Ok(Some((
+        fresh,
+        AuthorityStamp::from_metadata(&meta, &cert_chain),
+    )))
 }
 
 pub(crate) fn fingerprint_sha256(cert_der: &[u8]) -> String {
@@ -425,5 +478,63 @@ mod tests {
         let (reloaded, reloaded_stamp) = load_at_with_stamp(&identity).unwrap();
         assert_eq!(reloaded.certificate_chain_der(), expected_chain);
         assert_eq!(reloaded_stamp.cert_sha256, stamp.cert_sha256);
+    }
+
+    #[test]
+    fn migrate_legacy_preset_converges_concurrently_and_preserves_custom_ca() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = directory.path().join("identity");
+
+        // Simulate legacy behavior where a built-in preset was written directly to authority.json.
+        let legacy_preset = crate::ca_preset::ca_preset("emudhra-emsign-dv-g3b").unwrap();
+        let preset_auth = MitmAuthority::from_pem_pair(legacy_preset.pem, "").unwrap();
+        let _ = save_authority_with_stamp_at(&identity, &preset_auth).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let dir = identity.clone();
+            let bar = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let (ca, _) = load_or_migrate_local_if_changed_at(&dir, None, |fp| {
+                    crate::ca_preset::ca_preset_by_fingerprint(fp).is_some()
+                })
+                .unwrap()
+                .expect("migration must load authority");
+                ca.certificate_der()
+            }));
+        }
+        let certs: Vec<Vec<u8>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for cert in &certs[1..] {
+            assert_eq!(cert, &certs[0], "concurrent migration must produce one CA");
+        }
+        let migrated_fp = fingerprint_sha256(&certs[0]);
+        assert!(crate::ca_preset::ca_preset_by_fingerprint(&migrated_fp).is_none());
+
+        // Subsequent load with matching stamp sees no change and keeps the same CA.
+        let (stable, stamp) = load_or_migrate_local_if_changed_at(&identity, None, |fp| {
+            crate::ca_preset::ca_preset_by_fingerprint(fp).is_some()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(stable.certificate_der(), certs[0]);
+        assert!(
+            load_or_migrate_local_if_changed_at(&identity, Some(&stamp), |fp| {
+                crate::ca_preset::ca_preset_by_fingerprint(fp).is_some()
+            })
+            .unwrap()
+            .is_none()
+        );
+
+        // User-imported non-preset custom CA is never migrated or replaced.
+        let custom = MitmAuthority::generate().unwrap();
+        let _ = save_authority_with_stamp_at(&identity, &custom).unwrap();
+        let (kept, _) = load_or_migrate_local_if_changed_at(&identity, None, |fp| {
+            crate::ca_preset::ca_preset_by_fingerprint(fp).is_some()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(kept.certificate_der(), custom.certificate_der());
     }
 }

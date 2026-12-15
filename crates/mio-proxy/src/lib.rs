@@ -41,7 +41,7 @@ pub use server::{
 };
 pub use streaming::StreamingScopeMatcher;
 pub use tls::{
-    ListenerCertMode, ListenerTlsProtocols, MitmAuthority, ObservedCertInfo,
+    ListenerCertMode, ListenerTlsProtocols, MitmAuthority, MitmAuthorityPool, ObservedCertInfo,
     SUPPORTED_TLS_CIPHER_SUITES, ServerCertObservedCallback, TlsCipherSuiteSpec, TlsVersion,
     UpstreamTls, UpstreamTlsConfig, UpstreamTlsOptions, UpstreamTlsProtocolMode,
     parse_observed_cert,

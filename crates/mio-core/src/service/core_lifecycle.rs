@@ -257,7 +257,7 @@ impl State {
         authority::resolved_identity_dir(self.preferences_path.as_deref())
     }
 
-    pub(super) async fn authority(&mut self) -> Result<MitmAuthority> {
+    pub(super) async fn local_authority(&mut self) -> Result<MitmAuthority> {
         if self.preferences.is_isolated() {
             if let Some(ca) = &self.proxy.ca {
                 return Ok(ca.clone());
@@ -269,7 +269,11 @@ impl State {
         let identity_dir = self.identity_dir()?;
         let current_stamp = self.proxy.ca_stamp.clone();
         if let Some((ca, stamp)) = tokio::task::spawn_blocking(move || {
-            authority::load_if_changed_at(&identity_dir, current_stamp.as_ref())
+            authority::load_or_migrate_local_if_changed_at(
+                &identity_dir,
+                current_stamp.as_ref(),
+                |fp| crate::ca_preset::ca_preset_by_fingerprint(fp).is_some(),
+            )
         })
         .await??
         {
@@ -281,17 +285,59 @@ impl State {
             self.proxy.ca = Some(ca.clone());
             self.proxy.ca_stamp = Some(stamp);
             if prev_cert_changed {
-                let fingerprint = authority::fingerprint_sha256(&ca.certificate_der());
+                let (primary, fallbacks) = self.build_authority_pool_from_local(ca.clone()).await?;
                 for proxy in self.proxy.handles() {
-                    proxy.set_authority(ca.clone());
+                    proxy.set_authority_pool(primary.clone(), fallbacks.clone());
                 }
-                self.emit(Event::CaRegenerated { fingerprint }).await;
+                if self.proxy.preferred_ca_preset.is_none() {
+                    let fingerprint = authority::fingerprint_sha256(&ca.certificate_der());
+                    self.emit(Event::CaRegenerated { fingerprint }).await;
+                }
             }
         }
         self.proxy
             .ca
             .clone()
             .context("MITM CA 证书尚未加载")
+    }
+
+    pub(super) async fn build_authority_pool_from_local(
+        &self,
+        local_ca: MitmAuthority,
+    ) -> Result<(MitmAuthority, Vec<MitmAuthority>)> {
+        let builtins =
+            tokio::task::spawn_blocking(crate::ca_preset::builtin_fallback_authorities_in_auto_order)
+                .await??;
+        if let Some(preferred) = self.proxy.preferred_ca_preset {
+            let preferred_id = preferred.id;
+            let primary = tokio::task::spawn_blocking(move || {
+                crate::ca_preset::ca_preset_authority(preferred_id)
+            })
+            .await??;
+            let mut fallbacks = Vec::with_capacity(1 + builtins.len());
+            fallbacks.push(local_ca);
+            fallbacks.extend(builtins);
+            Ok((primary, fallbacks))
+        } else {
+            Ok((local_ca, builtins))
+        }
+    }
+
+    pub(super) async fn authority_pool(&mut self) -> Result<(MitmAuthority, Vec<MitmAuthority>)> {
+        let local_ca = self.local_authority().await?;
+        self.build_authority_pool_from_local(local_ca).await
+    }
+
+    pub(super) async fn authority(&mut self) -> Result<MitmAuthority> {
+        let local_ca = self.local_authority().await?;
+        if let Some(preferred) = self.proxy.preferred_ca_preset {
+            let preferred_id = preferred.id;
+            return tokio::task::spawn_blocking(move || {
+                crate::ca_preset::ca_preset_authority(preferred_id)
+            })
+            .await?;
+        }
+        Ok(local_ca)
     }
 
     pub(super) async fn sync_shared_state_from_disk(&mut self) {

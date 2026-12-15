@@ -308,7 +308,7 @@ impl State {
         desired_listeners: &[(ProxyListenerConfig, SocketAddr)],
         emit_state_on_failure: bool,
     ) -> Result<()> {
-        let authority = self.authority().await?;
+        let (authority, fallback_cas) = self.authority_pool().await?;
         let locks_dir = self.listener_locks_dir();
         let (plugin_flow_hook, plugin_ws_hook) = self.build_proxy_plugin_hooks();
         let shared_connections = Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS));
@@ -364,6 +364,7 @@ impl State {
                 }
             };
             let mut config = ProxyConfig::new(authority.clone());
+            config.tls.fallback_cas = fallback_cas.clone();
             config.network.listen = *bind;
             config.limits.max_connections = PROXY_MAX_CONNECTIONS;
             config.hooks.intercept_requests = self.proxy.intercept_requests;

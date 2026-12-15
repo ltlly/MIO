@@ -1,6 +1,6 @@
 use crate::{
-    AuthConfig, CapturedFlow, CapturedFlowMetrics, MitmAuthority, ProxyError, SendConfig,
-    SendGroupConfig, SendHttpConfig, SendLimits, SendNetworkConfig, StreamedResponse,
+    AuthConfig, CapturedFlow, CapturedFlowMetrics, MitmAuthority, MitmAuthorityPool, ProxyError,
+    SendConfig, SendGroupConfig, SendHttpConfig, SendLimits, SendNetworkConfig, StreamedResponse,
     UpstreamRoute, UpstreamTlsConfig, client, message,
 };
 use mio_plugin_api::{
@@ -197,6 +197,7 @@ pub struct ProxyNetworkConfig {
 #[derive(Clone)]
 pub struct ProxyTlsConfig {
     pub ca: MitmAuthority,
+    pub fallback_cas: Vec<MitmAuthority>,
     pub listener_protocols: crate::ListenerTlsProtocols,
     pub cert_mode: crate::ListenerCertMode,
     pub force_use_of_tls: bool,
@@ -328,7 +329,7 @@ pub(super) struct InterceptMode {
 
 #[derive(Clone)]
 pub(super) struct DynamicProxyState {
-    pub ca: MitmAuthority,
+    pub ca_pool: MitmAuthorityPool,
     pub intercept: InterceptMode,
     pub flow_transform: Option<FlowTransform>,
     pub intercept_filter: Option<InterceptFilter>,

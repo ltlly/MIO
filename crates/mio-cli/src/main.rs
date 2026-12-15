@@ -275,9 +275,9 @@ enum CaCommand {
     },
     /// 列出内置 CA 预置
     Presets,
-    /// 将 Proxy CA 切换为内置 CA 预置
+    /// 调整代理优先使用的 CA（默认自动在持久化本地 CA 与内置 CA 间适配；可指定预置 ID 或 auto）
     Use {
-        /// 预置 ID（见 ca presets）
+        /// 预置 ID（见 ca presets）或 auto
         preset_id: String,
     },
 }
@@ -847,9 +847,10 @@ async fn run_headless_server(
         None => None,
     };
 
+    let prefs_path = mio_core::default_user_preferences_path()?;
     let socket_for_start = socket_path.clone();
     let (runtime, client) = tokio::task::spawn_blocking(move || {
-        mio_core::Runtime::start_with_ipc_socket(socket_for_start)
+        mio_core::Runtime::start_with_preferences_and_ipc(prefs_path, socket_for_start)
     })
     .await
     .context("启动后台服务任务失败")??;
@@ -995,6 +996,7 @@ mod tests {
             #[cfg(not(unix))]
             let path = std::env::temp_dir().join(format!("{prefix}-{suffix}"));
             std::fs::create_dir_all(&path).unwrap();
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
             Self { path }
         }
     }
@@ -1774,6 +1776,18 @@ mod tests {
         let exported = std::fs::read_to_string(&ca_pem).unwrap();
         assert_eq!(exported, expected.certificate_pem());
 
+        // Built-in preset selection must not overwrite persistent local CA on disk.
+        let persisted_authority = dir.path.join("identity").join("authority.json");
+        let persisted_json = std::fs::read_to_string(&persisted_authority).unwrap();
+        let persisted_val: serde_json::Value = serde_json::from_str(&persisted_json).unwrap();
+        let persisted_cert: Vec<u8> = persisted_val["certificate"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        assert_ne!(persisted_cert, expected.certificate_der());
+
         let s_down = sock.clone();
         let (down_env, _) = tokio::task::spawn_blocking(move || {
             call_ai_ipc(&s_down, &AiIpcRequest::Shutdown, Duration::from_secs(5))
@@ -1783,6 +1797,48 @@ mod tests {
         .unwrap();
         assert!(down_env.ok);
         server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn headless_server_reuses_persistent_ca_across_restarts() {
+        let _lock = ENV_LOCK.lock().await;
+        let dir = TempDirGuard::new("mio-ca-reuse");
+        let _env = IsolatedCliEnv::in_dir(&dir.path);
+
+        let mut exported_pems = Vec::new();
+        for run_idx in 0..2 {
+            let sock = dir.path.join(format!("reuse-{run_idx}.sock"));
+            let ca_pem = dir.path.join(format!("ca-{run_idx}.pem"));
+            let server_sock = sock.clone();
+            let server_ca = ca_pem.to_string_lossy().into_owned();
+            let server_task = tokio::spawn(async move {
+                run_headless_server(server_sock, None, Some(server_ca), None, true).await
+            });
+            let mut ready = false;
+            for _ in 0..200 {
+                if sock.exists() && ca_pem.exists() {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(ready, "headless startup #{run_idx} did not export CA");
+            exported_pems.push(std::fs::read_to_string(&ca_pem).unwrap());
+
+            let s_down = sock.clone();
+            let (down_env, _) = tokio::task::spawn_blocking(move || {
+                call_ai_ipc(&s_down, &AiIpcRequest::Shutdown, Duration::from_secs(5))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(down_env.ok);
+            server_task.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            exported_pems[0], exported_pems[1],
+            "restarting mio-cli serve must reuse the same persistent CA instead of generating a new one"
+        );
     }
 
     #[tokio::test]

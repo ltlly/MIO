@@ -12,6 +12,14 @@ impl Runtime {
         Self::start_inner(None, Some((socket_path, false, true)))
     }
 
+    /// Starts a persistent runtime using the selected user preference file and explicit IPC socket.
+    pub fn start_with_preferences_and_ipc(
+        preferences_path: std::path::PathBuf,
+        socket_path: std::path::PathBuf,
+    ) -> Result<(Self, Client)> {
+        Self::start_inner(Some(preferences_path), Some((socket_path, false, true)))
+    }
+
     /// Starts a desktop runtime using the explicitly selected user preference file.
     pub fn start_with_preferences(path: std::path::PathBuf) -> Result<(Self, Client)> {
         let ipc = ai_ipc::env_ipc_socket_path().map(|path| (path, false, true));

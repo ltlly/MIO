@@ -52,6 +52,7 @@ pub(super) const TLS_CLIENT_HELLO_LEAD_BYTE: u8 = 0x16;
 
 pub(super) async fn serve_socks5(
     mut stream: tokio::net::TcpStream,
+    peer_ip: IpAddr,
     state: Arc<State>,
     permit: Arc<tokio::sync::OwnedSemaphorePermit>,
 ) {
@@ -180,25 +181,17 @@ pub(super) async fn serve_socks5(
             initial_prefix = prefix;
         }
 
-        let ca = state.dynamic.borrow().ca.clone();
+        let ca_pool = state.dynamic.borrow().ca_pool.clone();
         let tls_options = state.listener_tls_options();
         let observed_sni = Arc::new(Mutex::new(None::<String>));
-        let config = match tokio::time::timeout(
-            state.config.limits.request_timeout,
-            ca.connect_server_config(&host, &tls_options, observed_sni.clone()),
-        )
-        .await
-        {
-            Ok(Ok(cfg)) => cfg,
-            Ok(Err(error)) => {
-                state.failure(failed_request, &error).await;
-                return;
-            }
-            Err(_) => {
-                state.failure(failed_request, &ProxyError::Timeout).await;
-                return;
-            }
-        };
+        let selected_attempt = Arc::new(Mutex::new(None));
+        let config = ca_pool.connect_server_config(
+            &host,
+            peer_ip,
+            &tls_options,
+            observed_sni.clone(),
+            selected_attempt.clone(),
+        );
 
         let rewound = rama::io::PrefixedIo::new(
             std::io::Cursor::new(initial_prefix),
@@ -244,30 +237,28 @@ pub(super) async fn serve_socks5(
         let failure_host = host.clone();
         let sni_for_err = observed_sni.clone();
         let run = async {
-            let outcome = state
+            let (serve_result, handshake_completed) = state
                 .serve_tls_http_connection(io, config, service, false)
-                .await
-                .or_else(|err| {
-                    if served_any.load(Ordering::Relaxed)
-                        || listener::is_benign_tunnel_disconnect(err.as_ref())
-                    {
-                        Ok(())
-                    } else {
-                        let observed = crate::lock_unpoison(&sni_for_err).clone();
-                        let effective_host = if let Some(ref sni) = observed {
-                            failed_request.url = format!(
-                                "{}:{port}",
-                                crate::route::format_host_for_authority(sni)
-                            );
-                            sni.clone()
-                        } else {
-                            failure_host
-                        };
-                        failure_state.notify_client_tls_failure(effective_host, port);
-                        Err(err)
-                    }
-                })
-                .map_err(ProxyError::network);
+                .await;
+            let observed = crate::lock_unpoison(&sni_for_err).clone();
+            let outcome = listener::finish_tls_handshake_outcome(
+                serve_result,
+                handshake_completed,
+                served_any.load(Ordering::Relaxed),
+                &ca_pool,
+                &selected_attempt,
+                &failure_state,
+                || observed.clone().unwrap_or(failure_host),
+                port,
+            );
+            if outcome.is_err()
+                && let Some(sni) = &observed
+            {
+                failed_request.url = format!(
+                    "{}:{port}",
+                    crate::route::format_host_for_authority(sni)
+                );
+            }
             if let Err(error) = outcome
                 && !matches!(error, ProxyError::Cancelled)
                 && !state.cancel.is_cancelled()

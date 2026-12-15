@@ -21,6 +21,7 @@ impl std::fmt::Debug for ProxyTlsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyTlsConfig")
             .field("ca", &self.ca)
+            .field("fallback_cas_len", &self.fallback_cas.len())
             .field("listener_protocols", &self.listener_protocols)
             .field(
                 "cert_mode_custom",
@@ -192,6 +193,7 @@ impl ProxyConfig {
             },
             tls: ProxyTlsConfig {
                 ca,
+                fallback_cas: Vec::new(),
                 listener_protocols: crate::ListenerTlsProtocols::Default,
                 cert_mode: crate::ListenerCertMode::PerHostCaSigned,
                 force_use_of_tls: false,
@@ -229,6 +231,7 @@ impl ProxyConfig {
     pub(super) fn into_parts(self) -> (StaticProxyConfig, DynamicProxyState, ProxySharedResources) {
         let ProxyTlsConfig {
             ca,
+            fallback_cas,
             listener_protocols,
             cert_mode,
             force_use_of_tls,
@@ -250,7 +253,7 @@ impl ProxyConfig {
             annotation_checker: self.hooks.annotation_checker,
         };
         let dynamic = DynamicProxyState {
-            ca,
+            ca_pool: MitmAuthorityPool::new(ca, fallback_cas),
             intercept: InterceptMode {
                 requests: self.hooks.intercept_requests,
                 responses: self.hooks.intercept_responses,
@@ -555,7 +558,13 @@ impl ProxyHandle {
     }
 
     pub fn set_authority(&self, ca: MitmAuthority) {
-        self.dynamic.send_modify(|state| state.ca = ca);
+        self.dynamic
+            .send_modify(|state| state.ca_pool = state.ca_pool.with_primary(ca));
+    }
+
+    pub fn set_authority_pool(&self, primary: MitmAuthority, fallbacks: Vec<MitmAuthority>) {
+        self.dynamic
+            .send_modify(|state| state.ca_pool = MitmAuthorityPool::new(primary, fallbacks));
     }
 
     /// Starts cancellation synchronously; `stop` still joins all network tasks.

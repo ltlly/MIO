@@ -451,6 +451,7 @@ impl State {
                 self.emit(Event::CaExported { path }).await;
             }
             Command::RegenerateCa => {
+                self.proxy.preferred_ca_preset = None;
                 let ca = if self.preferences.is_isolated() {
                     tokio::task::spawn_blocking(MitmAuthority::generate).await??
                 } else {
@@ -464,34 +465,47 @@ impl State {
                 };
                 let fingerprint = authority::fingerprint_sha256(&ca.certificate_der());
                 self.proxy.ca = Some(ca.clone());
+                let (primary, fallbacks) = self.build_authority_pool_from_local(ca).await?;
                 for proxy in self.proxy.handles() {
-                    proxy.set_authority(ca.clone());
+                    proxy.set_authority_pool(primary.clone(), fallbacks.clone());
                 }
                 self.emit(Event::CaRegenerated { fingerprint }).await;
             }
             Command::ImportCa { cert_pem, key_pem } => {
-                let ca = if self.preferences.is_isolated() {
-                    tokio::task::spawn_blocking(move || {
-                        MitmAuthority::from_pem_pair(&cert_pem, &key_pem)
-                    })
-                    .await??
+                let parsed = tokio::task::spawn_blocking(move || {
+                    MitmAuthority::from_pem_pair(&cert_pem, &key_pem)
+                })
+                .await??;
+                let fingerprint = authority::fingerprint_sha256(&parsed.certificate_der());
+                if let Some(preset) = crate::ca_preset::ca_preset_by_fingerprint(&fingerprint) {
+                    // Never overwrite the persistent local CA on disk with a built-in preset;
+                    // promote the preset in memory while retaining local + other CAs for auto-selection.
+                    let local_ca = self.local_authority().await?;
+                    self.proxy.preferred_ca_preset = Some(preset);
+                    let (primary, fallbacks) =
+                        self.build_authority_pool_from_local(local_ca).await?;
+                    for proxy in self.proxy.handles() {
+                        proxy.set_authority_pool(primary.clone(), fallbacks.clone());
+                    }
+                    self.emit(Event::CaRegenerated { fingerprint }).await;
                 } else {
-                    let identity_dir = self.identity_dir()?;
-                    let (ca, stamp) = tokio::task::spawn_blocking(move || {
-                        let ca = MitmAuthority::from_pem_pair(&cert_pem, &key_pem)?;
-                        let stamp = authority::save_authority_with_stamp_at(&identity_dir, &ca)?;
-                        Ok::<_, anyhow::Error>((ca, stamp))
-                    })
-                    .await??;
-                    self.proxy.ca_stamp = Some(stamp);
-                    ca
-                };
-                let fingerprint = authority::fingerprint_sha256(&ca.certificate_der());
-                self.proxy.ca = Some(ca.clone());
-                for proxy in self.proxy.handles() {
-                    proxy.set_authority(ca.clone());
+                    self.proxy.preferred_ca_preset = None;
+                    if !self.preferences.is_isolated() {
+                        let identity_dir = self.identity_dir()?;
+                        let to_save = parsed.clone();
+                        let stamp = tokio::task::spawn_blocking(move || {
+                            authority::save_authority_with_stamp_at(&identity_dir, &to_save)
+                        })
+                        .await??;
+                        self.proxy.ca_stamp = Some(stamp);
+                    }
+                    self.proxy.ca = Some(parsed.clone());
+                    let (primary, fallbacks) = self.build_authority_pool_from_local(parsed).await?;
+                    for proxy in self.proxy.handles() {
+                        proxy.set_authority_pool(primary.clone(), fallbacks.clone());
+                    }
+                    self.emit(Event::CaRegenerated { fingerprint }).await;
                 }
-                self.emit(Event::CaRegenerated { fingerprint }).await;
             }
             Command::CheckForUpdates { manual } => {
                 let fallback_route = match self.updater_fallback_route() {

@@ -613,6 +613,9 @@ async fn ai_ipc_ca_presets_and_use_apply_preset_and_reject_invalid_ids() {
     assert!(presets.iter().any(|p| p.id == "emudhra-emsign-dv-g3b"));
     assert!(presets.iter().any(|p| p.id == "emudhra-aaa-dv-g3b"));
 
+    let local_before = state.authority().await.unwrap().certificate_der();
+    let local_fp = authority::fingerprint_sha256(&local_before);
+
     let expected = crate::ca_preset("emudhra-aaa-dv-g3b").unwrap();
     let use_env = state
         .handle_ai_ipc(AiIpcRequest::CaPresetUse {
@@ -638,6 +641,32 @@ async fn ai_ipc_ca_presets_and_use_apply_preset_and_reject_invalid_ids() {
         authority::fingerprint_sha256(&authority.certificate_der()),
         expected.fingerprint_sha256
     );
+    // Persistent local CA on disk must never be overwritten by selecting a built-in preset.
+    let on_disk = authority::load_if_changed_at(&state.identity_dir().unwrap(), None)
+        .unwrap()
+        .unwrap()
+        .0
+        .certificate_der();
+    assert_eq!(on_disk, local_before);
+
+    // Switching back to `auto` restores the original local CA without regenerating a new one.
+    let auto_env = state
+        .handle_ai_ipc(AiIpcRequest::CaPresetUse {
+            preset_id: "auto".into(),
+        })
+        .await;
+    assert!(auto_env.ok, "CaPresetUse auto failed: {:?}", auto_env.error);
+    let Some(AiIpcPayload::CaPresetApplied {
+        preset_id: auto_id,
+        ca_fingerprint: auto_fp,
+        ..
+    }) = auto_env.payload
+    else {
+        panic!("expected CaPresetApplied payload for auto");
+    };
+    assert_eq!(auto_id, "auto");
+    assert_eq!(auto_fp, local_fp);
+    assert_eq!(state.authority().await.unwrap().certificate_der(), local_before);
 
     let blank_env = state
         .handle_ai_ipc(AiIpcRequest::CaPresetUse {

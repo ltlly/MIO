@@ -35,6 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
+#[path = "http_pipeline/auto_ca.rs"]
+mod auto_ca;
 #[path = "http_pipeline/client.rs"]
 mod client;
 #[path = "http_pipeline/filter.rs"]
