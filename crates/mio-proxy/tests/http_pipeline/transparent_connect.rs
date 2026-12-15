@@ -538,3 +538,201 @@ async fn fragmented_client_hello_over_ip_connect_still_matches_ssl_passthrough_b
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn ip_connect_and_socks5_with_unresolvable_sni_preserve_dial_ip_and_upstream_sni() {
+    let sni_host = "pinned-unresolvable.example.invalid";
+    let mut origin_ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    origin_ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    origin_ca.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let origin_ca_key = KeyPair::generate().unwrap();
+    let origin_ca_der = origin_ca.self_signed(&origin_ca_key).unwrap().der().to_vec();
+    let issuer = Issuer::new(origin_ca, origin_ca_key);
+    let leaf_params = CertificateParams::new(vec![sni_host.to_string()]).unwrap();
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    let mut server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![leaf.der().clone()],
+        PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
+    )
+    .unwrap();
+    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+    let origin_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    let (sni_tx, mut sni_rx) = mpsc::channel::<Option<String>>(8);
+    let origin_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (tcp, _) = origin_listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let seen_sni = tls.get_ref().1.server_name().map(str::to_owned);
+            sni_tx.send(seen_sni).await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let n = tls.read(&mut req_buf).await.unwrap();
+            assert!(n > 0);
+            tls.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ndial-ip-ok",
+            )
+            .await
+            .unwrap();
+            let _ = tls.shutdown().await;
+        }
+    });
+
+    // Notice: NO hostname_overrides configured at all; proxy MUST dial the original IP 127.0.0.1!
+    let ca = MitmAuthority::generate().unwrap();
+    let ca_der = ca.certificate_der().to_vec();
+    let mut config = ProxyConfig::new(ca.clone());
+    config.tls.upstream.trust = UpstreamTls::CustomRoots {
+        certificates_der: vec![origin_ca_der.clone()],
+        include_system: false,
+    };
+    config.limits.request_timeout = DEADLINE;
+    let (events_tx, mut events_rx) = mpsc::channel(32);
+    let mut proxy = mio_proxy::start(
+        config,
+        ProjectKey {
+            id: Uuid::new_v4(),
+            generation: 1,
+        },
+        events_tx,
+    )
+    .await
+    .unwrap();
+
+    let ip_authority = format!("127.0.0.1:{origin_port}");
+
+    // 1. HTTP CONNECT 127.0.0.1:<port> with unresolvable SNI -> MITM succeeds via original IP.
+    let tunnel = connect_http10_tunnel(proxy.address(), &ip_authority).await;
+    let mut tls = tokio::time::timeout(
+        DEADLINE,
+        tls_connector(ca_der.clone(), false)
+            .connect(ServerName::try_from(sni_host).unwrap(), tunnel),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tls.write_all(
+        format!("GET /via-connect HTTP/1.1\r\nHost: {sni_host}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(DEADLINE, tls.read_to_end(&mut resp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        resp.starts_with(b"HTTP/1.1 200") && resp.ends_with(b"dial-ip-ok"),
+        "unexpected CONNECT response: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    assert_eq!(sni_rx.recv().await.unwrap().as_deref(), Some(sni_host));
+    let rec1 = next_complete_flow(&mut events_rx).await;
+    assert_eq!(rec1.request.url, format!("https://{sni_host}:{origin_port}/via-connect"));
+
+    // 2. SOCKS5 IPv4 127.0.0.1:<port> with unresolvable SNI -> MITM succeeds via original IP.
+    let s5 = socks5_connect_ipv4(proxy.address(), Ipv4Addr::LOCALHOST, origin_port).await;
+    let mut tls2 = tokio::time::timeout(
+        DEADLINE,
+        tls_connector(ca_der, false).connect(ServerName::try_from(sni_host).unwrap(), s5),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tls2.write_all(
+        format!("GET /via-socks5 HTTP/1.1\r\nHost: {sni_host}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut resp2 = Vec::new();
+    tokio::time::timeout(DEADLINE, tls2.read_to_end(&mut resp2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        resp2.starts_with(b"HTTP/1.1 200") && resp2.ends_with(b"dial-ip-ok"),
+        "unexpected SOCKS5 response: {}",
+        String::from_utf8_lossy(&resp2)
+    );
+    assert_eq!(sni_rx.recv().await.unwrap().as_deref(), Some(sni_host));
+    let rec2 = next_complete_flow(&mut events_rx).await;
+    assert_eq!(rec2.request.url, format!("https://{sni_host}:{origin_port}/via-socks5"));
+
+    proxy.stop().await.unwrap();
+
+    // 3. SSL passthrough over CONNECT 127.0.0.1:<port> + unresolvable SNI (no hostname_overrides).
+    let mut pt_config = ProxyConfig::new(ca);
+    pt_config.limits.request_timeout = DEADLINE;
+    pt_config.hooks.ssl_pass_through = Some(Arc::new(move |host, port| {
+        host.eq_ignore_ascii_case(sni_host) && port == origin_port
+    }));
+    let (pt_events_tx, mut pt_events_rx) = mpsc::channel(16);
+    let mut pt_proxy = mio_proxy::start(
+        pt_config,
+        ProjectKey {
+            id: Uuid::new_v4(),
+            generation: 1,
+        },
+        pt_events_tx,
+    )
+    .await
+    .unwrap();
+
+    let pt_client_cfg = {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(origin_ca_der))
+            .unwrap();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        tokio_rustls::TlsConnector::from(Arc::new(cfg))
+    };
+    let pt_tunnel = connect_http10_tunnel(pt_proxy.address(), &ip_authority).await;
+    let mut pt_tls = tokio::time::timeout(
+        DEADLINE,
+        pt_client_cfg.connect(ServerName::try_from(sni_host).unwrap(), pt_tunnel),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    pt_tls
+        .write_all(
+            format!("GET /via-pt HTTP/1.1\r\nHost: {sni_host}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut resp3 = Vec::new();
+    tokio::time::timeout(DEADLINE, pt_tls.read_to_end(&mut resp3))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(resp3.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(sni_rx.recv().await.unwrap().as_deref(), Some(sni_host));
+    assert!(pt_events_rx.try_recv().is_err());
+
+    pt_proxy.stop().await.unwrap();
+    tokio::time::timeout(DEADLINE, origin_task)
+        .await
+        .unwrap()
+        .unwrap();
+}

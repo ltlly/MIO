@@ -213,15 +213,17 @@ pub(in crate::store::intruder) fn result_select() -> String {
 }
 
 pub(in crate::store::intruder) fn result_size(row: &Row<'_>) -> Result<usize> {
-    let flow_type: String = row.get(1)?;
-    let error_type: String = row.get(3)?;
+    let flow_type = row.get_ref(1)?.as_str()?;
+    let error_type = row.get_ref(3)?.as_str()?;
     if flow_type == "null" && error_type == "text" {
         let length: usize = row.get(4)?;
         ensure!(length <= MAX_ERROR_BYTES, "Intruder 拒绝原因超过读取限额");
         Ok(length)
     } else {
         ensure!(
-            flow_type == "text" && error_type == "null" && row.get::<_, String>(8)? == "blob",
+            flow_type == "text"
+                && error_type == "null"
+                && row.get_ref(8)?.as_str().ok() == Some("blob"),
             "Intruder 结果类型或关联流量无效"
         );
         let length: usize = row.get(9)?;
@@ -230,36 +232,65 @@ pub(in crate::store::intruder) fn result_size(row: &Row<'_>) -> Result<usize> {
     }
 }
 
-pub(in crate::store::intruder) fn decode_result(row: &Row<'_>) -> Result<IntruderResultSummary> {
+fn decode_result_inner(row: &Row<'_>, strict: bool) -> Result<IntruderResultSummary> {
     result_size(row)?;
     let ordinal: u64 = row.get(0)?;
     ensure!(ordinal < MAX_REQUESTS, "Intruder 结果序号无效");
-    let outcome = if row.get::<_, String>(1)? == "null" {
+    let outcome = if row.get_ref(1)?.as_str()? == "null" {
         IntruderResultOutcome::Rejected(
             row.get::<_, Option<String>>(5)?
                 .context("Intruder 拒绝原因类型或长度无效")?,
         )
     } else {
-        let flow = Uuid::parse_str(
-            &row.get::<_, Option<String>>(2)?
-                .context("Intruder flow ID 无效")?,
-        )?;
-        let summary: FlowSummary = serde_json::from_slice(
-            row.get_ref(10)?
-                .as_blob()
-                .context("Intruder 结果摘要类型或长度无效")?,
-        )?;
+        let flow_str = row
+            .get_ref(2)?
+            .as_str_or_null()?
+            .context("Intruder flow ID 无效")?;
+        let flow = Uuid::parse_str(flow_str)?;
+        let summary_blob = row
+            .get_ref(10)?
+            .as_blob()
+            .context("Intruder 结果摘要类型或长度无效")?;
+        let summary: FlowSummary = if strict {
+            retention::strict_json(summary_blob)?
+        } else {
+            serde_json::from_slice(summary_blob)?
+        };
         validate_summary(&summary)?;
         ensure!(
             summary.id == flow
                 && summary.revision == row.get::<_, u64>(6)?
-                && row.get::<_, Option<String>>(7)?.as_deref()
+                && row.get_ref(7)?.as_str_or_null()?
                     == Some(super::super::flows::state_code(&summary.state)),
             "Intruder flow 摘要与索引不一致"
         );
         IntruderResultOutcome::Flow(summary)
     };
     Ok(IntruderResultSummary { ordinal, outcome })
+}
+
+pub(in crate::store::intruder) fn decode_result(row: &Row<'_>) -> Result<IntruderResultSummary> {
+    decode_result_inner(row, false)
+}
+
+pub(in crate::store::intruder) fn decode_result_strict(
+    row: &Row<'_>,
+) -> Result<IntruderResultSummary> {
+    decode_result_inner(row, true)
+}
+
+pub(in crate::store::intruder) fn read_result_with_stmt(
+    statement: &mut rusqlite::Statement<'_>,
+    run_id: &str,
+    ordinal: u64,
+) -> Result<Option<IntruderResultSummary>> {
+    let mut rows = statement.query(params![run_id, ordinal])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let result = decode_result(row)?;
+    ensure!(rows.next()?.is_none(), "Intruder 结果序号重复");
+    Ok(Some(result))
 }
 
 pub(in crate::store::intruder) fn read_result(
@@ -271,13 +302,7 @@ pub(in crate::store::intruder) fn read_result(
         "{} WHERE r.run=?1 AND r.ordinal=?2",
         result_select()
     ))?;
-    let mut rows = query.query(params![id.to_string(), ordinal])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let result = decode_result(row)?;
-    ensure!(rows.next()?.is_none(), "Intruder 结果序号重复");
-    Ok(Some(result))
+    read_result_with_stmt(&mut query, &id.to_string(), ordinal)
 }
 
 pub(in crate::store::intruder) fn write_result_notes(

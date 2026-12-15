@@ -287,6 +287,7 @@ impl State {
         response_stage: bool,
         response_head_only: bool,
         capture_metrics: &CapturedFlowMetrics,
+        tunnel_dial_override: Option<&(String, IpAddr)>,
         request_was_intercepted: bool,
         request_was_modified: bool,
     ) -> Result<bool, ProxyError> {
@@ -298,8 +299,11 @@ impl State {
             .annotation_checker
             .as_ref()
             .is_some_and(|checker| checker(record.summary.id));
-        let local_ip =
-            self.resolve_intercept_target_ip_local(&record.request.url, capture_metrics);
+        let local_ip = self.resolve_intercept_target_ip_local(
+            &record.request.url,
+            capture_metrics,
+            tunnel_dial_override,
+        );
         let run_filter = |target_ip: Option<&str>| -> Result<InterceptFilterOutcome, ProxyError> {
             let deadline = Instant::now()
                 .checked_add(self.config.limits.request_timeout)
@@ -408,6 +412,29 @@ impl State {
         request_was_intercepted: bool,
         request_was_modified: bool,
     ) -> Result<(bool, bool), ProxyError> {
+        self.intercept_with_dial_override(
+            record,
+            response_stage,
+            response_stream,
+            capture_metrics,
+            None,
+            request_was_intercepted,
+            request_was_modified,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn intercept_with_dial_override(
+        &self,
+        record: &mut FlowRecord,
+        response_stage: bool,
+        response_stream: Option<&StreamedResponse>,
+        capture_metrics: &CapturedFlowMetrics,
+        tunnel_dial_override: Option<&(String, IpAddr)>,
+        request_was_intercepted: bool,
+        request_was_modified: bool,
+    ) -> Result<(bool, bool), ProxyError> {
         if self.cancel.is_cancelled() {
             return Err(ProxyError::Cancelled);
         }
@@ -479,6 +506,7 @@ impl State {
                 response_stage,
                 response_head_only,
                 capture_metrics,
+                tunnel_dial_override,
                 request_was_intercepted,
                 request_was_modified,
             )
@@ -559,6 +587,7 @@ impl State {
         &self,
         url: &str,
         capture_metrics: &CapturedFlowMetrics,
+        tunnel_dial_override: Option<&(String, IpAddr)>,
     ) -> LocalTargetIp {
         if let Some(ip) = capture_metrics.remote_ip {
             return LocalTargetIp::Resolved(Some(ip.to_string()));
@@ -581,6 +610,11 @@ impl State {
             &self.config.network.hostname_overrides,
             host,
         ) {
+            return LocalTargetIp::Resolved(Some(ip.to_string()));
+        }
+        if let Some((sni_host, ip)) = tunnel_dial_override
+            && crate::route::normalize_host(host).eq_ignore_ascii_case(sni_host)
+        {
             return LocalTargetIp::Resolved(Some(ip.to_string()));
         }
         if let Some(cached) = lookup_cached_dns_ip(&host.to_ascii_lowercase()) {

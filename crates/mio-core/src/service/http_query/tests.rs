@@ -511,3 +511,153 @@ async fn live_history_index_applies_incremental_deltas_and_survives_non_proxy_wr
     assert_eq!(page3.total, 1);
     assert_eq!(page3.rows[0].id(), HistoryEntryId::Live(flow2.summary.id));
 }
+
+#[tokio::test]
+async fn live_history_index_caches_metadata_sort_columns_and_patches_incrementally() {
+    let (events, _receiver) = mpsc::channel(8);
+    let mut state = State::new(events, CancellationToken::new()).unwrap();
+
+    let mut flow_b = super::super::tests::completed_flow();
+    flow_b.summary.id = Uuid::from_u128(1);
+    flow_b.summary.source = TrafficSource::Proxy;
+    flow_b.summary.url = "http://127.0.0.1:9001/fixture/b".into();
+    flow_b.request.url = flow_b.summary.url.clone();
+    flow_b.request.body.clear();
+    flow_b.summary.request_bytes = 0;
+    flow_b.response.as_mut().unwrap().headers.push(Header {
+        name: "Content-Type".into(),
+        value: b"text/html".to_vec(),
+    });
+    flow_b.response.as_mut().unwrap().body =
+        b"<!DOCTYPE html><html><head><title>Bravo</title></head><body></body></html>".to_vec();
+    flow_b.summary.response_bytes = flow_b.response.as_ref().unwrap().body.len() as u64;
+    state.store.put(&flow_b).unwrap();
+
+    let mut flow_a = super::super::tests::completed_flow();
+    flow_a.summary.id = Uuid::from_u128(2);
+    flow_a.summary.source = TrafficSource::Proxy;
+    flow_a.summary.url = "http://127.0.0.1:9001/fixture/a?k=1".into();
+    flow_a.request.url = flow_a.summary.url.clone();
+    flow_a.response.as_mut().unwrap().headers.push(Header {
+        name: "Content-Type".into(),
+        value: b"text/html".to_vec(),
+    });
+    flow_a.response.as_mut().unwrap().body =
+        b"<!DOCTYPE html><html><head><title>Alpha</title></head><body></body></html>".to_vec();
+    flow_a.summary.response_bytes = flow_a.response.as_ref().unwrap().body.len() as u64;
+    state.store.put(&flow_a).unwrap();
+
+    // Sort by Title ASC -> builds cached LiveHistoryIndex with sort_meta_loaded = true.
+    let mut q = query(state.project, 1);
+    q.sort = HttpHistorySort {
+        column: HttpHistorySortColumn::Title,
+        ascending: true,
+    };
+    state
+        .command(Command::QueryHttpHistory { query: q.clone() })
+        .await
+        .unwrap();
+    complete_next(&mut state).await;
+    let Some(Event::HttpHistoryPage {
+        result: Ok(page1), ..
+    }) = state.queries.http.history.result.take()
+    else {
+        panic!("expected title-sorted page");
+    };
+    assert_eq!(
+        page1.rows.iter().map(|r| r.id()).collect::<Vec<_>>(),
+        vec![
+            HistoryEntryId::Live(flow_a.summary.id),
+            HistoryEntryId::Live(flow_b.summary.id),
+        ]
+    );
+    let idx_ptr_before = Arc::as_ptr(
+        &state
+            .queries
+            .http
+            .cached_live_index
+            .as_ref()
+            .expect("cached index after Title sort")
+            .1,
+    );
+
+    // Switching to another metadata sort column (Params DESC) reuses the exact same cached index!
+    q.query_revision = 2;
+    q.sort = HttpHistorySort {
+        column: HttpHistorySortColumn::Params,
+        ascending: false,
+    };
+    state
+        .command(Command::QueryHttpHistory { query: q.clone() })
+        .await
+        .unwrap();
+    complete_next(&mut state).await;
+    let Some(Event::HttpHistoryPage {
+        result: Ok(page2), ..
+    }) = state.queries.http.history.result.take()
+    else {
+        panic!("expected params-sorted page");
+    };
+    assert_eq!(
+        page2.rows.iter().map(|r| r.id()).collect::<Vec<_>>(),
+        vec![
+            HistoryEntryId::Live(flow_a.summary.id),
+            HistoryEntryId::Live(flow_b.summary.id),
+        ]
+    );
+    let idx_ptr_after = Arc::as_ptr(
+        &state
+            .queries
+            .http
+            .cached_live_index
+            .as_ref()
+            .expect("cached index still present")
+            .1,
+    );
+    assert_eq!(
+        idx_ptr_before, idx_ptr_after,
+        "switching between metadata sort columns must reuse cached LiveHistoryIndex"
+    );
+
+    // Add a new flow ("AAA") and sort by Title ASC -> incrementally patched with CompactSortMeta!
+    let mut flow_aaa = super::super::tests::completed_flow();
+    flow_aaa.summary.id = Uuid::from_u128(3);
+    flow_aaa.summary.source = TrafficSource::Proxy;
+    flow_aaa.summary.url = "http://127.0.0.1:9001/fixture/aaa".into();
+    flow_aaa.request.url = flow_aaa.summary.url.clone();
+    flow_aaa.request.body.clear();
+    flow_aaa.summary.request_bytes = 0;
+    flow_aaa.response.as_mut().unwrap().headers.push(Header {
+        name: "Content-Type".into(),
+        value: b"text/html".to_vec(),
+    });
+    flow_aaa.response.as_mut().unwrap().body =
+        b"<!DOCTYPE html><html><head><title>AAA</title></head><body></body></html>".to_vec();
+    flow_aaa.summary.response_bytes = flow_aaa.response.as_ref().unwrap().body.len() as u64;
+    state.store.put(&flow_aaa).unwrap();
+
+    q.query_revision = 3;
+    q.sort = HttpHistorySort {
+        column: HttpHistorySortColumn::Title,
+        ascending: true,
+    };
+    state
+        .command(Command::QueryHttpHistory { query: q })
+        .await
+        .unwrap();
+    complete_next(&mut state).await;
+    let Some(Event::HttpHistoryPage {
+        result: Ok(page3), ..
+    }) = state.queries.http.history.result.take()
+    else {
+        panic!("expected incrementally patched title-sorted page");
+    };
+    assert_eq!(
+        page3.rows.iter().map(|r| r.id()).collect::<Vec<_>>(),
+        vec![
+            HistoryEntryId::Live(flow_aaa.summary.id),
+            HistoryEntryId::Live(flow_a.summary.id),
+            HistoryEntryId::Live(flow_b.summary.id),
+        ]
+    );
+}

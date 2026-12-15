@@ -144,6 +144,86 @@ impl ProjectStore {
         Ok(())
     }
 
+    pub(crate) fn backup_source(&self) -> ProjectBackupSource {
+        ProjectBackupSource {
+            id: self.id,
+            source_path: self.actual_path(),
+            temp_root: self.temporary.as_ref().map(|dir| dir.path().to_path_buf()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_save_inputs(
+        &self,
+        edits: ProjectEdits<'_>,
+        records: &[CapturedFlow],
+        intruder_mutations: &[IntruderMutation],
+    ) -> Result<()> {
+        let (workspace, notes, http_notes, highlights) = edits;
+        websocket_notes::validate_changes(notes)?;
+        ext_archive::http_notes::validate_changes(http_notes)?;
+        ext_archive::http_highlights::validate_changes(highlights)?;
+        for capture in records {
+            self.intruder()
+                .reject_session_flow_write(capture.record.summary.id)?;
+        }
+        for mutation in intruder_mutations {
+            if let IntruderMutation::Result {
+                result: Ok(record), ..
+            } = mutation
+            {
+                self.intruder()
+                    .reject_session_flow_write(record.summary.id)?;
+            }
+        }
+        if let Some(workspace) = workspace {
+            self.intruder().validate_session_workspace(workspace)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_as_detached(
+        source: &ProjectBackupSource,
+        destination: &Path,
+        edits: ProjectEdits<'_>,
+        records: &[CapturedFlow],
+        websocket_records: &[CapturedWebSocket],
+        intruder_mutations: &[IntruderMutation],
+        pending_provenance: &[(FlowId, crate::FlowProvenance)],
+        cancel: &CancellationToken,
+    ) -> Result<(Self, NotesSaveReceipt)> {
+        ensure!(!cancel.is_cancelled(), "项目保存已取消");
+        Self::stage_backup_and_publish_from_source(
+            source,
+            destination,
+            cancel,
+            "项目保存已取消",
+            "项目快照未完成",
+            &format!("快照已保存在 {}，但无法切换到新项目", destination.display()),
+            |staged| {
+                staged.apply_pending_with_notes_and_provenance(
+                    edits,
+                    records,
+                    websocket_records,
+                    intruder_mutations,
+                    pending_provenance,
+                    cancel,
+                )
+            },
+        )
+    }
+
+    pub(crate) fn finish_detached_save_as(
+        &mut self,
+        reopened: Self,
+        receipts: NotesSaveReceipt,
+    ) -> Result<ProjectSaveReceipt> {
+        self.adopt_snapshot(reopened)?;
+        let path = self.path.clone().context("临时项目需要选择保存路径")?;
+        Ok((path, self.total_bytes()?, receipts))
+    }
+
     pub fn save_with(
         &mut self,
         destination: Option<&Path>,
@@ -196,26 +276,7 @@ impl ProjectStore {
         cancel: &CancellationToken,
     ) -> Result<ProjectSaveReceipt> {
         ensure!(!cancel.is_cancelled(), "项目保存已取消");
-        let (workspace, notes, http_notes, highlights) = edits;
-        websocket_notes::validate_changes(notes)?;
-        ext_archive::http_notes::validate_changes(http_notes)?;
-        ext_archive::http_highlights::validate_changes(highlights)?;
-        for capture in records {
-            self.intruder()
-                .reject_session_flow_write(capture.record.summary.id)?;
-        }
-        for mutation in intruder_mutations {
-            if let IntruderMutation::Result {
-                result: Ok(record), ..
-            } = mutation
-            {
-                self.intruder()
-                    .reject_session_flow_write(record.summary.id)?;
-            }
-        }
-        if let Some(workspace) = workspace {
-            self.intruder().validate_session_workspace(workspace)?;
-        }
+        self.validate_save_inputs(edits, records, intruder_mutations)?;
         let receipts = if let Some(destination) =
             destination.filter(|p| self.path.as_deref() != Some(p))
         {
@@ -270,12 +331,81 @@ impl ProjectStore {
         open_err_msg: &str,
         mutate: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<(Self, T)> {
+        let temp_root = self.temporary.as_ref().map(|dir| dir.path());
+        Self::stage_backup_and_publish_from_conn(
+            &self.connection,
+            self.id,
+            temp_root,
+            destination,
+            cancel,
+            cancel_msg,
+            backup_err_msg,
+            open_err_msg,
+            mutate,
+        )
+    }
+
+    pub(super) fn stage_backup_and_publish_from_source<T>(
+        source: &ProjectBackupSource,
+        destination: &Path,
+        cancel: &CancellationToken,
+        cancel_msg: &str,
+        backup_err_msg: &str,
+        open_err_msg: &str,
+        mutate: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        ensure!(!cancel.is_cancelled(), "{cancel_msg}");
+        let open_src = |flags: OpenFlags| -> Result<Connection> {
+            let conn = Connection::open_with_flags(&source.source_path, flags)
+                .context("不能打开源项目文件用于快照备份")?;
+            conn.busy_timeout(super::lifecycle::STORE_BUSY_TIMEOUT)?;
+            let interrupt = cancel.clone();
+            conn.progress_handler(1000, Some(move || interrupt.is_cancelled()));
+            conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+            let _: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
+            Ok(conn)
+        };
+        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let ro_conn = match open_src(ro_flags) {
+            Ok(conn) => conn,
+            Err(_) if super::lifecycle::sqlite_sidecar_path(&source.source_path, "-wal").exists() => {
+                open_src(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?
+            }
+            Err(err) => return Err(err),
+        };
+        Self::stage_backup_and_publish_from_conn(
+            &ro_conn,
+            source.id,
+            source.temp_root.as_deref(),
+            destination,
+            cancel,
+            cancel_msg,
+            backup_err_msg,
+            open_err_msg,
+            mutate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_backup_and_publish_from_conn<T>(
+        source_conn: &Connection,
+        project_id: Uuid,
+        temp_root: Option<&Path>,
+        destination: &Path,
+        cancel: &CancellationToken,
+        cancel_msg: &str,
+        backup_err_msg: &str,
+        open_err_msg: &str,
+        mutate: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(Self, T)> {
         ensure!(
             !crate::is_external_archive_file(destination),
             "不能覆盖外部归档项目文件"
         );
         check_new_project_path(destination)?;
-        self.check_path_outside_temporary(destination)?;
+        if let Some(owned) = temp_root {
+            check_outside_owned_directory(destination, owned)?;
+        }
         let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -283,7 +413,7 @@ impl ProjectStore {
         let temporary = NamedTempFile::new_in(parent)?;
         let mut snapshot = Connection::open(temporary.path())?;
         {
-            let backup = rusqlite::backup::Backup::new(&self.connection, &mut snapshot)?;
+            let backup = rusqlite::backup::Backup::new(source_conn, &mut snapshot)?;
             loop {
                 ensure!(!cancel.is_cancelled(), "{cancel_msg}");
                 let step = backup.step(64)?;
@@ -301,7 +431,7 @@ impl ProjectStore {
         let mut staged = Self {
             cache: Mutex::new(StoreCache::default()),
             connection: snapshot,
-            id: self.id,
+            id: project_id,
             path: Some(temporary.path().to_owned()),
             temporary: None,
             intruder_sessions: intruder::IntruderSessions::default(),
@@ -313,7 +443,9 @@ impl ProjectStore {
         staged.connection.close().map_err(|(_, err)| err)?;
         temporary.as_file().sync_all()?;
         check_new_project_path(destination)?;
-        self.check_path_outside_temporary(destination)?;
+        if let Some(owned) = temp_root {
+            check_outside_owned_directory(destination, owned)?;
+        }
         // A successful publish wins cancellation arriving after this check.
         ensure!(!cancel.is_cancelled(), "{cancel_msg}");
         temporary
@@ -328,7 +460,8 @@ impl ProjectStore {
                     destination.display()
                 )
             })?;
-        let reopened = Self::open(destination).with_context(|| open_err_msg.to_owned())?;
+        let reopened =
+            Self::open(destination).with_context(|| open_err_msg.to_owned())?;
         Ok((reopened, output))
     }
 

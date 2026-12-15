@@ -792,3 +792,148 @@ fn v1_migration_preserves_extra_columns_custom_indexes_and_backfills_denorm() {
     assert!(idx_exists);
     reopened.close().unwrap();
 }
+
+#[test]
+fn open_with_cancel_aborts_v1_migration_without_modifying_source_or_leaking_temp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancel-v1.mio");
+    let mut store = ProjectStore::create(Some(&path)).unwrap();
+    let flow = make_flow(
+        Uuid::new_v4(),
+        102,
+        make_req("https://example.invalid/cancel-v1", Vec::new(), None),
+        Some(make_resp(200, b"cancel-body".to_vec(), Some("text/plain"))),
+    );
+    store.flows_mut().put(&flow).unwrap();
+    store.checkpoint().unwrap();
+    store
+        .connection
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF;
+             CREATE TABLE messages_v1 (flow TEXT NOT NULL REFERENCES flows(id) ON DELETE CASCADE, side INTEGER NOT NULL, head BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY(flow, side)) WITHOUT ROWID;
+             INSERT INTO messages_v1(flow, side, head, body) SELECT flow, side, head, body FROM messages;
+             DROP TABLE messages;
+             ALTER TABLE messages_v1 RENAME TO messages;
+             PRAGMA user_version = {LEGACY_SCHEMA};
+             PRAGMA foreign_keys=ON;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA journal_mode=DELETE;"
+        ))
+        .unwrap();
+    store.close().unwrap();
+
+    let before_bytes = fs::read(&path).unwrap();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let err = ProjectStore::open_with_cancel(&path, &cancelled)
+        .err()
+        .expect("pre-cancelled open_with_cancel must fail");
+    assert!(
+        err.to_string().contains("取消"),
+        "unexpected cancel error: {err:#}"
+    );
+    // Original v1 file must remain byte-for-byte untouched and no temp files left behind.
+    assert_eq!(fs::read(&path).unwrap(), before_bytes);
+    let entries: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("cancel-v1.mio")]);
+
+    // Opening normally afterwards still migrates cleanly and clears open progress handler.
+    let active_cancel = tokio_util::sync::CancellationToken::new();
+    let reopened = ProjectStore::open_with_cancel(&path, &active_cancel).unwrap();
+    active_cancel.cancel();
+    // Cancelling the one-shot open token must not break queries on the opened store.
+    assert_eq!(reopened.flows().read(flow.summary.id).unwrap(), flow);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn save_as_detached_and_slim_save_as_detached_roundtrip_and_respect_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("src.mio");
+    let save_as_path = dir.path().join("saved-as.mio");
+    let slim_path = dir.path().join("slim.mio");
+    let cancel_path = dir.path().join("cancelled.mio");
+
+    let mut store = ProjectStore::create(Some(&src_path)).unwrap();
+    let flow = make_flow(
+        Uuid::new_v4(),
+        103,
+        make_req("https://example.invalid/detached", Vec::new(), None),
+        Some(make_resp(200, b"payload-detached".to_vec(), Some("text/plain"))),
+    );
+    store.flows_mut().put(&flow).unwrap();
+
+    let source = store.backup_source();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    assert!(
+        ProjectStore::save_as_detached(
+            &source,
+            &cancel_path,
+            (None, &[], &[], &[]),
+            &[],
+            &[],
+            &[],
+            &[],
+            &cancelled,
+        )
+        .is_err()
+    );
+    assert!(!cancel_path.exists());
+
+    let ok_cancel = tokio_util::sync::CancellationToken::new();
+    let (reopened, receipts) = ProjectStore::save_as_detached(
+        &source,
+        &save_as_path,
+        (None, &[], &[], &[]),
+        &[],
+        &[],
+        &[],
+        &[],
+        &ok_cancel,
+    )
+    .unwrap();
+    let (adopted_path, _, _) = store.finish_detached_save_as(reopened, receipts).unwrap();
+    assert_eq!(adopted_path, save_as_path);
+    assert_eq!(store.flows().read(flow.summary.id).unwrap(), flow);
+
+    let (slim_source, old_bytes) = store
+        .prepare_slim_save_as(&slim_path, &[], &[], &ok_cancel)
+        .unwrap();
+    assert!(
+        ProjectStore::slim_save_as_detached(
+            &slim_source,
+            old_bytes,
+            &cancel_path,
+            &crate::SlimSaveOptions::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &cancelled,
+        )
+        .is_err()
+    );
+    assert!(!cancel_path.exists());
+
+    let report = ProjectStore::slim_save_as_detached(
+        &slim_source,
+        old_bytes,
+        &slim_path,
+        &crate::SlimSaveOptions::default(),
+        &[],
+        &[],
+        &[],
+        &[],
+        &ok_cancel,
+    )
+    .unwrap();
+    assert!(report.new_bytes > 0);
+    let slim_reopened = ProjectStore::open(&slim_path).unwrap();
+    assert_eq!(slim_reopened.flows().read(flow.summary.id).unwrap(), flow);
+    slim_reopened.close().unwrap();
+    store.close().unwrap();
+}

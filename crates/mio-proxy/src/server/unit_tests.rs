@@ -769,7 +769,7 @@ fn http2_request_head_synthesizes_host_header_from_authority_and_tunnel_fallback
         .unwrap();
     let model_plain = message::request_head_with_fallback(
         &req_plain,
-        Some(&message::TunnelTarget::Tls("api.example.invalid:443".into())),
+        Some(&message::TunnelTarget::tls("api.example.invalid:443".into())),
         None,
     )
     .unwrap();
@@ -789,7 +789,7 @@ fn http2_request_head_synthesizes_host_header_from_authority_and_tunnel_fallback
         .unwrap();
     let model_explicit_443 = message::request_head_with_fallback(
         &req_explicit_default_port,
-        Some(&message::TunnelTarget::Tls("api.example.invalid:443".into())),
+        Some(&message::TunnelTarget::tls("api.example.invalid:443".into())),
         None,
     )
     .unwrap();
@@ -806,7 +806,7 @@ fn http2_request_head_synthesizes_host_header_from_authority_and_tunnel_fallback
         .unwrap();
     let model_fallback = message::request_head_with_fallback(
         &req_no_authority,
-        Some(&message::TunnelTarget::Tls("api.example.invalid:443".into())),
+        Some(&message::TunnelTarget::tls("api.example.invalid:443".into())),
         None,
     )
     .unwrap();
@@ -822,7 +822,7 @@ fn http2_request_head_synthesizes_host_header_from_authority_and_tunnel_fallback
         .unwrap();
     let model_custom = message::request_head_with_fallback(
         &req_custom_port,
-        Some(&message::TunnelTarget::Tls("api.example.invalid:8443".into())),
+        Some(&message::TunnelTarget::tls("api.example.invalid:8443".into())),
         None,
     )
     .unwrap();
@@ -840,7 +840,7 @@ fn http2_request_head_synthesizes_host_header_from_authority_and_tunnel_fallback
         .unwrap();
     let model_with_host = message::request_head_with_fallback(
         &req_with_host,
-        Some(&message::TunnelTarget::Tls("api.example.invalid:443".into())),
+        Some(&message::TunnelTarget::tls("api.example.invalid:443".into())),
         None,
     )
     .unwrap();

@@ -50,6 +50,26 @@ enum CachedMime {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachedParamsKey {
+    Empty,
+    Present,
+    Unknown,
+    ErrConflict,
+    ErrMissing,
+}
+
+struct CompactSortMeta {
+    params: CachedParamsKey,
+    time_known: bool,
+    title_conflict: bool,
+    response_received_ms: Option<i64>,
+    mime: Option<Box<str>>,
+    title: Option<Box<str>>,
+    cookies: Option<Box<str>>,
+    ip: Option<Box<str>>,
+}
+
 #[derive(Default)]
 struct LiveSortScratch {
     meta_params_text: Option<String>,
@@ -93,6 +113,7 @@ struct LiveEntry {
     computed_resp_len: Option<i64>,
     mime_check: CachedMime,
     sort_scratch: Option<Box<LiveSortScratch>>,
+    cached_sort_meta: Option<Box<CompactSortMeta>>,
 
     capture_number: u64,
 }
@@ -114,6 +135,7 @@ pub(crate) struct LiveHistoryIndex {
     mime_checked: bool,
     all_have_port: bool,
     all_resp_have_len: bool,
+    sort_meta_loaded: bool,
     has_unnumbered: bool,
 }
 
@@ -304,6 +326,7 @@ fn classify_raw_flow(raw: RawFlowRow) -> Result<ClassifiedFlow> {
                     computed_resp_len: None,
                     mime_check: CachedMime::Unchecked,
                     sort_scratch: None,
+                    cached_sort_meta: None,
                     capture_number: 0,
                 }))
             } else {
@@ -791,8 +814,8 @@ fn try_apply_incremental_deltas(
                 summary_response_bytes: entry.summary_response_bytes,
             },
             base.mime_checked,
-            false,
-            false,
+            base.sort_meta_loaded,
+            base.sort_meta_loaded,
         )?;
         apply_parsed_msg_group(&mut entry, parsed);
         ensure!(
@@ -800,7 +823,8 @@ fn try_apply_incremental_deltas(
             "HTTP 历史原始消息头缺失、损坏或包含重复字段"
         );
 
-        let need_meta = entry.denorm_capture_number.is_none()
+        let need_meta = base.sort_meta_loaded
+            || entry.denorm_capture_number.is_none()
             || (base.all_have_port && entry.denorm_listener_port.is_none())
             || (base.all_resp_have_len
                 && !entry.has_db_response
@@ -825,6 +849,9 @@ fn try_apply_incremental_deltas(
                 entry.meta_listener_port = m.listener_port.filter(|&p| p > 0).map(i64::from);
                 entry.meta_response_length =
                     m.response_length.and_then(|l| i64::try_from(l).ok());
+                if base.sort_meta_loaded {
+                    apply_sort_metadata(&mut entry, m);
+                }
             }
         }
 
@@ -838,6 +865,9 @@ fn try_apply_incremental_deltas(
             return Ok(None);
         };
         entry.capture_number = capture_number;
+        if base.sort_meta_loaded {
+            entry.cached_sort_meta = Some(Box::new(compact_sort_meta_from_scratch(&entry)));
+        }
         entry.sort_scratch = None;
 
         let arc_entry = Arc::new(*entry);
@@ -856,6 +886,7 @@ fn try_apply_incremental_deltas(
         mime_checked: base.mime_checked,
         all_have_port: base.all_have_port,
         all_resp_have_len: base.all_resp_have_len,
+        sort_meta_loaded: base.sort_meta_loaded,
         has_unnumbered: false,
     })))
 }
@@ -904,13 +935,11 @@ pub(super) fn query_live_only(
     );
 
     let can_use_cache = pending.is_empty()
-        && !need_req_sort_head
-        && !need_resp_sort_head
-        && !need_meta_for_sort
         && cached_index.is_some_and(|(c, _)| {
             (!mime_enabled || c.mime_checked)
                 && (!need_port || c.all_have_port)
                 && (!need_resp_length || c.all_resp_have_len)
+                && (!need_meta_for_sort || c.sort_meta_loaded)
         });
 
     if can_use_cache {
@@ -946,13 +975,21 @@ pub(super) fn query_live_only(
     }
 
     // Preserve previously cached capabilities on capability upgrades so queries never ping-pong.
-    let (prev_mime, prev_port, prev_len) = cached_index
+    let (prev_mime, prev_port, prev_len, prev_sort_meta) = cached_index
         .filter(|_| pending.is_empty())
-        .map(|(c, _)| (c.mime_checked, c.all_have_port, c.all_resp_have_len))
-        .unwrap_or((false, false, false));
+        .map(|(c, _)| {
+            (
+                c.mime_checked,
+                c.all_have_port,
+                c.all_resp_have_len,
+                c.sort_meta_loaded,
+            )
+        })
+        .unwrap_or((false, false, false, false));
     let build_mime = mime_enabled || prev_mime;
     let build_port = need_port || prev_port;
     let build_resp_length = need_resp_length || prev_len;
+    let build_sort_meta = pending.is_empty() && (need_meta_for_sort || prev_sort_meta);
 
     let workers = query_worker_threads();
 
@@ -1106,6 +1143,7 @@ pub(super) fn query_live_only(
                 computed_resp_len: None,
                 mime_check: CachedMime::Unchecked,
                 sort_scratch: None,
+                cached_sort_meta: None,
                 capture_number: 0,
             });
         }
@@ -1133,8 +1171,8 @@ pub(super) fn query_live_only(
 
         let parse_cfg = MsgParseConfig {
             mime_enabled: build_mime,
-            need_req_sort_head,
-            need_resp_sort_head,
+            need_req_sort_head: need_req_sort_head || build_sort_meta,
+            need_resp_sort_head: need_resp_sort_head || build_sort_meta,
             workers,
         };
         let enqueue_group = |idx: usize,
@@ -1427,7 +1465,12 @@ pub(super) fn query_live_only(
         && entries.iter().any(|e| {
             !e.has_db_response && e.orig_status.is_some() && e.denorm_response_length.is_none()
         });
-    if need_meta_for_capture || need_meta_for_port || need_meta_for_len || need_meta_for_sort {
+    if need_meta_for_capture
+        || need_meta_for_port
+        || need_meta_for_len
+        || need_meta_for_sort
+        || build_sort_meta
+    {
         let mut stmt = transaction.prepare(
             "SELECT key, CASE WHEN typeof(value)='blob' AND length(value)<=262144 THEN value END
              FROM main.metadata
@@ -1458,27 +1501,18 @@ pub(super) fn query_live_only(
             entry.meta_capture_number = m.capture_number.filter(|&n| n > 0);
             entry.meta_listener_port = m.listener_port.filter(|&p| p > 0).map(i64::from);
             entry.meta_response_length = m.response_length.and_then(|l| i64::try_from(l).ok());
-            if need_meta_for_sort {
-                entry.meta_edited = m.edited || m.has_original_request || m.has_original_response;
-                let scratch = entry.sort_scratch_mut();
-                scratch.meta_params_text = Some(m.params_cell_text().to_owned());
-                if !m.mime_type.is_empty() {
-                    scratch.meta_mime = Some(m.mime_type);
-                }
-                scratch.meta_title = Some(m.title);
-                scratch.meta_title_error = m.title_error;
-                scratch.meta_cookies = Some(m.cookies);
-                scratch.meta_cookies_error = m.cookies_error;
-                if !m.remote_ip.is_empty() {
-                    scratch.meta_remote_ip = Some(m.remote_ip);
-                }
-                scratch.meta_response_received_ms =
-                    m.response_received_ms.and_then(|v| i64::try_from(v).ok());
-                scratch.meta_time_known = Some(m.time_known);
+            if need_meta_for_sort || build_sort_meta {
+                apply_sort_metadata(entry, m);
             }
         }
     }
     drop(id_to_idx);
+    if build_sort_meta {
+        for entry in &mut entries {
+            entry.cached_sort_meta = Some(Box::new(compact_sort_meta_from_scratch(entry)));
+            entry.sort_scratch = None;
+        }
+    }
 
     // Pass 4: assign capture_number identically to `numbered_live` in sql.rs.
     let mut max_capture_number: u64 = 0;
@@ -1530,6 +1564,7 @@ pub(super) fn query_live_only(
                 || (build_mime && !c.mime_checked)
                 || (build_port && !c.all_have_port)
                 || (build_resp_length && !c.all_resp_have_len)
+                || (build_sort_meta && !c.sort_meta_loaded)
         });
     let new_index = if should_cache {
         for entry in &mut entries {
@@ -1557,6 +1592,7 @@ pub(super) fn query_live_only(
             mime_checked: build_mime,
             all_have_port,
             all_resp_have_len,
+            sort_meta_loaded: build_sort_meta,
             has_unnumbered,
         }))
     } else {
@@ -2142,11 +2178,15 @@ fn sort_filtered<E: Borrow<LiveEntry>>(
                 .iter()
                 .map(|&idx| {
                     let e = entries[idx].borrow();
-                    let scratch = e.sort_scratch();
-                    let known = scratch
-                        .and_then(|s| s.req_sort_head.as_ref().and_then(|r| r.time_known))
-                        .or_else(|| scratch.and_then(|s| s.meta_time_known))
-                        .unwrap_or(true);
+                    let known = if let Some(meta) = e.cached_sort_meta.as_deref() {
+                        meta.time_known
+                    } else {
+                        let scratch = e.sort_scratch();
+                        scratch
+                            .and_then(|s| s.req_sort_head.as_ref().and_then(|r| r.time_known))
+                            .or_else(|| scratch.and_then(|s| s.meta_time_known))
+                            .unwrap_or(true)
+                    };
                     known.then_some(e.started)
                 })
                 .collect();
@@ -2157,6 +2197,9 @@ fn sort_filtered<E: Borrow<LiveEntry>>(
                 .iter()
                 .map(|&idx| {
                     let e = entries[idx].borrow();
+                    if let Some(meta) = e.cached_sort_meta.as_deref() {
+                        return meta.response_received_ms;
+                    }
                     let scratch = e.sort_scratch();
                     e.pending_idx
                         .and_then(|i| pending[i].capture_metrics.response_received_ms)
@@ -2178,6 +2221,9 @@ fn sort_filtered<E: Borrow<LiveEntry>>(
                 .iter()
                 .map(|&idx| {
                     let e = entries[idx].borrow();
+                    if let Some(meta) = e.cached_sort_meta.as_deref() {
+                        return meta.ip.as_deref().map(str::to_owned);
+                    }
                     let scratch = e.sort_scratch();
                     let ip = e
                         .pending_idx
@@ -2289,10 +2335,109 @@ fn sort_by_str_keys<E: Borrow<LiveEntry>>(
     filtered.copy_from_slice(&sorted);
 }
 
+fn apply_sort_metadata(entry: &mut LiveEntry, m: HttpHistoryRowMetadata) {
+    entry.meta_edited = m.edited || m.has_original_request || m.has_original_response;
+    let scratch = entry.sort_scratch_mut();
+    scratch.meta_params_text = Some(m.params_cell_text().to_owned());
+    if !m.mime_type.is_empty() {
+        scratch.meta_mime = Some(m.mime_type);
+    }
+    scratch.meta_title = Some(m.title);
+    scratch.meta_title_error = m.title_error;
+    scratch.meta_cookies = Some(m.cookies);
+    scratch.meta_cookies_error = m.cookies_error;
+    if !m.remote_ip.is_empty() {
+        scratch.meta_remote_ip = Some(m.remote_ip);
+    }
+    scratch.meta_response_received_ms = m.response_received_ms.and_then(|v| i64::try_from(v).ok());
+    scratch.meta_time_known = Some(m.time_known);
+}
+
+fn compact_sort_meta_from_scratch(e: &LiveEntry) -> CompactSortMeta {
+    let scratch = e.sort_scratch();
+    let params = {
+        let req_sort_head = scratch.and_then(|s| s.req_sort_head.as_deref());
+        if let Some(req) = req_sort_head
+            && (req.params_known.is_some()
+                || req.has_params.is_some()
+                || req.params_error.is_some())
+        {
+            let known = req.params_known.unwrap_or(req.has_params.is_some());
+            if req.params_error.is_some() && known {
+                CachedParamsKey::ErrConflict
+            } else if known && req.has_params.is_none() {
+                CachedParamsKey::ErrMissing
+            } else if !known {
+                CachedParamsKey::Unknown
+            } else if req.has_params.unwrap_or(false) {
+                CachedParamsKey::Present
+            } else {
+                CachedParamsKey::Empty
+            }
+        } else if let Some(text) = scratch.and_then(|s| s.meta_params_text.as_deref()) {
+            match text {
+                "✓" => CachedParamsKey::Present,
+                "?" => CachedParamsKey::Unknown,
+                _ => CachedParamsKey::Empty,
+            }
+        } else {
+            match filters::url_has_parameters(&e.orig_url, &CancellationToken::new()) {
+                Ok(true) => CachedParamsKey::Present,
+                Ok(false) | Err(_) => CachedParamsKey::Unknown,
+            }
+        }
+    };
+    let time_known = scratch
+        .and_then(|s| s.req_sort_head.as_ref().and_then(|r| r.time_known))
+        .or_else(|| scratch.and_then(|s| s.meta_time_known))
+        .unwrap_or(true);
+    let response_received_ms = scratch
+        .and_then(|s| s.resp_sort_head.as_ref())
+        .and_then(|r| r.response_received_ms)
+        .and_then(|v| i64::try_from(v).ok())
+        .or_else(|| scratch.and_then(|s| s.meta_response_received_ms));
+    let ip_raw = scratch
+        .and_then(|s| s.req_sort_head.as_ref())
+        .and_then(|r| r.remote_ip.clone())
+        .filter(|ip| !ip.is_empty())
+        .or_else(|| {
+            scratch
+                .and_then(|s| s.meta_remote_ip.clone())
+                .filter(|ip| !ip.is_empty())
+        })
+        .unwrap_or_else(|| extract_url_ip_literal(&e.orig_url));
+    let ip = (!ip_raw.is_empty()).then(|| ip_raw.into_boxed_str());
+    let mime = compute_mime_sort_key(e, &[]).map(String::into_boxed_str);
+    let (title, title_conflict) = match compute_title_sort_key(e, &[]) {
+        Ok(val) => (val.map(String::into_boxed_str), false),
+        Err(_) => (None, true),
+    };
+    let cookies = compute_cookies_sort_key(e, &[]).map(String::into_boxed_str);
+    CompactSortMeta {
+        params,
+        time_known,
+        title_conflict,
+        response_received_ms,
+        mime,
+        title,
+        cookies,
+        ip,
+    }
+}
+
 fn compute_params_sort_key(
     e: &LiveEntry,
     pending: &[HttpHistoryPending],
 ) -> Result<String> {
+    if let Some(meta) = e.cached_sort_meta.as_deref() {
+        return match meta.params {
+            CachedParamsKey::Empty => Ok(String::new()),
+            CachedParamsKey::Present => Ok("✓".into()),
+            CachedParamsKey::Unknown => Ok("?".into()),
+            CachedParamsKey::ErrConflict => bail!("HTTP 参数分析状态与诊断冲突"),
+            CachedParamsKey::ErrMissing => bail!("HTTP 参数分析缺少已知结果"),
+        };
+    }
     let scratch = e.sort_scratch();
     let req_sort_head = scratch.and_then(|s| s.req_sort_head.as_deref());
     if let Some(req) = req_sort_head
@@ -2329,6 +2474,9 @@ fn compute_params_sort_key(
 }
 
 fn compute_mime_sort_key(e: &LiveEntry, pending: &[HttpHistoryPending]) -> Option<String> {
+    if let Some(meta) = e.cached_sort_meta.as_deref() {
+        return meta.mime.as_deref().map(str::to_owned);
+    }
     let scratch = e.sort_scratch();
     let resp_sort_head = scratch.and_then(|s| s.resp_sort_head.as_deref());
     let meta_mime = scratch.and_then(|s| s.meta_mime.as_ref());
@@ -2359,6 +2507,10 @@ fn compute_title_sort_key(
     e: &LiveEntry,
     pending: &[HttpHistoryPending],
 ) -> Result<Option<String>> {
+    if let Some(meta) = e.cached_sort_meta.as_deref() {
+        ensure!(!meta.title_conflict, "HTTP 标题分析状态与诊断冲突");
+        return Ok(meta.title.as_deref().map(str::to_owned));
+    }
     let scratch = e.sort_scratch();
     let resp_sort_head = scratch.and_then(|s| s.resp_sort_head.as_deref());
     let meta_mime = scratch.and_then(|s| s.meta_mime.as_ref());
@@ -2412,6 +2564,9 @@ fn compute_title_sort_key(
 }
 
 fn compute_cookies_sort_key(e: &LiveEntry, pending: &[HttpHistoryPending]) -> Option<String> {
+    if let Some(meta) = e.cached_sort_meta.as_deref() {
+        return meta.cookies.as_deref().map(str::to_owned);
+    }
     let scratch = e.sort_scratch();
     let req_sort_head = scratch.and_then(|s| s.req_sort_head.as_deref());
     let resp_sort_head = scratch.and_then(|s| s.resp_sort_head.as_deref());

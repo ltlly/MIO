@@ -342,3 +342,72 @@ fn site_map_snapshot_extracts_referer_and_redirect_location_crawl_edges() {
         Some("https://app.example.com/dashboard")
     );
 }
+
+#[test]
+fn site_map_snapshot_caches_base_across_node_and_filter_changes_and_invalidates_on_write() {
+    let mut store = crate::store::ProjectStore::create(None).unwrap();
+    let f1 = live_flow(
+        "https://cache.example.invalid:443/api/one",
+        "GET",
+        Some(200),
+        TrafficSource::Proxy,
+        FlowState::Complete,
+    );
+    let f2 = live_flow(
+        "https://cache.example.invalid:443/static/app.js",
+        "GET",
+        Some(404),
+        TrafficSource::Proxy,
+        FlowState::Complete,
+    );
+    store.put(&f1).unwrap();
+    store.put(&f2).unwrap();
+
+    // First snapshot populates StoreCache.site_map_base.
+    let s1 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &SiteMapQuery::default(), &[])
+        .unwrap();
+    assert_eq!(s1.total_items, 2);
+
+    // Deny all reads to `flows` and `messages` to prove subsequent queries hit CachedSiteMapBase.
+    store.connection.authorizer(Some(|context: AuthContext<'_>| {
+        if matches!(
+            context.action,
+            AuthAction::Read {
+                table_name: "flows" | "messages",
+                ..
+            }
+        ) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }));
+    let mut q_node = SiteMapQuery {
+        selected_node_key: Some("https://cache.example.invalid:443/api".into()),
+        ..SiteMapQuery::default()
+    };
+    q_node.filter.hide_not_found = true;
+    let s2 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &q_node, &[])
+        .unwrap();
+    assert_eq!(s2.total_items, 1);
+    assert_eq!(s2.items[0].id(), crate::HistoryEntryId::Live(f1.summary.id));
+
+    // Re-allow reads, insert a third flow -> cache invalidates immediately via total_changes.
+    store
+        .connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let f3 = live_flow(
+        "https://cache.example.invalid:443/api/two",
+        "POST",
+        Some(201),
+        TrafficSource::Proxy,
+        FlowState::Complete,
+    );
+    store.put(&f3).unwrap();
+    let s3 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &q_node, &[])
+        .unwrap();
+    assert_eq!(s3.total_items, 2);
+}

@@ -4,8 +4,31 @@ use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Request};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TunnelTarget {
-    Tls(String),
+    Tls {
+        authority: String,
+        dial_ip: Option<std::net::IpAddr>,
+    },
     PlainHttp(String),
+}
+
+impl TunnelTarget {
+    pub(crate) fn tls(authority: String) -> Self {
+        Self::Tls {
+            authority,
+            dial_ip: None,
+        }
+    }
+
+    pub(crate) fn tls_with_dial_ip(authority: String, dial_ip: Option<std::net::IpAddr>) -> Self {
+        Self::Tls { authority, dial_ip }
+    }
+
+    pub(crate) fn dial_ip(&self) -> Option<std::net::IpAddr> {
+        match self {
+            Self::Tls { dial_ip, .. } => *dial_ip,
+            Self::PlainHttp(_) => None,
+        }
+    }
 }
 
 pub(crate) fn request_head_with_fallback(
@@ -14,7 +37,7 @@ pub(crate) fn request_head_with_fallback(
     fallback_host: Option<&str>,
 ) -> Result<HttpRequest, ProxyError> {
     let uri = request.uri();
-    let url = if let Some(TunnelTarget::Tls(authority)) = tunnel {
+    let url = if let Some(TunnelTarget::Tls { authority, .. }) = tunnel {
         if request.version() == rama::http::Version::HTTP_2
             && uri
                 .scheme_str()
@@ -42,7 +65,7 @@ pub(crate) fn request_head_with_fallback(
         uri.to_string()
     } else {
         let (scheme, tunnel_authority) = match tunnel {
-            Some(TunnelTarget::Tls(authority)) => ("https", Some(authority.as_str())),
+            Some(TunnelTarget::Tls { authority, .. }) => ("https", Some(authority.as_str())),
             Some(TunnelTarget::PlainHttp(authority)) => ("http", Some(authority.as_str())),
             None => ("http", None),
         };

@@ -58,13 +58,30 @@ async fn connect_passthrough_egress(
     host: Host,
     port: u16,
     state: &State,
+    dial_ip: Option<std::net::IpAddr>,
     cancel: &CancellationToken,
 ) -> Result<impl Io + Unpin, ProxyError> {
     let host_text = host.to_string();
     let route = state.resolve_upstream_route_for_host(&host_text);
+    let effective_overrides: Arc<[(String, std::net::IpAddr)]> = match (&host, dial_ip) {
+        (Host::Name(domain), Some(ip))
+            if !state.has_redirect_to_host()
+                && crate::transport::resolve_hostname_override(
+                    &state.config.network.hostname_overrides,
+                    domain.as_str(),
+                )
+                .is_none() =>
+        {
+            let mut merged = Vec::with_capacity(state.config.network.hostname_overrides.len() + 1);
+            merged.extend_from_slice(&state.config.network.hostname_overrides);
+            merged.push((crate::route::normalize_host(domain.as_str()), ip));
+            Arc::from(merged)
+        }
+        _ => state.config.network.hostname_overrides.clone(),
+    };
     let extensions = Extensions::new();
     extensions.insert(route.rama()?);
-    apply_hostname_overrides(&extensions, &state.config.network.hostname_overrides)?;
+    apply_hostname_overrides(&extensions, &effective_overrides)?;
     let connect_req =
         ConnectRequest::new_with_extensions(HostWithPort::new(host, port), extensions)
             .with_application_protocol(Protocol::HTTPS)
@@ -73,11 +90,8 @@ async fn connect_passthrough_egress(
         &state.config.tls.upstream.client_certificates,
         &state.config.tls.upstream.options,
     )?;
-    let connector = build_passthrough_connector(
-        proxy_tls,
-        &state.config.network.hostname_overrides,
-        cancel.clone(),
-    )?;
+    let connector =
+        build_passthrough_connector(proxy_tls, &effective_overrides, cancel.clone())?;
     let deadline = tokio::time::Instant::now() + state.config.limits.request_timeout;
     tokio::select! {
         biased;
@@ -105,7 +119,7 @@ async fn relay_tunnel(
         _ = cancel.cancelled() => return Err(ProxyError::Cancelled),
         joined = tokio::time::timeout_at(deadline, async {
             let ingress_fut = async { upgrade.await.map_err(ProxyError::network) };
-            let egress_fut = connect_passthrough_egress(host, port, state, &cancel);
+            let egress_fut = connect_passthrough_egress(host, port, state, None, &cancel);
             tokio::try_join!(ingress_fut, egress_fut)
         }) => joined.map_err(|_| ProxyError::Timeout)??,
     };
@@ -113,10 +127,23 @@ async fn relay_tunnel(
 }
 
 pub(super) async fn relay_stream<I>(
+    ingress: I,
+    host: &str,
+    port: u16,
+    state: &State,
+) -> Result<(), ProxyError>
+where
+    I: Io + Unpin,
+{
+    relay_stream_with_dial_ip(ingress, host, port, state, None).await
+}
+
+pub(super) async fn relay_stream_with_dial_ip<I>(
     mut ingress: I,
     host: &str,
     port: u16,
     state: &State,
+    dial_ip: Option<std::net::IpAddr>,
 ) -> Result<(), ProxyError>
 where
     I: Io + Unpin,
@@ -126,7 +153,8 @@ where
         .map_err(|_| ProxyError::invalid("SOCKS5 透传目标主机无效"))?;
     let cancel = state.cancel.child_token();
     let _cancel_guard = cancel.clone().drop_guard();
-    let mut egress = connect_passthrough_egress(parsed_host, port, state, &cancel).await?;
+    let mut egress =
+        connect_passthrough_egress(parsed_host, port, state, dial_ip, &cancel).await?;
     copy_tunnel(&mut ingress, &mut egress, &cancel).await
 }
 

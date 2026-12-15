@@ -587,7 +587,7 @@ pub(crate) fn build_passthrough_connector(
     overrides: &[(String, IpAddr)],
     cancel: CancellationToken,
 ) -> Result<
-    impl ConnectorService<ConnectRequest, Connection: Io + Unpin + ExtensionsRef>,
+    impl ConnectorService<ConnectRequest, Connection: Io + Unpin + ExtensionsRef> + use<>,
     ProxyError,
 > {
     let proxy_layer = MioProxyConnectorLayer::new(overrides, None)?;

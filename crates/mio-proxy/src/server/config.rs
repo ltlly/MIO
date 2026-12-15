@@ -396,6 +396,41 @@ impl State {
         )
     }
 
+    pub(super) fn send_config_with_dial_override(
+        &self,
+        url: &str,
+        request_version: HttpVersion,
+        is_websocket: bool,
+        tunnel_dial_override: Option<&(String, IpAddr)>,
+    ) -> SendConfig {
+        let mut config = self.send_config(url, request_version, is_websocket);
+        if let Some((sni_host, ip)) = tunnel_dial_override
+            && let Ok(uri) = url.parse::<Uri>()
+            && let Some(host_raw) = uri.host_str()
+            && crate::route::normalize_host(&host_raw).eq_ignore_ascii_case(sni_host)
+            && crate::transport::resolve_hostname_override(
+                &config.network.hostname_overrides,
+                sni_host,
+            )
+            .is_none()
+        {
+            let mut merged = Vec::with_capacity(config.network.hostname_overrides.len() + 1);
+            merged.extend_from_slice(&config.network.hostname_overrides);
+            merged.push((sni_host.clone(), *ip));
+            config.network.hostname_overrides = Arc::from(merged);
+        }
+        config
+    }
+
+    pub(super) fn has_redirect_to_host(&self) -> bool {
+        self.config
+            .network
+            .redirect_to_host
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|h| !h.is_empty())
+    }
+
     pub(super) fn listener_tls_options(&self) -> crate::tls::ListenerTlsOptions {
         crate::tls::ListenerTlsOptions {
             enable_http2: self.config.http.enable_http2,

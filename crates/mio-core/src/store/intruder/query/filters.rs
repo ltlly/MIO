@@ -1,5 +1,21 @@
+use std::collections::{HashMap, HashSet};
+
 use super::page::{response_length, sort_by_length, sort_filtered_rows};
 use super::*;
+
+pub(super) type PrecomputedGrep = (Vec<String>, Vec<(String, String)>, Vec<bool>);
+
+pub(super) struct PrecomputedRowData {
+    pub response_length: Option<u64>,
+    pub grep: Option<PrecomputedGrep>,
+}
+
+pub(super) type MatchingOrdinalsResult = (
+    usize,
+    Option<usize>,
+    Vec<u64>,
+    BTreeMap<u64, PrecomputedRowData>,
+);
 
 pub(super) fn matching_ordinals(
     connection: &Connection,
@@ -8,7 +24,7 @@ pub(super) fn matching_ordinals(
     recovery: &BTreeMap<u64, &IntruderResultSummary>,
     recovery_responses: &BTreeMap<u64, &crate::HttpResponse>,
     check: &dyn Fn() -> Result<()>,
-) -> Result<(usize, Option<usize>, Vec<u64>)> {
+) -> Result<MatchingOrdinalsResult> {
     check()?;
     let matcher = search_matcher(&query.filter, check)?;
     let need_grep_filter = query.filter.only_grep_matched && !query.grep_config.is_empty();
@@ -107,17 +123,28 @@ pub(super) fn matching_ordinals(
             }
         }
         let mut message_query = connection.prepare(FULL_MESSAGE_QUERY)?;
+        let mut decoder = crate::store::body_codec::ReusableBodyDecoder::new();
         let mut filtered = Vec::new();
+        let mut resp_lengths = HashMap::new();
         for mut candidate in candidates {
             check()?;
+            let mut resp_len = None;
             if let Some(expected_status) = candidate.status {
-                let raw = if let Some(&response) = recovery_responses.get(&candidate.ordinal) {
+                let (raw, len) = if let Some(&response) = recovery_responses.get(&candidate.ordinal)
+                {
                     ensure!(
                         response.status == expected_status
                             && response.body.len() as u64 == candidate.response_bytes,
                         "Intruder 恢复响应状态或长度不一致"
                     );
-                    crate::response_to_raw(response)
+                    let len = crate::http::intruder_response_len(
+                        response.version,
+                        response.status,
+                        response.reason_phrase.as_deref(),
+                        &response.headers,
+                        response.body.len() as u64,
+                    );
+                    (crate::response_to_raw(response), len)
                 } else {
                     let flow = candidate
                         .flow
@@ -125,12 +152,14 @@ pub(super) fn matching_ordinals(
                         .context("Intruder 已完成响应缺少关联 flow")?;
                     read_search_response(
                         &mut message_query,
+                        &mut decoder,
                         flow,
                         expected_status,
                         candidate.response_bytes,
                         check,
                     )?
                 };
+                resp_len = Some(len);
                 check()?;
                 if let Some(matcher) = &matcher {
                     let matched = matcher.is_match(&raw);
@@ -177,39 +206,61 @@ pub(super) fn matching_ordinals(
             if let Some(order) = &payload_order {
                 candidate.payload_index = order.request_index(candidate.ordinal)?;
             }
+            resp_lengths.insert(candidate.ordinal, resp_len);
             filtered.push(candidate);
         }
         drop(message_query);
-        if query.sort.column == IntruderResultSortColumn::Length {
-            let mut message_query = connection.prepare(HEAD_MESSAGE_QUERY)?;
-            let mut lengths = Vec::with_capacity(filtered.len());
-            for row in &filtered {
-                check()?;
-                let length = response_length(
-                    recovery_responses,
-                    row.ordinal,
-                    row.status,
-                    row.response_bytes,
-                    row.flow.as_deref(),
-                    &mut message_query,
-                    check,
-                )?;
-                lengths.push((row.ordinal, row.number, length));
-            }
-            drop(message_query);
+        let ordinals: Vec<u64> = if query.sort.column == IntruderResultSortColumn::Length {
+            let mut lengths: Vec<(u64, u64, Option<u64>)> = filtered
+                .iter()
+                .map(|row| {
+                    (
+                        row.ordinal,
+                        row.number,
+                        resp_lengths.get(&row.ordinal).copied().flatten(),
+                    )
+                })
+                .collect();
             sort_by_length(&mut lengths, query.sort.ascending, check)?;
-            let ordinals = lengths.into_iter().map(|(ordinal, _, _)| ordinal).collect();
-            return Ok(page_from_ordinals(query, ordinals));
+            lengths.into_iter().map(|(ordinal, _, _)| ordinal).collect()
+        } else {
+            sort_filtered_rows(
+                &mut filtered,
+                query.sort,
+                &query.grep_config,
+                payload_order.as_ref(),
+                check,
+            )?;
+            filtered.iter().map(|row| row.ordinal).collect()
+        };
+        let (total, selected_rank, page) = page_from_ordinals(query, ordinals);
+        let mut wanted: HashSet<u64> = page.iter().copied().collect();
+        if selected_rank.is_some()
+            && let Some(selected) = query.selected_ordinal
+        {
+            wanted.insert(selected);
         }
-        sort_filtered_rows(
-            &mut filtered,
-            query.sort,
-            &query.grep_config,
-            payload_order.as_ref(),
-            check,
-        )?;
-        let ordinals = filtered.into_iter().map(|row| row.ordinal).collect();
-        return Ok(page_from_ordinals(query, ordinals));
+        let mut precomputed = BTreeMap::new();
+        if !wanted.is_empty() {
+            for row in filtered {
+                if wanted.contains(&row.ordinal) {
+                    let response_length = resp_lengths.get(&row.ordinal).copied().flatten();
+                    let grep = need_grep.then_some((
+                        row.grep_matches,
+                        row.grep_extracts,
+                        row.grep_payload_hits,
+                    ));
+                    precomputed.insert(
+                        row.ordinal,
+                        PrecomputedRowData {
+                            response_length,
+                            grep,
+                        },
+                    );
+                }
+            }
+        }
+        return Ok((total, selected_rank, page, precomputed));
     }
     if matches!(query.sort.column, IntruderResultSortColumn::Payload) {
         let order = result_view::payload_order(connection, run, check)?;
@@ -259,7 +310,7 @@ pub(super) fn matching_ordinals(
             .take(query.limit)
             .map(|(ordinal, _, _)| ordinal)
             .collect();
-        return Ok((total, selected_rank, ordinals));
+        return Ok((total, selected_rank, ordinals, BTreeMap::new()));
     }
     if matches!(query.sort.column, IntruderResultSortColumn::Length) {
         let mut statement = connection.prepare(&format!(
@@ -296,8 +347,29 @@ pub(super) fn matching_ordinals(
         }
         drop(message_query);
         sort_by_length(&mut lengths, query.sort.ascending, check)?;
-        let ordinals = lengths.into_iter().map(|(ordinal, _, _)| ordinal).collect();
-        return Ok(page_from_ordinals(query, ordinals));
+        let ordinals = lengths.iter().map(|(ordinal, _, _)| *ordinal).collect();
+        let (total, selected_rank, page) = page_from_ordinals(query, ordinals);
+        let mut wanted: HashSet<u64> = page.iter().copied().collect();
+        if selected_rank.is_some()
+            && let Some(selected) = query.selected_ordinal
+        {
+            wanted.insert(selected);
+        }
+        let mut precomputed = BTreeMap::new();
+        if !wanted.is_empty() {
+            for (ordinal, _, length) in lengths {
+                if wanted.contains(&ordinal) {
+                    precomputed.insert(
+                        ordinal,
+                        PrecomputedRowData {
+                            response_length: length,
+                            grep: None,
+                        },
+                    );
+                }
+            }
+        }
+        return Ok((total, selected_rank, page, precomputed));
     }
     let total: usize = connection.query_row(
         &format!("{cte} SELECT count(*) FROM matching"),
@@ -355,7 +427,7 @@ pub(super) fn matching_ordinals(
             ordinals.push(ordinal);
         }
     }
-    Ok((total, selected_rank, ordinals))
+    Ok((total, selected_rank, ordinals, BTreeMap::new()))
 }
 
 pub(in crate::store::intruder) fn search_matcher(
@@ -393,19 +465,20 @@ pub(in crate::store::intruder) fn search_matcher(
 
 pub(super) fn read_search_response(
     statement: &mut rusqlite::Statement<'_>,
+    decoder: &mut crate::store::body_codec::ReusableBodyDecoder,
     flow: &str,
     expected_status: u16,
     expected_bytes: u64,
     check: &dyn Fn() -> Result<()>,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, u64)> {
     check()?;
     let row = statement
         .query_row(params![flow, MAX_SEARCH_HEAD_BYTES, MAX_BODY], |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get_ref(0)?.as_str().ok() == Some("blob"),
                 row.get::<_, usize>(1)?,
                 row.get::<_, Option<Vec<u8>>>(2)?,
-                row.get::<_, String>(3)?,
+                row.get_ref(3)?.as_str().ok() == Some("blob"),
                 row.get::<_, u64>(4)?,
                 row.get::<_, Option<Vec<u8>>>(5)?,
                 row.get::<_, u8>(6)?,
@@ -414,16 +487,16 @@ pub(super) fn read_search_response(
         .optional()?
         .context("Intruder 结果响应消息缺失")?;
     ensure!(
-        row.0 == "blob"
+        row.0
             && row.1 <= MAX_SEARCH_HEAD_BYTES
-            && row.3 == "blob"
+            && row.3
             && row.4 <= MAX_BODY as u64
             && (row.6 != crate::store::BODY_CODEC_RAW || row.4 == expected_bytes),
         "Intruder 结果响应消息类型或长度无效"
     );
     let head_bytes = row.2.context("Intruder 结果响应头超过 128 KiB 限额")?;
     let stored_body = row.5.context("Intruder 结果响应正文超过 16 MiB 限额")?;
-    let body = crate::store::decode_message_body(row.6, &stored_body, MAX_BODY)?;
+    let body = decoder.decode_to_vec(row.6, &stored_body, MAX_BODY)?;
     ensure!(
         head_bytes.len() == row.1 && body.len() as u64 == expected_bytes,
         "Intruder 结果响应消息长度与摘要不一致"
@@ -433,15 +506,23 @@ pub(super) fn read_search_response(
         head.stream.is_none() && head.status == expected_status,
         "Intruder 结果响应状态或流式元数据无效"
     );
+    let resp_len = crate::http::intruder_response_len(
+        head.version,
+        head.status,
+        head.reason_phrase.as_deref(),
+        &head.headers,
+        expected_bytes,
+    );
     check()?;
-    Ok(crate::response_to_raw(&crate::HttpResponse {
+    let raw = crate::response_to_raw(&crate::HttpResponse {
         status: head.status,
         version: head.version,
         reason_phrase: head.reason_phrase,
         headers: head.headers,
         trailers: head.trailers,
         body,
-    }))
+    });
+    Ok((raw, resp_len))
 }
 
 pub(in crate::store::intruder) fn page_from_ordinals(

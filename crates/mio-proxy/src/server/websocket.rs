@@ -71,11 +71,12 @@ pub(super) async fn handle(request: Request, mut active: ActiveFlow) -> Response
             })
             .await?;
         (active.request_was_intercepted, active.request_was_modified) = state
-            .intercept(
+            .intercept_with_dial_override(
                 record,
                 false,
                 None,
                 &active.capture_metrics,
+                active.tunnel_dial_override.as_ref(),
                 false,
                 false,
             )
@@ -83,7 +84,12 @@ pub(super) async fn handle(request: Request, mut active: ActiveFlow) -> Response
         if state.should_drop_out_of_scope(&record.request.url) {
             return Err(ProxyError::Dropped);
         }
-        let config = state.send_config(&record.request.url, record.request.version, true);
+        let config = state.send_config_with_dial_override(
+            &record.request.url,
+            record.request.version,
+            true,
+            active.tunnel_dial_override.as_ref(),
+        );
         let (request, egress_handshake) =
             outgoing_request_with_options(&record.request, &config, strip_ws_extensions)?;
         let attempt_started = std::time::Instant::now();

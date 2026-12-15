@@ -12,7 +12,7 @@ mod validation;
 pub(in crate::store::intruder) use filters::{search_matcher, page_from_ordinals};
 use filters::matching_ordinals;
 pub(in crate::store::intruder) use page::{sort_by_length, sort_filtered_rows, view_row_bytes};
-use page::view_row;
+use page::{ViewRowContext, view_row};
 pub(in crate::store::intruder) use validation::{
     check_query, validate_recovery_responses, validate_run_overlay,
 };
@@ -134,15 +134,55 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::IntruderRepo<S> {
                     validate_session(result)?;
                 }
             }
-            validate_results(
-                &transaction,
-                &stored,
-                run,
-                &recovery,
-                validate_session,
-                &check,
-            )?;
-            let (total, selected_rank, ordinals) = matching_ordinals(
+            let can_cache_validation =
+                validate_session.is_none() && recovery.is_empty() && run == &stored;
+            let cache_key = if can_cache_validation {
+                let dv: i64 =
+                    transaction.pragma_query_value(None, "data_version", |row| row.get(0))?;
+                let sv: i64 =
+                    transaction.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+                let tc = crate::store::query_total_changes(&transaction)?;
+                Some(crate::store::ValidatedIntruderRunKey {
+                    data_version: dv,
+                    schema_version: sv,
+                    total_changes: tc,
+                    run_revision: stored.revision,
+                    dispatched: stored.dispatched,
+                    completed: stored.completed,
+                    state_terminal: stored.state.is_terminal(),
+                    baseline: stored.baseline.map(|b| (b.ordinal, b.completed)),
+                })
+            } else {
+                None
+            };
+            let already_validated = cache_key.as_ref().is_some_and(|key| {
+                self.0
+                    .cache
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.validated_intruder_runs.get(&stored.id) == Some(key))
+            });
+            if !already_validated {
+                validate_results(
+                    &transaction,
+                    &stored,
+                    run,
+                    &recovery,
+                    validate_session,
+                    &check,
+                )?;
+                if let Some(key) = cache_key
+                    && let Ok(mut g) = self.0.cache.lock()
+                {
+                    if g.validated_intruder_runs.len() >= 64
+                        && !g.validated_intruder_runs.contains_key(&stored.id)
+                    {
+                        g.validated_intruder_runs.clear();
+                    }
+                    g.validated_intruder_runs.insert(stored.id, key);
+                }
+            }
+            let (total, selected_rank, ordinals, mut precomputed) = matching_ordinals(
                 &transaction,
                 query,
                 run,
@@ -168,25 +208,53 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::IntruderRepo<S> {
             };
             let mut bytes = serde_json::to_vec(run)?.len() + 128;
             ensure!(bytes < PAGE_BYTES, "Intruder 运行摘要超过分页限额");
-            let mut head_query = transaction.prepare(HEAD_MESSAGE_QUERY)?;
-            let mut full_query = (!query.grep_config.is_empty())
+            let run_id_str = run.id.to_string();
+            let mut result_query = transaction.prepare(&format!(
+                "{} WHERE r.run=?1 AND r.ordinal=?2",
+                result_select()
+            ))?;
+            let mut annotation_query = transaction.prepare(
+                "SELECT CASE WHEN typeof(notes)='blob' AND length(notes)<=?1 THEN substr(notes,1,259) END,
+                        notes_revision,highlight,highlight_revision
+                 FROM intruder_results WHERE run=?2 AND ordinal=?3",
+            )?;
+            let need_full_in_view = !query.grep_config.is_empty()
+                && requested
+                    .iter()
+                    .any(|ord| precomputed.get(ord).is_none_or(|p| p.grep.is_none()));
+            let need_head_in_view = requested.iter().any(|ord| {
+                let pre = precomputed.get(ord);
+                let has_len = pre.is_some_and(|p| p.response_length.is_some());
+                let needs_grep_full =
+                    !query.grep_config.is_empty() && pre.is_none_or(|p| p.grep.is_none());
+                !has_len && !needs_grep_full
+            });
+            let mut head_query = need_head_in_view
+                .then(|| transaction.prepare(HEAD_MESSAGE_QUERY))
+                .transpose()?;
+            let mut full_query = need_full_in_view
                 .then(|| transaction.prepare(FULL_MESSAGE_QUERY))
                 .transpose()?;
+            let mut decoder = crate::store::body_codec::ReusableBodyDecoder::new();
+            let mut view_ctx = ViewRowContext {
+                run,
+                run_id_str: &run_id_str,
+                recovery: &recovery,
+                recovery_responses,
+                payloads: &mut payloads,
+                precomputed: &mut precomputed,
+                grep_config: &query.grep_config,
+                result_query: &mut result_query,
+                annotation_query: &mut annotation_query,
+                head_query: head_query.as_mut(),
+                full_query: full_query.as_mut(),
+                decoder: &mut decoder,
+            };
             let mut selected_row = None;
             if selected_rank.is_some() {
                 let ordinal = query.selected_ordinal.expect("matching selection");
-                let row = view_row(
-                    &transaction,
-                    run,
-                    (&recovery, recovery_responses),
-                    ordinal,
-                    &mut payloads,
-                    &query.grep_config,
-                    &mut head_query,
-                    full_query.as_mut(),
-                    &check,
-                )?
-                .context("Intruder 选中结果 payload 超过分页限额")?;
+                let row = view_row(&mut view_ctx, ordinal, &check)?
+                    .context("Intruder 选中结果 payload 超过分页限额")?;
                 bytes = bytes
                     .checked_add(view_row_bytes(&row)?)
                     .context("Intruder 分页长度溢出")?;
@@ -203,18 +271,7 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::IntruderRepo<S> {
                     rows.push(selected_row.take().expect("selected row"));
                     continue;
                 }
-                let Some(row) = view_row(
-                    &transaction,
-                    run,
-                    (&recovery, recovery_responses),
-                    ordinal,
-                    &mut payloads,
-                    &query.grep_config,
-                    &mut head_query,
-                    full_query.as_mut(),
-                    &check,
-                )?
-                else {
+                let Some(row) = view_row(&mut view_ctx, ordinal, &check)? else {
                     break;
                 };
                 let row_bytes = view_row_bytes(&row)?;
@@ -236,8 +293,11 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::IntruderRepo<S> {
                 .offset
                 .checked_add(rows.len())
                 .context("Intruder 分页位置溢出")?;
+            let _ = view_ctx;
             drop(full_query);
             drop(head_query);
+            drop(annotation_query);
+            drop(result_query);
             check()?;
             transaction.commit()?;
             Ok(IntruderResultViewPage {

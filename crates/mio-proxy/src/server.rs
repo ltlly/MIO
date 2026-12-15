@@ -387,6 +387,7 @@ struct ActiveFlow {
     record: Option<FlowRecord>,
     response_stream: Option<StreamedResponse>,
     capture_metrics: CapturedFlowMetrics,
+    tunnel_dial_override: Option<(String, std::net::IpAddr)>,
     request_was_intercepted: bool,
     request_was_modified: bool,
     started: Instant,

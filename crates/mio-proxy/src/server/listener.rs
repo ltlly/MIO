@@ -699,7 +699,7 @@ async fn serve_invisible_tls(
                 handle_http_with_ingress(
                     request,
                     state,
-                    Some(message::TunnelTarget::Tls(authority)),
+                    Some(message::TunnelTarget::tls(authority)),
                     true,
                 )
                 .await,
@@ -899,9 +899,8 @@ async fn handle_entry(
         let tls_options = state.listener_tls_options();
         let tls_host = host.to_string();
         let tls_port = port;
-        let target_is_ip = crate::route::normalize_host(&tls_host)
-            .parse::<IpAddr>()
-            .is_ok();
+        let target_ip: Option<IpAddr> = crate::route::normalize_host(&tls_host).parse().ok();
+        let target_is_ip = target_ip.is_some();
         let upgrade = handle_upgrade(&request);
         let task_state = state.clone();
         let mut tunnel_request = failed_request.clone();
@@ -983,11 +982,12 @@ async fn handle_entry(
                             "{}:{pt_port}",
                             crate::route::format_host_for_authority(&pt_host)
                         );
-                        return ssl_passthrough::relay_stream(
+                        return ssl_passthrough::relay_stream_with_dial_ip(
                             rewound,
                             &pt_host,
                             pt_port,
                             &task_state,
+                            target_ip,
                         )
                         .await;
                     }
@@ -1020,7 +1020,10 @@ async fn handle_entry(
                                 handle_http_with_ingress(
                                     request,
                                     state,
-                                    Some(message::TunnelTarget::Tls(effective_authority)),
+                                    Some(message::TunnelTarget::tls_with_dial_ip(
+                                        effective_authority,
+                                        target_ip,
+                                    )),
                                     true,
                                 )
                                 .await,
@@ -1236,6 +1239,22 @@ pub(in crate::server) async fn handle_http_with_ingress(
             return state.error_response(&error);
         }
     };
+    let tunnel_dial_override = if !state.has_redirect_to_host()
+        && let Some(dial_ip) = tunnel.as_ref().and_then(message::TunnelTarget::dial_ip)
+        && let Ok(uri) = model.url.parse::<Uri>()
+        && let Some(host_raw) = uri.host_str()
+    {
+        let normalized = crate::route::normalize_host(&host_raw);
+        if normalized.parse::<IpAddr>().is_err()
+            && normalized.parse::<rama::net::address::Domain>().is_ok()
+        {
+            Some((normalized, dial_ip))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if let Err(error) = apply_listener_target_overrides(&mut model, &state.config) {
         state.failure(model, &error).await;
         return state.error_response(&error);
@@ -1266,6 +1285,7 @@ pub(in crate::server) async fn handle_http_with_ingress(
         record: Some(new_record(model)),
         response_stream: None,
         capture_metrics: CapturedFlowMetrics::default(),
+        tunnel_dial_override,
         request_was_intercepted: false,
         request_was_modified: false,
         started,
@@ -1276,12 +1296,14 @@ pub(in crate::server) async fn handle_http_with_ingress(
     }
     let cancel = state.cancel.child_token();
     let cancel_on_drop = cancel.clone().drop_guard();
+    let dial_override = active.tunnel_dial_override.as_ref();
     let record = active.record.as_mut().expect("active flow owns its record");
     let ingress_version = message::model_version(request.version());
     let upstream = process_http(
         request,
         &state,
         record,
+        dial_override,
         permit,
         cancel.clone(),
         &mut active.request_was_intercepted,
@@ -1502,10 +1524,12 @@ pub(in crate::server) fn new_record(model: HttpRequest) -> FlowRecord {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::server) async fn process_http(
     request: Request,
     state: &Arc<State>,
     record: &mut FlowRecord,
+    tunnel_dial_override: Option<&(String, IpAddr)>,
     permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     cancel: CancellationToken,
     request_was_intercepted: &mut bool,
@@ -1529,11 +1553,12 @@ pub(in crate::server) async fn process_http(
         })
         .await?;
     (*request_was_intercepted, *request_was_modified) = state
-        .intercept(
+        .intercept_with_dial_override(
             record,
             false,
             None,
             &CapturedFlowMetrics::default(),
+            tunnel_dial_override,
             false,
             false,
         )
@@ -1541,7 +1566,12 @@ pub(in crate::server) async fn process_http(
     if state.should_drop_out_of_scope(&record.request.url) {
         return Err(ProxyError::Dropped);
     }
-    let config = state.send_config(&record.request.url, record.request.version, false);
+    let config = state.send_config_with_dial_override(
+        &record.request.url,
+        record.request.version,
+        false,
+        tunnel_dial_override,
+    );
     message::validate_request_with_config(&record.request, &config)?;
     let outbound_model = record.request.clone();
     let deadline = tokio::time::Instant::now() + config.limits.timeout;

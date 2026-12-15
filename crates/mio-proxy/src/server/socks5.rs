@@ -120,9 +120,8 @@ pub(super) async fn serve_socks5(
     };
 
     if is_tls {
-        let target_is_ip = crate::route::normalize_host(&host)
-            .parse::<IpAddr>()
-            .is_ok();
+        let target_ip: Option<IpAddr> = crate::route::normalize_host(&host).parse().ok();
+        let target_is_ip = target_ip.is_some();
         if ssl_passthrough::should_pass_through(&state, &host, port) {
             let (pt_host, pt_port) = state.effective_passthrough_target(&host, port);
             if let Err(error) =
@@ -164,8 +163,14 @@ pub(super) async fn serve_socks5(
                     std::io::Cursor::new(prefix),
                     TcpStream::new(stream),
                 );
-                if let Err(error) =
-                    ssl_passthrough::relay_stream(rewound, &pt_host, pt_port, &state).await
+                if let Err(error) = ssl_passthrough::relay_stream_with_dial_ip(
+                    rewound,
+                    &pt_host,
+                    pt_port,
+                    &state,
+                    target_ip,
+                )
+                .await
                     && !matches!(error, ProxyError::Cancelled)
                 {
                     state.failure(failed_request, &error).await;
@@ -225,7 +230,10 @@ pub(super) async fn serve_socks5(
                     listener::handle_http_with_ingress(
                         request,
                         state,
-                        Some(message::TunnelTarget::Tls(effective_authority)),
+                        Some(message::TunnelTarget::tls_with_dial_ip(
+                            effective_authority,
+                            target_ip,
+                        )),
                         true,
                     )
                     .await,

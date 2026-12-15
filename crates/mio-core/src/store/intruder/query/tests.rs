@@ -402,3 +402,143 @@ fn result_query_sorts_response_received_and_length_globally_and_fills_lengths() 
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
     store.close().unwrap();
 }
+
+#[test]
+fn cached_validation_skips_redundant_scans_and_invalidates_on_tampering() {
+    let (mut store, run) = fixture(false, 3, false);
+    for ordinal in 0..3 {
+        let mut r = response(200);
+        r.response.as_mut().unwrap().body = format!("needle-{ordinal}-body").into_bytes();
+        r.summary.response_bytes = r.response.as_ref().unwrap().body.len() as u64;
+        insert_record(&mut store, run.id, ordinal, &r);
+    }
+    store
+        .set_intruder_state(run.id, IntruderRunState::Completed)
+        .unwrap();
+
+    let mut q = query(&store, &run);
+    q.limit = 10;
+    // First query validates and populates StoreCache.validated_intruder_runs.
+    let first = fetch(&store, &q);
+    assert_eq!(first.total, 3);
+    assert!(
+        store
+            .cache
+            .lock()
+            .unwrap()
+            .validated_intruder_runs
+            .contains_key(&run.id)
+    );
+
+    // Second query hits cache and still returns identical results.
+    let second = fetch(&store, &q);
+    assert_eq!(ordinals(&second), [0, 1, 2]);
+
+    // Tampering on the same connection increments total_changes and invalidates cache.
+    store
+        .connection
+        .execute(
+            "UPDATE flows SET revision = revision + 100 WHERE id = (SELECT flow FROM intruder_results WHERE run=?1 AND ordinal=1)",
+            [run.id.to_string()],
+        )
+        .unwrap();
+    let err = store
+        .query_intruder_result_view(
+            &q,
+            None,
+            &[],
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("摘要与索引不一致"),
+        "expected tampered summary rejection, got: {err:#}"
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn search_grep_length_sort_reuses_precomputed_data_without_duplicate_message_reads() {
+    let (mut store, run) = fixture(false, 3, false);
+    let bodies_data = [
+        b"alpha-short token=one;".to_vec(),
+        b"alpha-medium-body token=two-longer;".to_vec(),
+        b"beta-nomatch".to_vec(),
+    ];
+    for (idx, body) in bodies_data.iter().enumerate() {
+        let mut r = response(200);
+        r.response.as_mut().unwrap().body = body.clone();
+        r.summary.response_bytes = body.len() as u64;
+        insert_record(&mut store, run.id, idx as u64, &r);
+    }
+    store
+        .set_intruder_state(run.id, IntruderRunState::Completed)
+        .unwrap();
+
+    let mut q = query(&store, &run);
+    q.limit = 10;
+    q.filter.search_term = "alpha".into();
+    q.filter.only_grep_matched = true;
+    q.sort = IntruderResultSort {
+        column: IntruderResultSortColumn::Length,
+        ascending: false,
+    };
+    let rule = IntruderGrepExtractRule::delimited("token=", ";");
+    let rule_key = rule.key_label();
+    q.grep_config = IntruderGrepConfig {
+        match_expressions: vec!["alpha".into()],
+        match_case_sensitive: false,
+        extract_rules: vec![rule],
+        grep_payloads: true,
+        grep_payloads_case_sensitive: false,
+    };
+
+    // Warm validation cache, then verify search+grep+length sort prepares messages.body only ONCE.
+    let page = fetch(&store, &q);
+    assert_eq!(page.total, 2);
+    assert_eq!(ordinals(&page), [1, 0]);
+    assert_eq!(page.rows[0].grep_matches, vec!["alpha".to_string()]);
+    assert_eq!(
+        page.rows[0].grep_extracts,
+        vec![(rule_key, "two-longer".to_string())]
+    );
+    assert!(page.rows[0].response_length > page.rows[1].response_length);
+
+    let body_col_refs = Arc::new(AtomicUsize::new(0));
+    let head_col_refs = Arc::new(AtomicUsize::new(0));
+    store.connection.authorizer(Some({
+        let body_col_refs = body_col_refs.clone();
+        let head_col_refs = head_col_refs.clone();
+        move |context: AuthContext<'_>| {
+            match context.action {
+                AuthAction::Read {
+                    table_name: "messages",
+                    column_name: "body",
+                    ..
+                } => {
+                    body_col_refs.fetch_add(1, Ordering::SeqCst);
+                }
+                AuthAction::Read {
+                    table_name: "messages",
+                    column_name: "head",
+                    ..
+                } => {
+                    head_col_refs.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            Authorization::Allow
+        }
+    }));
+    let page2 = fetch(&store, &q);
+    store
+        .connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(ordinals(&page2), [1, 0]);
+    // FULL_MESSAGE_QUERY references `body` 5 times and `head` 5 times in a single prepare;
+    // neither HEAD_MESSAGE_QUERY nor FULL_MESSAGE_QUERY is prepared again in view_row or length sort.
+    assert_eq!(body_col_refs.load(Ordering::SeqCst), 5);
+    assert_eq!(head_col_refs.load(Ordering::SeqCst), 5);
+    store.close().unwrap();
+}

@@ -12,6 +12,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, params, params_from_iter, typ
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     APPLICATION_ID, LEGACY_SCHEMA, SCHEMA, body_codec, flows, lifecycle, metadata, provenance,
@@ -194,7 +195,11 @@ fn read_file_stamp(path: &Path) -> Result<Option<FileStamp>> {
     }
 }
 
-pub(in crate::store) fn migrate_v1_to_v2(path: &Path) -> Result<()> {
+pub(in crate::store) fn migrate_v1_to_v2_with_cancel(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
     // Ensure the target file itself is writable before acquiring locks or building a replacement.
     OpenOptions::new()
         .write(true)
@@ -202,6 +207,7 @@ pub(in crate::store) fn migrate_v1_to_v2(path: &Path) -> Result<()> {
         .with_context(|| format!("旧版项目文件 {} 不可写，无法自动压缩升级", path.display()))?;
 
     let _migration_lock = acquire_migration_lock(path)?;
+    ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
     let wal_path = lifecycle::sqlite_sidecar_path(path, "-wal");
 
     let mut opened_rw = false;
@@ -210,6 +216,8 @@ pub(in crate::store) fn migrate_v1_to_v2(path: &Path) -> Result<()> {
             let conn = Connection::open_with_flags(path, flags)
                 .with_context(|| format!("无法读取旧版项目文件 {}", path.display()))?;
             conn.busy_timeout(std::time::Duration::from_millis(1000))?;
+            let interrupt = cancel.clone();
+            conn.progress_handler(1000, Some(move || interrupt.is_cancelled()));
             conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=67108864;")?;
             let _: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
             Ok(conn)
@@ -252,6 +260,8 @@ pub(in crate::store) fn migrate_v1_to_v2(path: &Path) -> Result<()> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .context("无法打开升级临时数据库")?;
+    let dst_interrupt = cancel.clone();
+    dst.progress_handler(1000, Some(move || dst_interrupt.is_cancelled()));
     dst.execute_batch(
         "PRAGMA page_size=4096;
          PRAGMA journal_mode=OFF;
@@ -280,19 +290,22 @@ pub(in crate::store) fn migrate_v1_to_v2(path: &Path) -> Result<()> {
 
         let dst_tx = dst.transaction()?;
         for &table in STANDARD_PASSTHROUGH_TABLES {
+            ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
             ensure_extra_columns(&src_tx, &dst_tx, table)?;
-            copy_table_verbatim(&src_tx, &dst_tx, table)?;
+            copy_table_verbatim(&src_tx, &dst_tx, table, cancel)?;
         }
-        migrate_messages(&src_tx, &dst_tx)?;
-        migrate_metadata(&src_tx, &dst_tx)?;
-        copy_extra_tables(&src_tx, &dst_tx)?;
+        migrate_messages(&src_tx, &dst_tx, cancel)?;
+        migrate_metadata(&src_tx, &dst_tx, cancel)?;
+        copy_extra_tables(&src_tx, &dst_tx, cancel)?;
         copy_sqlite_sequence(&src_tx, &dst_tx)?;
+        ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
         dst_tx.commit()?;
         src_tx.commit()?;
     }
 
+    ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
     lifecycle::create_flows_secondary_indexes(&dst)?;
-    recreate_missing_indexes(&dst, &custom_standard_indexes)?;
+    recreate_missing_indexes(&dst, &custom_standard_indexes, cancel)?;
     dst.execute_batch(
         "PRAGMA foreign_keys=ON;
          PRAGMA journal_mode=DELETE;
@@ -313,6 +326,7 @@ pub(in crate::store) fn migrate_v1_to_v2(path: &Path) -> Result<()> {
         .map_err(|(_, err)| err)
         .context("关闭旧版项目数据库失败")?;
 
+    ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
     // Guard against concurrent external (non-MIO) writers mutating the v1 database while
     // we built the v2 snapshot. Skip WAL stamp check if our own RW fallback triggered recovery.
     ensure!(
@@ -409,11 +423,16 @@ fn collect_standard_table_indexes(src_tx: &Transaction<'_>) -> Result<Vec<(Strin
     Ok(out)
 }
 
-fn recreate_missing_indexes(dst: &Connection, indexes: &[(String, String)]) -> Result<()> {
+fn recreate_missing_indexes(
+    dst: &Connection,
+    indexes: &[(String, String)],
+    cancel: &CancellationToken,
+) -> Result<()> {
     let mut check_stmt = dst.prepare(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='index' AND lower(name)=lower(?1))",
     )?;
     for (name, sql) in indexes {
+        ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
         let exists: bool = check_stmt.query_row([name], |row| row.get(0))?;
         if !exists {
             dst.execute(sql, [])?;
@@ -438,6 +457,7 @@ fn copy_table_verbatim(
     src_tx: &Transaction<'_>,
     dst_tx: &Transaction<'_>,
     table: &str,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     let cols = table_columns(src_tx, table)?;
     if cols.is_empty() {
@@ -459,7 +479,12 @@ fn copy_table_verbatim(
     ))?;
     let mut rows = read_stmt.query([])?;
     let mut vals: Vec<SqlValue> = Vec::with_capacity(cols.len());
+    let mut copied = 0usize;
     while let Some(row) = rows.next()? {
+        if copied.is_multiple_of(1024) {
+            ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
+        }
+        copied += 1;
         vals.clear();
         for idx in 0..cols.len() {
             vals.push(SqlValue::from(row.get_ref(idx)?));
@@ -519,10 +544,12 @@ fn flush_message_batch(
     batch_bytes: &mut usize,
     insert_stmt: &mut rusqlite::Statement<'_>,
     workers: usize,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
+    ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
     let items = std::mem::take(batch);
     let total_bytes = std::mem::take(batch_bytes);
     let encoded: Vec<EncodedMessageRow> = if workers > 1
@@ -545,7 +572,10 @@ fn flush_message_batch(
                 .map(|chunk| {
                     scope.spawn(move || {
                         let mut out = Vec::with_capacity(chunk.len());
-                        for row in chunk {
+                        for (i, row) in chunk.into_iter().enumerate() {
+                            if i.is_multiple_of(64) {
+                                ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
+                            }
                             out.push(encode_message_row(row)?);
                         }
                         Ok(out)
@@ -564,7 +594,10 @@ fn flush_message_batch(
         merged
     } else {
         let mut out = Vec::with_capacity(items.len());
-        for row in items {
+        for (i, row) in items.into_iter().enumerate() {
+            if i.is_multiple_of(64) {
+                ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
+            }
             out.push(encode_message_row(row)?);
         }
         out
@@ -586,7 +619,11 @@ fn flush_message_batch(
     Ok(())
 }
 
-fn migrate_messages(src_tx: &Transaction<'_>, dst_tx: &Transaction<'_>) -> Result<()> {
+fn migrate_messages(
+    src_tx: &Transaction<'_>,
+    dst_tx: &Transaction<'_>,
+    cancel: &CancellationToken,
+) -> Result<()> {
     ensure_extra_columns(src_tx, dst_tx, "messages")?;
     let extra_cols: Vec<String> = table_columns(src_tx, "messages")?
         .into_iter()
@@ -647,10 +684,10 @@ fn migrate_messages(src_tx: &Transaction<'_>, dst_tx: &Transaction<'_>) -> Resul
             extra,
         });
         if batch.len() >= MSG_BATCH_ROWS || batch_bytes >= MSG_BATCH_BYTES {
-            flush_message_batch(&mut batch, &mut batch_bytes, &mut insert_stmt, workers)?;
+            flush_message_batch(&mut batch, &mut batch_bytes, &mut insert_stmt, workers, cancel)?;
         }
     }
-    flush_message_batch(&mut batch, &mut batch_bytes, &mut insert_stmt, workers)?;
+    flush_message_batch(&mut batch, &mut batch_bytes, &mut insert_stmt, workers, cancel)?;
     Ok(())
 }
 
@@ -700,10 +737,12 @@ fn flush_provenance_batch(
     batch_bytes: &mut usize,
     insert_stmt: &mut rusqlite::Statement<'_>,
     workers: usize,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
+    ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
     let jobs = std::mem::take(batch);
     let total_bytes = std::mem::take(batch_bytes);
     let compacted: Vec<(String, Vec<u8>)> = if workers > 1
@@ -720,15 +759,20 @@ fn flush_provenance_batch(
             }
             chunks.push(chunk);
         }
-        let results: Vec<Vec<(String, Vec<u8>)>> = std::thread::scope(|scope| {
+        type ProvenanceChunkResult = Result<Vec<(String, Vec<u8>)>>;
+        let results: Vec<ProvenanceChunkResult> = std::thread::scope(|scope| {
             let handles: Vec<_> = chunks
                 .into_iter()
                 .map(|chunk| {
                     scope.spawn(move || {
-                        chunk
-                            .into_iter()
-                            .map(compact_v1_provenance_job)
-                            .collect::<Vec<_>>()
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for (i, job) in chunk.into_iter().enumerate() {
+                            if i.is_multiple_of(32) {
+                                ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
+                            }
+                            out.push(compact_v1_provenance_job(job));
+                        }
+                        Ok(out)
                     })
                 })
                 .collect();
@@ -739,11 +783,18 @@ fn flush_provenance_batch(
         });
         let mut merged = Vec::new();
         for part in results {
-            merged.extend(part);
+            merged.extend(part?);
         }
         merged
     } else {
-        jobs.into_iter().map(compact_v1_provenance_job).collect()
+        let mut out = Vec::with_capacity(jobs.len());
+        for (i, job) in jobs.into_iter().enumerate() {
+            if i.is_multiple_of(32) {
+                ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
+            }
+            out.push(compact_v1_provenance_job(job));
+        }
+        out
     };
     for (key, value) in compacted {
         insert_stmt.execute(params![key, value])?;
@@ -765,7 +816,11 @@ struct BackfillHistoryMeta {
     metadata: BackfillHistoryMetaInner,
 }
 
-fn migrate_metadata(src_tx: &Transaction<'_>, dst_tx: &Transaction<'_>) -> Result<()> {
+fn migrate_metadata(
+    src_tx: &Transaction<'_>,
+    dst_tx: &Transaction<'_>,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let mut read_stmt = src_tx.prepare("SELECT key, value FROM main.metadata")?;
     let mut read_msgs = src_tx.prepare(
         "SELECT side, head, body FROM main.messages
@@ -807,7 +862,13 @@ fn migrate_metadata(src_tx: &Transaction<'_>, dst_tx: &Transaction<'_>) -> Resul
                     raw_messages,
                 });
                 if batch.len() >= PROV_BATCH_ROWS || batch_bytes >= PROV_BATCH_BYTES {
-                    flush_provenance_batch(&mut batch, &mut batch_bytes, &mut insert_stmt, workers)?;
+                    flush_provenance_batch(
+                        &mut batch,
+                        &mut batch_bytes,
+                        &mut insert_stmt,
+                        workers,
+                        cancel,
+                    )?;
                 }
                 continue;
             }
@@ -836,11 +897,21 @@ fn migrate_metadata(src_tx: &Transaction<'_>, dst_tx: &Transaction<'_>) -> Resul
         }
         insert_stmt.execute(params![key_val, value_val])?;
     }
-    flush_provenance_batch(&mut batch, &mut batch_bytes, &mut insert_stmt, workers)?;
+    flush_provenance_batch(
+        &mut batch,
+        &mut batch_bytes,
+        &mut insert_stmt,
+        workers,
+        cancel,
+    )?;
     Ok(())
 }
 
-fn copy_extra_tables(src_tx: &Transaction<'_>, dst_tx: &Transaction<'_>) -> Result<()> {
+fn copy_extra_tables(
+    src_tx: &Transaction<'_>,
+    dst_tx: &Transaction<'_>,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let mut known: HashSet<&str> = STANDARD_PASSTHROUGH_TABLES.iter().copied().collect();
     known.insert("messages");
     known.insert("metadata");
@@ -868,8 +939,9 @@ fn copy_extra_tables(src_tx: &Transaction<'_>, dst_tx: &Transaction<'_>) -> Resu
          WHERE type='index' AND tbl_name=?1 AND sql IS NOT NULL",
     )?;
     for (name, create_sql) in extra {
+        ensure!(!cancel.is_cancelled(), "项目升级已取消；未修改原文件");
         dst_tx.execute_batch(&create_sql)?;
-        copy_table_verbatim(src_tx, dst_tx, &name)?;
+        copy_table_verbatim(src_tx, dst_tx, &name, cancel)?;
         let mut idx_rows = idx_stmt.query([&name])?;
         while let Some(row) = idx_rows.next()? {
             let idx_sql: String = row.get(0)?;

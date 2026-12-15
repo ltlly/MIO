@@ -304,34 +304,44 @@ pub(in crate::store::intruder) fn sort_filtered_rows(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ViewRowContext<'a, 'conn> {
+    pub run: &'a IntruderRunSummary,
+    pub run_id_str: &'a str,
+    pub recovery: &'a BTreeMap<u64, &'a IntruderResultSummary>,
+    pub recovery_responses: &'a BTreeMap<u64, &'a crate::HttpResponse>,
+    pub payloads: &'a mut BTreeMap<u64, Vec<result_view::PayloadSummary>>,
+    pub precomputed: &'a mut BTreeMap<u64, super::filters::PrecomputedRowData>,
+    pub grep_config: &'a crate::IntruderGrepConfig,
+    pub result_query: &'a mut rusqlite::Statement<'conn>,
+    pub annotation_query: &'a mut rusqlite::Statement<'conn>,
+    pub head_query: Option<&'a mut rusqlite::Statement<'conn>>,
+    pub full_query: Option<&'a mut rusqlite::Statement<'conn>>,
+    pub decoder: &'a mut crate::store::body_codec::ReusableBodyDecoder,
+}
+
 pub(super) fn view_row(
-    connection: &Connection,
-    run: &IntruderRunSummary,
-    (recovery, recovery_responses): (
-        &BTreeMap<u64, &IntruderResultSummary>,
-        &BTreeMap<u64, &crate::HttpResponse>,
-    ),
+    ctx: &mut ViewRowContext<'_, '_>,
     ordinal: u64,
-    payloads: &mut BTreeMap<u64, Vec<result_view::PayloadSummary>>,
-    grep_config: &crate::IntruderGrepConfig,
-    message_query: &mut rusqlite::Statement<'_>,
-    full_message_query: Option<&mut rusqlite::Statement<'_>>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Option<IntruderResultViewRow>> {
-    let Some(payloads) = payloads.remove(&ordinal) else {
+    let Some(payloads) = ctx.payloads.remove(&ordinal) else {
         return Ok(None);
     };
-    let result = if let Some(result) = recovery.get(&ordinal) {
+    let pre = ctx.precomputed.remove(&ordinal);
+    let result = if let Some(result) = ctx.recovery.get(&ordinal) {
         Some((*result).clone())
-    } else if ordinal == run.dispatched
-        && run
+    } else if ordinal == ctx.run.dispatched
+        && ctx
+            .run
             .baseline
             .is_some_and(|baseline| baseline.ordinal == ordinal)
     {
         None
     } else {
-        Some(read_result(connection, run.id, ordinal)?.context("Intruder 页面结果缺失")?)
+        Some(
+            read_result_with_stmt(ctx.result_query, ctx.run_id_str, ordinal)?
+                .context("Intruder 页面结果缺失")?,
+        )
     };
     let (response_length, grep_matches, grep_extracts, grep_payload_hits) = match result.as_ref() {
         Some(IntruderResultSummary {
@@ -339,44 +349,78 @@ pub(super) fn view_row(
             ..
         }) if summary.status.is_some() => {
             let flow = summary.id.to_string();
-            let length = response_length(
-                recovery_responses,
-                ordinal,
-                summary.status,
-                summary.response_bytes,
-                Some(&flow),
-                message_query,
-                check,
-            )?;
-            if grep_config.is_empty() {
+            let pre_len = pre.as_ref().and_then(|p| p.response_length);
+            let pre_grep = pre.and_then(|p| p.grep);
+            if ctx.grep_config.is_empty() {
+                let length = match pre_len {
+                    Some(len) => Some(len),
+                    None => response_length(
+                        ctx.recovery_responses,
+                        ordinal,
+                        summary.status,
+                        summary.response_bytes,
+                        Some(&flow),
+                        ctx.head_query
+                            .as_deref_mut()
+                            .context("Intruder 查询缺少响应头语句")?,
+                        check,
+                    )?,
+                };
                 (length, Vec::new(), Vec::new(), Vec::new())
+            } else if let Some((matches, extracts, hits)) = pre_grep {
+                let length = match pre_len {
+                    Some(len) => Some(len),
+                    None => response_length(
+                        ctx.recovery_responses,
+                        ordinal,
+                        summary.status,
+                        summary.response_bytes,
+                        Some(&flow),
+                        ctx.head_query
+                            .as_deref_mut()
+                            .context("Intruder 查询缺少响应头语句")?,
+                        check,
+                    )?,
+                };
+                (length, matches, extracts, hits)
             } else {
                 let expected_status = summary.status.expect("status checked");
-                let raw = if let Some(&response) = recovery_responses.get(&ordinal) {
-                    ensure!(
-                        response.status == expected_status
-                            && response.body.len() as u64 == summary.response_bytes,
-                        "Intruder 恢复响应状态或长度不一致"
-                    );
-                    crate::response_to_raw(response)
-                } else {
-                    let full_stmt = full_message_query
-                        .context("Intruder grep 查询缺少完整响应语句")?;
-                    super::filters::read_search_response(
-                        full_stmt,
-                        &flow,
-                        expected_status,
-                        summary.response_bytes,
-                        check,
-                    )?
-                };
+                let (raw, computed_len) =
+                    if let Some(&response) = ctx.recovery_responses.get(&ordinal) {
+                        ensure!(
+                            response.status == expected_status
+                                && response.body.len() as u64 == summary.response_bytes,
+                            "Intruder 恢复响应状态或长度不一致"
+                        );
+                        let len = crate::http::intruder_response_len(
+                            response.version,
+                            response.status,
+                            response.reason_phrase.as_deref(),
+                            &response.headers,
+                            response.body.len() as u64,
+                        );
+                        (crate::response_to_raw(response), len)
+                    } else {
+                        let full_stmt = ctx
+                            .full_query
+                            .as_deref_mut()
+                            .context("Intruder grep 查询缺少完整响应语句")?;
+                        super::filters::read_search_response(
+                            full_stmt,
+                            ctx.decoder,
+                            &flow,
+                            expected_status,
+                            summary.response_bytes,
+                            check,
+                        )?
+                    };
                 let payload_slices: Vec<&[u8]> = payloads
                     .iter()
                     .map(|payload| payload.preview_bytes.as_slice())
                     .collect();
                 let (matches, extracts, hits) =
-                    crate::intruder::evaluate_grep_row(&raw, grep_config, &payload_slices);
-                (length, matches, extracts, hits)
+                    crate::intruder::evaluate_grep_row(&raw, ctx.grep_config, &payload_slices);
+                (pre_len.or(Some(computed_len)), matches, extracts, hits)
             }
         }
         _ => (None, Vec::new(), Vec::new(), Vec::new()),
@@ -386,24 +430,13 @@ pub(super) fn view_row(
         u64,
         Option<u8>,
         u64,
-    ) = if result.is_none() || recovery.contains_key(&ordinal) {
+    ) = if result.is_none() || ctx.recovery.contains_key(&ordinal) {
         (None, 0, None, 0)
     } else {
-        connection
-            .query_row(
-                "SELECT CASE WHEN typeof(notes)='blob' AND length(notes)<=?1 THEN substr(notes,1,259) END,
-                        notes_revision,highlight,highlight_revision
-                 FROM intruder_results WHERE run=?2 AND ordinal=?3",
-                params![MAX_ERROR_BYTES, run.id.to_string(), ordinal],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                    ))
-                },
-            )
+        ctx.annotation_query
+            .query_row(params![MAX_ERROR_BYTES, ctx.run_id_str, ordinal], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .optional()?
             .context("Intruder 结果注解行缺失")?
     };

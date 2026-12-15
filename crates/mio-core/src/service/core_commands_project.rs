@@ -81,34 +81,52 @@ impl State {
                     } else {
                         (None, false)
                     };
-                    let mut store = ProjectStore::create(None)?;
-                    store.metadata_mut().apply_startup_options(
-                        project_name,
-                        &effective_config_mode,
-                        loaded_config.as_ref(),
-                        &self.cancel,
-                    )?;
-                    store.checkpoint()?;
-                    if let Some(path) = &path {
-                        store.save(Some(path))?;
-                    }
+                    let cancel = self.cancel.clone();
+                    let save_path = path.clone();
+                    let store = tokio::task::spawn_blocking(move || -> Result<ProjectStore> {
+                        let mut store = ProjectStore::create(None)?;
+                        store.metadata_mut().apply_startup_options(
+                            project_name,
+                            &effective_config_mode,
+                            loaded_config.as_ref(),
+                            &cancel,
+                        )?;
+                        store.checkpoint()?;
+                        if let Some(path) = &save_path {
+                            store.save_with(Some(path), None, &[], &[], &[], &cancel)?;
+                        }
+                        Ok(store)
+                    })
+                    .await
+                    .context("创建项目任务异常退出")??;
                     (store, lock, reused)
                 } else {
                     let path = path.context("打开已有项目必须提供文件路径")?;
                     self.require_ext_released()?;
                     self.store.check_path_outside_temporary(&path)?;
-                    let (mut store, lock, reused) = if crate::is_external_archive_file(&path) {
-                        (ProjectStore::open_ext(&path, &self.cancel)?, None, false)
+                    let is_ext = crate::is_external_archive_file(&path);
+                    let (lock, reused) = if is_ext {
+                        (None, false)
                     } else {
-                        let (lock, reused) = self.acquire_project_lock_for_switch(&path)?;
-                        (ProjectStore::open(&path)?, lock, reused)
+                        self.acquire_project_lock_for_switch(&path)?
                     };
-                    store.metadata_mut().apply_startup_options(
-                        project_name,
-                        &effective_config_mode,
-                        loaded_config.as_ref(),
-                        &self.cancel,
-                    )?;
+                    let cancel = self.cancel.clone();
+                    let store = tokio::task::spawn_blocking(move || -> Result<ProjectStore> {
+                        let mut store = if is_ext {
+                            ProjectStore::open_ext(&path, &cancel)?
+                        } else {
+                            ProjectStore::open_with_cancel(&path, &cancel)?
+                        };
+                        store.metadata_mut().apply_startup_options(
+                            project_name,
+                            &effective_config_mode,
+                            loaded_config.as_ref(),
+                            &cancel,
+                        )?;
+                        Ok(store)
+                    })
+                    .await
+                    .context("打开项目任务异常退出")??;
                     (store, lock, reused)
                 };
                 self.replace_project_with(
@@ -135,7 +153,12 @@ impl State {
                 } else {
                     (None, false)
                 };
-                let next = ProjectStore::create(path.as_deref())?;
+                let create_path = path.clone();
+                let next = tokio::task::spawn_blocking(move || {
+                    ProjectStore::create(create_path.as_deref())
+                })
+                .await
+                .context("新建项目任务异常退出")??;
                 self.replace_project_with(next, next_lock, reused_current_lock, false, Some(false))
                     .await?;
             }
@@ -144,13 +167,22 @@ impl State {
                 self.store.intruder().require_sessions_resolved()?;
                 self.require_ext_released()?;
                 self.store.check_path_outside_temporary(&path)?;
-                let (next, next_lock, reused_current_lock) =
-                    if crate::is_external_archive_file(&path) {
-                        (ProjectStore::open_ext(&path, &self.cancel)?, None, false)
+                let is_ext = crate::is_external_archive_file(&path);
+                let (next_lock, reused_current_lock) = if is_ext {
+                    (None, false)
+                } else {
+                    self.acquire_project_lock_for_switch(&path)?
+                };
+                let cancel = self.cancel.clone();
+                let next = tokio::task::spawn_blocking(move || {
+                    if is_ext {
+                        ProjectStore::open_ext(&path, &cancel)
                     } else {
-                        let (lock, reused) = self.acquire_project_lock_for_switch(&path)?;
-                        (ProjectStore::open(&path)?, lock, reused)
-                    };
+                        ProjectStore::open_with_cancel(&path, &cancel)
+                    }
+                })
+                .await
+                .context("打开项目任务异常退出")??;
                 self.replace_project_with(next, next_lock, reused_current_lock, false, None)
                     .await?;
             }
@@ -196,20 +228,65 @@ impl State {
                 let save_path = path.as_deref().filter(|_| !same_path);
                 let pending_provenance = self.storage.provenance.snapshot_all();
                 let (path, total_bytes, (websocket_notes, ext_http_notes, ext_http_highlights)) =
-                    self.store.save_with_notes_and_provenance(
-                        save_path,
-                        (
-                            workspace.as_ref(),
-                            &websocket_notes,
-                            &ext_http_notes,
-                            &ext_http_highlights,
-                        ),
-                        self.storage.recovery.make_contiguous(),
-                        self.storage.websocket_recovery.make_contiguous(),
-                        &self.intruder.recovery,
-                        &pending_provenance,
-                        &self.cancel,
-                    )?;
+                    if let Some(target_path) = save_path {
+                        self.store.validate_save_inputs(
+                            (
+                                workspace.as_ref(),
+                                &websocket_notes,
+                                &ext_http_notes,
+                                &ext_http_highlights,
+                            ),
+                            self.storage.recovery.make_contiguous(),
+                            &self.intruder.recovery,
+                        )?;
+                        let backup_source = self.store.backup_source();
+                        let dest = target_path.to_path_buf();
+                        let ws_clone = workspace.clone();
+                        let ws_notes_clone = websocket_notes.clone();
+                        let http_notes_clone = ext_http_notes.clone();
+                        let highlights_clone = ext_http_highlights.clone();
+                        let records_clone = self.storage.recovery.make_contiguous().to_vec();
+                        let ws_records_clone =
+                            self.storage.websocket_recovery.make_contiguous().to_vec();
+                        let intruder_clone = self.intruder.recovery.clone();
+                        let prov_clone = pending_provenance.clone();
+                        let cancel = self.cancel.clone();
+                        let (reopened, receipts) = tokio::task::spawn_blocking(move || {
+                            ProjectStore::save_as_detached(
+                                &backup_source,
+                                &dest,
+                                (
+                                    ws_clone.as_ref(),
+                                    &ws_notes_clone,
+                                    &http_notes_clone,
+                                    &highlights_clone,
+                                ),
+                                &records_clone,
+                                &ws_records_clone,
+                                &intruder_clone,
+                                &prov_clone,
+                                &cancel,
+                            )
+                        })
+                        .await
+                        .context("另存为项目任务异常退出")??;
+                        self.store.finish_detached_save_as(reopened, receipts)?
+                    } else {
+                        self.store.save_with_notes_and_provenance(
+                            None,
+                            (
+                                workspace.as_ref(),
+                                &websocket_notes,
+                                &ext_http_notes,
+                                &ext_http_highlights,
+                            ),
+                            self.storage.recovery.make_contiguous(),
+                            self.storage.websocket_recovery.make_contiguous(),
+                            &self.intruder.recovery,
+                            &pending_provenance,
+                            &self.cancel,
+                        )?
+                    };
                 let mut live_ids: Vec<FlowId> = ext_http_notes
                     .iter()
                     .filter(|(source_id, _, _)| source_id.is_nil())
@@ -294,19 +371,46 @@ impl State {
                     cancel_watcher.cancelled().await;
                     child_trigger.cancel();
                 });
-                let result = project_lock::acquire_active_project_lock(&path)
-                    .and_then(|_slim_lock| {
-                        self.store.slim_save_as(
+                let result = match project_lock::acquire_active_project_lock(&path).and_then(
+                    |slim_lock| {
+                        let (source, old_bytes) = self.store.prepare_slim_save_as(
                             &path,
-                            &options,
                             self.storage.recovery.make_contiguous(),
-                            self.storage.websocket_recovery.make_contiguous(),
                             &self.intruder.recovery,
-                            &pending_prov,
                             &combined_cancel,
-                        )
-                    })
-                    .map_err(|err| err.to_string());
+                        )?;
+                        Ok((slim_lock, source, old_bytes))
+                    },
+                ) {
+                    Ok((_slim_lock, source, old_bytes)) => {
+                        let dest = path.clone();
+                        let opts = options.clone();
+                        let records_clone = self.storage.recovery.make_contiguous().to_vec();
+                        let ws_records_clone =
+                            self.storage.websocket_recovery.make_contiguous().to_vec();
+                        let intruder_clone = self.intruder.recovery.clone();
+                        let cancel_token = combined_cancel.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            ProjectStore::slim_save_as_detached(
+                                &source,
+                                old_bytes,
+                                &dest,
+                                &opts,
+                                &records_clone,
+                                &ws_records_clone,
+                                &intruder_clone,
+                                &pending_prov,
+                                &cancel_token,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(res) => res.map_err(|err| err.to_string()),
+                            Err(err) => Err(format!("瘦身保存任务异常退出：{err}")),
+                        }
+                    }
+                    Err(err) => Err(err.to_string()),
+                };
                 abort_guard.abort();
                 self.emit(Event::ProjectSlimSaved {
                     project: self.project,

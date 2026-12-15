@@ -10,6 +10,8 @@ mod query;
 mod tests;
 mod tree;
 
+pub(in crate::store) use query::CachedSiteMapBase;
+
 pub const MAX_SITE_MAP_NODES: usize = 4096;
 pub const MAX_SITE_MAP_DEPTH: u8 = 16;
 pub const MAX_SITE_MAP_PAGE_LIMIT: usize = 200;

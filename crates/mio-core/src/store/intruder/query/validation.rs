@@ -205,11 +205,11 @@ pub(super) fn validate_results(
     let mut baseline_completed = false;
     while let Some(row) = rows.next()? {
         check()?;
-        let result = decode_result(row)?;
+        let result = decode_result_strict(row)?;
         if let IntruderResultOutcome::Flow(summary) = &result.outcome {
-            let _: FlowSummary = retention::strict_json(row.get_ref(10)?.as_blob()?)?;
             ensure!(
-                !summary.id.is_nil() && row.get::<_, String>(2)? == summary.id.to_string(),
+                !summary.id.is_nil()
+                    && row.get_ref(2)?.as_str_or_null()? == Some(summary.id.to_string().as_str()),
                 "Intruder 原始 flow 身份编码无效"
             );
         }

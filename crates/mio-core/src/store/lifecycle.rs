@@ -1,6 +1,6 @@
 use super::*;
 
-const STORE_BUSY_TIMEOUT: Duration = Duration::from_millis(1000);
+pub(super) const STORE_BUSY_TIMEOUT: Duration = Duration::from_millis(1000);
 const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 const PERIODIC_CHECKPOINT_TRIGGER_BYTES: u64 = 16 * 1024 * 1024;
 const PERIODIC_TRUNCATE_TRIGGER_BYTES: u64 = 64 * 1024 * 1024;
@@ -173,15 +173,23 @@ impl ProjectStore {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_cancel(path, &CancellationToken::new())
+    }
+
+    pub fn open_with_cancel(path: &Path, cancel: &CancellationToken) -> Result<Self> {
+        ensure!(!cancel.is_cancelled(), "打开项目已取消");
         if crate::is_external_archive_file(path) {
             bail!("外部归档项目须通过只读导入转换，不能直接作为 MIO 项目打开；源文件未修改");
         }
         let needs_migration = {
             let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let inspect = |flags: OpenFlags| -> Result<bool> {
+                ensure!(!cancel.is_cancelled(), "打开项目已取消");
                 let ro_conn =
                     Connection::open_with_flags(path, flags).context("不能打开项目文件")?;
                 ro_conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
+                let interrupt = cancel.clone();
+                ro_conn.progress_handler(1000, Some(move || interrupt.is_cancelled()));
                 ro_conn.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
                 let ro_tx = ro_conn.unchecked_transaction()?;
                 let app_id: i32 =
@@ -212,12 +220,15 @@ impl ProjectStore {
             }
         };
         if needs_migration {
-            migrate::migrate_v1_to_v2(path)?;
+            migrate::migrate_v1_to_v2_with_cancel(path, cancel)?;
         }
+        ensure!(!cancel.is_cancelled(), "打开项目已取消");
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut connection =
             Connection::open_with_flags(path, flags).context("不能打开项目文件")?;
         connection.busy_timeout(STORE_BUSY_TIMEOUT)?;
+        let interrupt = cancel.clone();
+        connection.progress_handler(1000, Some(move || interrupt.is_cancelled()));
         connection.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
         let id = {
             let transaction = connection.unchecked_transaction()?;
@@ -245,6 +256,7 @@ impl ProjectStore {
             temporary: None,
             intruder_sessions: intruder::IntruderSessions::default(),
         };
+        store.connection.progress_handler(0, None::<fn() -> bool>);
         store.configure()?;
         store.record_opened_cache(None)?;
         Ok(store)

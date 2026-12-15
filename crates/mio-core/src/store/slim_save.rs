@@ -60,34 +60,15 @@ impl ProjectStore {
                 "瘦身快照拷贝未完成",
                 &format!("验证瘦身后的项目文件 {} 失败", destination.display()),
                 |staged| {
-                    staged.apply_pending_with_notes(
-                        (None, &[], &[], &[]),
+                    apply_staged_slim_save(
+                        staged,
+                        options,
                         records,
                         websocket_records,
                         intruder_mutations,
+                        pending_provenance,
                         cancel,
-                    )?;
-                    if !pending_provenance.is_empty() || !records.is_empty() || !websocket_records.is_empty() {
-                        let tx = staged
-                            .connection
-                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                        for (flow_id, prov) in pending_provenance {
-                            let exists: bool = tx.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM main.flows WHERE id=?1)",
-                                [flow_id.to_string()],
-                                |row| row.get(0),
-                            )?;
-                            if exists {
-                                provenance::write_flow_provenance(&tx, *flow_id, prov)?;
-                            }
-                        }
-                        super::finish_pending_records(&tx, false, false)?;
-                        tx.commit()?;
-                    }
-                    let slim_stats = apply_slim_passes(staged, options, cancel)?;
-                    ensure!(!cancel.is_cancelled(), "瘦身保存已取消");
-                    staged.connection.execute_batch("VACUUM;")?;
-                    Ok(slim_stats)
+                    )
                 },
             )?;
         verified.checkpoint()?;
@@ -100,6 +81,117 @@ impl ProjectStore {
             compacted_ext_chunks,
         })
     }
+
+    pub(crate) fn prepare_slim_save_as(
+        &self,
+        destination: &Path,
+        records: &[CapturedFlow],
+        intruder_mutations: &[IntruderMutation],
+        cancel: &CancellationToken,
+    ) -> Result<(super::ProjectBackupSource, u64)> {
+        ensure!(!cancel.is_cancelled(), "瘦身保存已取消");
+        ensure!(
+            self.path.as_deref() != Some(destination),
+            "瘦身另存为必须选择新的目标路径，不会原地覆盖当前项目"
+        );
+        for capture in records {
+            self.intruder()
+                .reject_session_flow_write(capture.record.summary.id)?;
+        }
+        for mutation in intruder_mutations {
+            if let IntruderMutation::Result {
+                result: Ok(record), ..
+            } = mutation
+            {
+                self.intruder()
+                    .reject_session_flow_write(record.summary.id)?;
+            }
+        }
+        Ok((self.backup_source(), self.total_bytes()?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn slim_save_as_detached(
+        source: &super::ProjectBackupSource,
+        old_bytes: u64,
+        destination: &Path,
+        options: &SlimSaveOptions,
+        records: &[CapturedFlow],
+        websocket_records: &[CapturedWebSocket],
+        intruder_mutations: &[IntruderMutation],
+        pending_provenance: &[(FlowId, crate::FlowProvenance)],
+        cancel: &CancellationToken,
+    ) -> Result<SlimSaveReport> {
+        ensure!(!cancel.is_cancelled(), "瘦身保存已取消");
+        let (mut verified, (removed_flows, compacted_ext_chunks)) =
+            Self::stage_backup_and_publish_from_source(
+                source,
+                destination,
+                cancel,
+                "瘦身保存已取消",
+                "瘦身快照拷贝未完成",
+                &format!("验证瘦身后的项目文件 {} 失败", destination.display()),
+                |staged| {
+                    apply_staged_slim_save(
+                        staged,
+                        options,
+                        records,
+                        websocket_records,
+                        intruder_mutations,
+                        pending_provenance,
+                        cancel,
+                    )
+                },
+            )?;
+        verified.checkpoint()?;
+        verified.close()?;
+        let new_bytes = crate::sys_metrics::measure_project_disk_bytes(destination)?;
+        Ok(SlimSaveReport {
+            old_bytes,
+            new_bytes,
+            removed_flows,
+            compacted_ext_chunks,
+        })
+    }
+}
+
+fn apply_staged_slim_save(
+    staged: &mut ProjectStore,
+    options: &SlimSaveOptions,
+    records: &[CapturedFlow],
+    websocket_records: &[CapturedWebSocket],
+    intruder_mutations: &[IntruderMutation],
+    pending_provenance: &[(FlowId, crate::FlowProvenance)],
+    cancel: &CancellationToken,
+) -> Result<(usize, usize)> {
+    staged.apply_pending_with_notes(
+        (None, &[], &[], &[]),
+        records,
+        websocket_records,
+        intruder_mutations,
+        cancel,
+    )?;
+    if !pending_provenance.is_empty() || !records.is_empty() || !websocket_records.is_empty() {
+        let tx = staged
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (flow_id, prov) in pending_provenance {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.flows WHERE id=?1)",
+                [flow_id.to_string()],
+                |row| row.get(0),
+            )?;
+            if exists {
+                provenance::write_flow_provenance(&tx, *flow_id, prov)?;
+            }
+        }
+        super::finish_pending_records(&tx, false, false)?;
+        tx.commit()?;
+    }
+    let slim_stats = apply_slim_passes(staged, options, cancel)?;
+    ensure!(!cancel.is_cancelled(), "瘦身保存已取消");
+    staged.connection.execute_batch("VACUUM;")?;
+    Ok(slim_stats)
 }
 
 fn apply_slim_passes(

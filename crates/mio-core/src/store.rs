@@ -129,6 +129,7 @@ impl From<WebSocketMessage> for CapturedWebSocket {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum IntruderMutation {
     Result {
         run: IntruderRunSummary,
@@ -236,11 +237,26 @@ pub(in crate::store) struct HistoryDeltaTracker {
     deltas: VecDeque<(u64, FlowId)>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::store) struct ValidatedIntruderRunKey {
+    pub data_version: i64,
+    pub schema_version: i64,
+    pub total_changes: i64,
+    pub run_revision: u64,
+    pub dispatched: u64,
+    pub completed: u64,
+    pub state_terminal: bool,
+    pub baseline: Option<(u64, bool)>,
+}
+
 #[derive(Default)]
 pub(in crate::store) struct StoreCache {
     pub(in crate::store) workspace: Option<WorkspaceCacheEntry>,
     pub(in crate::store) validated_schema: Option<(i64, i64)>,
     pub(in crate::store) history_deltas: HistoryDeltaTracker,
+    pub(in crate::store) validated_intruder_runs:
+        std::collections::HashMap<Uuid, ValidatedIntruderRunKey>,
+    pub(in crate::store) site_map_base: Option<Arc<target_site_map::CachedSiteMapBase>>,
 }
 
 pub(in crate::store) fn query_total_changes(conn: &Connection) -> Result<i64> {
@@ -384,6 +400,13 @@ impl ProjectStore {
         }
         Some(ids)
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProjectBackupSource {
+    pub(in crate::store) id: Uuid,
+    pub(in crate::store) source_path: PathBuf,
+    pub(in crate::store) temp_root: Option<PathBuf>,
 }
 
 pub(crate) struct ProjectStore {
