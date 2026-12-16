@@ -1858,3 +1858,49 @@ fn plugin_managed_suite_panel_clears_unsaved_on_ack_and_host_commit_handles_reve
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn last_synced_doc_rev_skips_full_value_compare_until_editor_changes(cx: &mut TestAppContext) {
+    let fixture = fixture(cx, model());
+    let raw_state = cx.read(|cx| fixture.view.read(cx).documents[&401].state.clone());
+
+    cx.update_window(fixture.window, |_, window, cx| {
+        fixture.view.update(cx, |panel, cx| {
+            assert_eq!(panel.documents[&401].fallback_compare_count.get(), 0);
+            assert_eq!(panel.documents[&902].fallback_compare_count.get(), 0);
+
+            // Snapshot update with unchanged editor revisions skips value_matches_bytes completely.
+            let mut next = model();
+            next.revision = 2;
+            panel.replace(Arc::new(next), &[], window, cx).unwrap();
+            assert!(!panel.has_unsaved_edits(cx));
+            assert_eq!(panel.clean_document_revisions(cx).len(), 2);
+            assert_eq!(panel.documents[&401].fallback_compare_count.get(), 0);
+            assert_eq!(panel.documents[&902].fallback_compare_count.get(), 0);
+
+            // Unharvested direct EditorState edit bumps document_revision, triggering fallback check.
+            raw_state.update(cx, |state, cx| {
+                state.set_value("unharvested edit", window, cx);
+            });
+            let mut incoming = model();
+            incoming.revision = 3;
+            panel.replace(Arc::new(incoming), &[], window, cx).unwrap();
+            assert_eq!(panel.documents[&401].fallback_compare_count.get(), 1);
+            assert_eq!(panel.documents[&902].fallback_compare_count.get(), 0);
+            assert!(panel.documents[&401].unsaved);
+            assert!(panel.documents[&401].pending_rebase);
+            assert_eq!(raw_state.read(cx).value().as_ref(), "unharvested edit");
+
+            // Capturing re-arms last_synced_doc_rev so subsequent snapshots use the O(1) fast path.
+            let captured = panel.capture_editor(401, window, cx).unwrap();
+            assert_eq!(captured.contents, b"unharvested edit");
+            panel.documents[&401].fallback_compare_count.set(0);
+
+            let acked = changed_raw(4, captured.revision, b"unharvested edit");
+            panel.replace(Arc::new(acked), &[captured], window, cx).unwrap();
+            assert_eq!(panel.documents[&401].fallback_compare_count.get(), 0);
+            assert_eq!(panel.documents[&902].fallback_compare_count.get(), 0);
+        });
+    })
+    .unwrap();
+}

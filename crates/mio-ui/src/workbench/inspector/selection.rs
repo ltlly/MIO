@@ -471,33 +471,90 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.inspector.selection_editor.read(cx).has_marked_text() {
+        let (has_marked, cur_rev, cur_len) = {
+            let state = self.inspector.selection_editor.read(cx);
+            (
+                state.has_marked_text(),
+                state.document_revision(),
+                state.text().len(),
+            )
+        };
+        if has_marked {
             return false;
         }
-        let identity = candidate.as_ref().map(|c| c.identity.clone());
-        let preview = candidate.as_ref().map(|c| {
-            if self.inspector.selection_identity.as_ref() == Some(&c.identity)
-                && let Some(preview) = self.inspector.selection_preview.as_ref()
-                && preview.raw_bytes == c.raw_bytes
-            {
-                preview.clone()
-            } else {
-                c.build_preview()
+        match candidate {
+            None => {
+                if self.inspector.selection_identity.is_none()
+                    && self.inspector.selection_preview.is_none()
+                    && !self.inspector.selection_manual_override
+                    && cur_len == 0
+                {
+                    self.inspector.selection_loaded = None;
+                    self.inspector.selection_editor_synced_rev = Some(cur_rev);
+                    return true;
+                }
+                self.inspector.selection_loaded = None;
+                self.inspector.selection_manual_override = false;
+                self.inspector.selection_identity = None;
+                self.inspector.selection_preview = None;
+                *self.inspector.selection_stats_cache.borrow_mut() = None;
+                let synced_rev = if cur_len == 0 {
+                    cur_rev
+                } else {
+                    self.inspector.selection_editor.update(cx, |state, cx| {
+                        state.set_value(String::new(), window, cx);
+                        state.document_revision()
+                    })
+                };
+                self.inspector.selection_editor_synced_rev = Some(synced_rev);
+                true
             }
-        });
-        let text = preview
-            .as_ref()
-            .map_or_else(String::new, |p| p.decoded.clone());
-        self.inspector.selection_loaded = preview
-            .as_ref()
-            .map(|p| (p.original_text.clone(), p.reversible_steps.clone()));
-        self.inspector.selection_manual_override = false;
-        self.inspector.selection_identity = identity;
-        self.inspector.selection_preview = preview;
-        self.inspector.selection_editor.update(cx, |state, cx| {
-            state.set_value(text, window, cx);
-        });
-        true
+            Some(c) => {
+                let same_preview = self.inspector.selection_identity.as_ref() == Some(&c.identity)
+                    && self
+                        .inspector
+                        .selection_preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.raw_bytes == c.raw_bytes);
+                if same_preview
+                    && !self.inspector.selection_manual_override
+                    && self.inspector.selection_loaded.is_some()
+                    && self.inspector.selection_editor_synced_rev == Some(cur_rev)
+                {
+                    return true;
+                }
+                let text = if same_preview {
+                    let preview = self
+                        .inspector
+                        .selection_preview
+                        .as_ref()
+                        .expect("same_preview guarantees selection_preview");
+                    self.inspector.selection_loaded = Some((
+                        preview.original_text.clone(),
+                        preview.reversible_steps.clone(),
+                    ));
+                    preview.decoded.clone()
+                } else {
+                    let preview = c.build_preview();
+                    let text = preview.decoded.clone();
+                    self.inspector.selection_loaded = Some((
+                        preview.original_text.clone(),
+                        preview.reversible_steps.clone(),
+                    ));
+                    self.inspector.selection_identity = Some(c.identity);
+                    self.inspector.selection_preview = Some(preview);
+                    *self.inspector.selection_stats_cache.borrow_mut() = None;
+                    text
+                };
+                self.inspector.selection_manual_override = false;
+                let synced_rev = self.inspector.selection_editor.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                    state.document_revision()
+                });
+                self.inspector.selection_editor_synced_rev = Some(synced_rev);
+                true
+            }
+        }
     }
 
     pub(in crate::workbench) fn sync_inspector_selection(
@@ -505,7 +562,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.inspector.selection_editor.read(cx).has_marked_text() {
+        let (has_marked, cur_rev, cur_len) = {
+            let state = self.inspector.selection_editor.read(cx);
+            (
+                state.has_marked_text(),
+                state.document_revision(),
+                state.text().len(),
+            )
+        };
+        if has_marked {
             self.inspector.last_surface_snapshot = None;
             return;
         }
@@ -515,18 +580,37 @@ impl Workbench {
         if owner_matches
             && let Some((snapshot, _)) = probe.as_ref()
             && self.inspector.last_surface_snapshot.as_ref() == Some(snapshot)
-            && let Some(preview) = self.inspector.selection_preview.as_ref()
         {
-            let text = preview.decoded.clone();
-            self.inspector.selection_loaded = Some((
-                preview.original_text.clone(),
-                preview.reversible_steps.clone(),
-            ));
-            self.inspector.selection_manual_override = false;
-            self.inspector.selection_editor.update(cx, |state, cx| {
-                state.set_value(text, window, cx);
-            });
-            return;
+            if let Some(preview) = self.inspector.selection_preview.as_ref() {
+                if !self.inspector.selection_manual_override
+                    && self.inspector.selection_loaded.is_some()
+                    && self.inspector.selection_editor_synced_rev == Some(cur_rev)
+                {
+                    return;
+                }
+                let text = preview.decoded.clone();
+                self.inspector.selection_loaded = Some((
+                    preview.original_text.clone(),
+                    preview.reversible_steps.clone(),
+                ));
+                self.inspector.selection_manual_override = false;
+                *self.inspector.selection_stats_cache.borrow_mut() = None;
+                let synced_rev = self.inspector.selection_editor.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                    state.document_revision()
+                });
+                self.inspector.selection_editor_synced_rev = Some(synced_rev);
+                return;
+            }
+            if snapshot.is_empty()
+                && self.inspector.selection_identity.is_none()
+                && !self.inspector.selection_manual_override
+                && cur_len == 0
+            {
+                self.inspector.selection_loaded = None;
+                self.inspector.selection_editor_synced_rev = Some(cur_rev);
+                return;
+            }
         }
         let candidate = self.current_inspector_selection(window, cx);
         let synced = self.apply_inspector_selection_candidate(candidate, window, cx);
@@ -784,6 +868,8 @@ impl Workbench {
                     self.inspector.selection_preview = Some(next_preview);
                     self.inspector.selection_loaded =
                         Some((editing::hex_encode(&replacement_bytes), Vec::new()));
+                    self.inspector.selection_editor_synced_rev = None;
+                    *self.inspector.selection_stats_cache.borrow_mut() = None;
                     self.inspector.selection_manual_override = false;
                     if self.tool == Tool::Repeater
                         && let Ok(true) = self.capture_drafts(window, cx)
@@ -880,6 +966,8 @@ impl Workbench {
         self.inspector.last_surface_snapshot = None;
         self.inspector.selection_preview = Some(next_preview);
         self.inspector.selection_loaded = Some((reencoded, steps));
+        self.inspector.selection_editor_synced_rev = None;
+        *self.inspector.selection_stats_cache.borrow_mut() = None;
         self.inspector.selection_manual_override = false;
         if self.tool == Tool::Repeater
             && let Ok(true) = self.capture_drafts(window, cx)
@@ -993,13 +1081,7 @@ impl Workbench {
         if !is_expanded {
             return container.into_any_element();
         }
-        let editor_value = self.inspector.selection_editor.read(cx).value().to_string();
-        let stats_label = format_selection_stats(&preview.raw_bytes, &editor_value);
-        let summary_tip = format!(
-            "编码链：{}（{}，点击重新同步选区）",
-            preview.chain_label, stats_label
-        );
-        let line_count = editor_value.lines().count().max(1);
+        let (summary_tip, line_count) = self.cached_selection_editor_stats(preview, cx);
         let wrapped_rows = if self.inspector.selection_wrap {
             self.inspector
                 .selection_editor
@@ -1039,6 +1121,46 @@ impl Workbench {
         container.into_any_element()
     }
 
+    fn cached_selection_editor_stats(
+        &self,
+        preview: &decode_ext::InspectorSelectionPreview,
+        cx: &App,
+    ) -> (SharedString, usize) {
+        let editor = self.inspector.selection_editor.read(cx);
+        let editor_doc_rev = editor.document_revision();
+        let raw_ptr = preview.raw_bytes.as_ptr() as usize;
+        let raw_len = preview.raw_bytes.len();
+        let first_raw_byte = preview.raw_bytes.first().copied();
+        if let Some(cached) = self.inspector.selection_stats_cache.borrow().as_ref()
+            && cached.editor_doc_rev == editor_doc_rev
+            && cached.raw_ptr == raw_ptr
+            && cached.raw_len == raw_len
+            && cached.first_raw_byte == first_raw_byte
+        {
+            return (cached.summary_tip.clone(), cached.line_count);
+        }
+        let (stats_label, line_count) =
+            compute_rope_selection_stats(&preview.raw_bytes, editor.text().chunks());
+        let summary_tip = SharedString::from(format!(
+            "编码链：{}（{}，点击重新同步选区）",
+            preview.chain_label, stats_label
+        ));
+        #[cfg(test)]
+        self.inspector
+            .selection_stats_compute_count
+            .set(self.inspector.selection_stats_compute_count.get() + 1);
+        *self.inspector.selection_stats_cache.borrow_mut() = Some(CachedSelectionStats {
+            editor_doc_rev,
+            raw_ptr,
+            raw_len,
+            first_raw_byte,
+            stats_label,
+            summary_tip: summary_tip.clone(),
+            line_count,
+        });
+        (summary_tip, line_count)
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn render_inspector_selection_editor_card(
@@ -1047,7 +1169,7 @@ impl Workbench {
         can_write_back: bool,
         show_transform_bar: bool,
         codec_badge: String,
-        summary_tip: String,
+        summary_tip: SharedString,
         editor_h: gpui_kit::Pixels,
         subheader_bg: gpui_kit::Hsla,
         card_body_bg: gpui_kit::Hsla,
@@ -1332,5 +1454,197 @@ impl Workbench {
                 )
             })
             .into_any_element()
+    }
+}
+
+fn compute_rope_selection_stats<'a>(
+    raw_bytes: &[u8],
+    mut chunks: impl Iterator<Item = &'a str>,
+) -> (SharedString, usize) {
+    let first = chunks.next();
+    let second = chunks.next();
+    if second.is_none() {
+        let slice = first.unwrap_or("");
+        let stats_label = SharedString::from(format_selection_stats(raw_bytes, slice));
+        let line_count = slice.lines().count().max(1);
+        return (stats_label, line_count);
+    }
+    let mut char_len = 0usize;
+    let mut first_char = None;
+    let mut newline_count = 0usize;
+    let mut last_byte = None;
+    for chunk in first.into_iter().chain(second).chain(chunks) {
+        if first_char.is_none() {
+            first_char = chunk.chars().next();
+        }
+        char_len += chunk.chars().count();
+        newline_count += chunk.as_bytes().iter().filter(|&&b| b == b'\n').count();
+        if let Some(&b) = chunk.as_bytes().last() {
+            last_byte = Some(b);
+        }
+    }
+    let line_count = match last_byte {
+        None => 1,
+        Some(b'\n') => newline_count.max(1),
+        Some(_) => newline_count + 1,
+    };
+    let byte_len = raw_bytes.len();
+    let stats_label = if byte_len == 1 {
+        let code = raw_bytes[0];
+        format!("1 字节 · {char_len} 字符 · 0x{code:02X} / {code}")
+    } else if char_len == 1
+        && let Some(ch) = first_char
+    {
+        let cp = u32::from(ch);
+        format!("{byte_len} 字节 · 1 字符 · U+{cp:04X} / {cp}")
+    } else {
+        format!("{byte_len} 字节 · {char_len} 字符")
+    };
+    (SharedString::from(stats_label), line_count)
+}
+
+#[cfg(test)]
+mod selection_perf_tests {
+    use super::*;
+    use crate::workbench::tests::{drain, fixture, tab};
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt;
+
+    #[test]
+    fn compute_rope_selection_stats_matches_format_selection_stats_and_lines() {
+        let cases: &[(&[u8], &[&str])] = &[
+            (b"", &[]),
+            (b"A", &["A"]),
+            (b"A", &["", "A"]),
+            ("中".as_bytes(), &["", "中"]),
+            (b"a\n", &["a", "\n"]),
+            (b"a\nb\n", &["a\n", "b\n"]),
+            (b"a\r\nb\r\nc", &["a\r", "\nb\r\n", "c"]),
+            (b"\n\n", &["\n", "\n"]),
+        ];
+        for &(raw, chunks) in cases {
+            let joined: String = chunks.iter().copied().collect();
+            let (label, lines) = compute_rope_selection_stats(raw, chunks.iter().copied());
+            assert_eq!(label.as_ref(), format_selection_stats(raw, &joined));
+            assert_eq!(lines, joined.lines().count().max(1));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn inspector_selection_stats_cache_reuses_across_frames_and_invalidates_on_edit(
+        cx: &mut TestAppContext,
+    ) {
+        let mut initial = tab("Selection Cache");
+        initial.draft.raw =
+            b"GET /items?tok=eyJ1c2VyIjoiYWxpY2UifQ%3D%3D HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                .to_vec();
+        let tab_id = initial.id;
+        let mut f = fixture(cx, vec![initial], 64);
+        drain(&mut f.commands);
+
+        cx.update_window(f.window, |_, window, cx| {
+            window.click("tool-repeater", cx);
+            window.click("inspector-toggle", cx);
+            window.render_frame(cx);
+            f.view.update(cx, |view, cx| {
+                let editors = view.tab_editors.get(&tab_id).unwrap();
+                editors
+                    .request
+                    .raw
+                    .update(cx, |state, cx| state.set_selected_range(15..43, cx));
+            });
+            window.render_frame(cx);
+            assert!(window.find("inspector-section-selection").visible());
+            window.click("inspector-section-selection", cx);
+            window.render_frame(cx);
+
+            let count_after_first = f
+                .view
+                .read(cx)
+                .inspector
+                .selection_stats_compute_count
+                .get();
+            assert_eq!(count_after_first, 1);
+
+            // Re-rendering without editing must hit the stats cache without recomputing.
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                f.view
+                    .read(cx)
+                    .inspector
+                    .selection_stats_compute_count
+                    .get(),
+                1
+            );
+
+            // Redundant sync with unchanged surface snapshot & editor revision is a no-op.
+            let rev_before_sync = f
+                .view
+                .read(cx)
+                .inspector
+                .selection_editor
+                .read(cx)
+                .document_revision();
+            f.view.update(cx, |view, cx| {
+                view.sync_inspector_selection(window, cx);
+            });
+            assert_eq!(
+                f.view
+                    .read(cx)
+                    .inspector
+                    .selection_editor
+                    .read(cx)
+                    .document_revision(),
+                rev_before_sync
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                f.view
+                    .read(cx)
+                    .inspector
+                    .selection_stats_compute_count
+                    .get(),
+                1
+            );
+
+            // Editing selection_editor invalidates the stats cache and updates line_count.
+            f.view.update(cx, |view, cx| {
+                view.inspector.selection_editor.update(cx, |state, cx| {
+                    state.set_value("line1\nline2\nline3", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                f.view
+                    .read(cx)
+                    .inspector
+                    .selection_stats_compute_count
+                    .get(),
+                2
+            );
+            assert_eq!(
+                f.view
+                    .read(cx)
+                    .inspector
+                    .selection_stats_cache
+                    .borrow()
+                    .as_ref()
+                    .map(|c| c.line_count),
+                Some(3)
+            );
+
+            // Subsequent frame with no new edits hits the updated cache.
+            window.render_frame(cx);
+            assert_eq!(
+                f.view
+                    .read(cx)
+                    .inspector
+                    .selection_stats_compute_count
+                    .get(),
+                2
+            );
+        })
+        .unwrap();
     }
 }

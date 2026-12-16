@@ -78,6 +78,17 @@ struct CachedInspectorEntry {
 type ParsedInspectorCache = RefCell<Option<CachedInspectorEntry>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CachedSelectionStats {
+    pub(super) editor_doc_rev: u64,
+    pub(super) raw_ptr: usize,
+    pub(super) raw_len: usize,
+    pub(super) first_raw_byte: Option<u8>,
+    pub(super) stats_label: SharedString,
+    pub(super) summary_tip: SharedString,
+    pub(super) line_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct InspectorOwnerKey {
     tool: Tool,
     proxy_page: ProxyPage,
@@ -143,6 +154,10 @@ pub(crate) struct InspectorPane {
     value_input: Entity<InputState>,
     selection_editor: Entity<EditorState>,
     selection_loaded: Option<(String, Vec<InspectorSelectionCodec>)>,
+    pub(super) selection_editor_synced_rev: Option<u64>,
+    pub(super) selection_stats_cache: RefCell<Option<CachedSelectionStats>>,
+    #[cfg(test)]
+    pub(super) selection_stats_compute_count: std::cell::Cell<usize>,
     pub(super) selection_manual_override: bool,
     parsed_cache: ParsedInspectorCache,
 }
@@ -207,6 +222,10 @@ impl InspectorPane {
             value_input,
             selection_editor,
             selection_loaded: None,
+            selection_editor_synced_rev: None,
+            selection_stats_cache: RefCell::new(None),
+            #[cfg(test)]
+            selection_stats_compute_count: std::cell::Cell::new(0),
             selection_manual_override: false,
             parsed_cache: RefCell::new(None),
         }
@@ -225,6 +244,8 @@ impl InspectorPane {
         self.dismissed_selection = None;
         self.last_owner_key = None;
         self.selection_loaded = None;
+        self.selection_editor_synced_rev = None;
+        *self.selection_stats_cache.borrow_mut() = None;
         self.selection_manual_override = false;
         *self.parsed_cache.borrow_mut() = None;
     }

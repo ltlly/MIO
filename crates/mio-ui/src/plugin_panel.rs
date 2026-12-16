@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::Arc,
@@ -55,6 +55,13 @@ pub(crate) enum PanelSaveMode {
     PluginManaged,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::plugin_panel) struct SyncedDocRev {
+    pub(in crate::plugin_panel) snapshot_revision: u64,
+    pub(in crate::plugin_panel) editor_doc_rev: u64,
+    pub(in crate::plugin_panel) format: EditorFormat,
+}
+
 pub(in crate::plugin_panel) struct Document {
     node_id: u64,
     label: String,
@@ -66,12 +73,56 @@ pub(in crate::plugin_panel) struct Document {
     live: bool,
     unsaved: bool,
     pending_rebase: bool,
+    last_synced_doc_rev: Cell<Option<SyncedDocRev>>,
+    #[cfg(test)]
+    fallback_compare_count: Cell<usize>,
     selection_seq: Rc<Cell<u64>>,
     _subscription: Subscription,
     _selection_subscription: Subscription,
 }
 
 impl Document {
+    pub(in crate::plugin_panel) fn is_synced_rev(&self, editor_doc_rev: u64) -> bool {
+        !self.pending_rebase
+            && self.last_synced_doc_rev.get()
+                == Some(SyncedDocRev {
+                    snapshot_revision: self.snapshot.revision,
+                    editor_doc_rev,
+                    format: self.format,
+                })
+    }
+
+    pub(in crate::plugin_panel) fn mark_synced_rev(&self, editor_doc_rev: u64) {
+        self.last_synced_doc_rev.set(Some(SyncedDocRev {
+            snapshot_revision: self.snapshot.revision,
+            editor_doc_rev,
+            format: self.format,
+        }));
+    }
+
+    pub(in crate::plugin_panel) fn clear_synced_rev(&self) {
+        self.last_synced_doc_rev.set(None);
+    }
+
+    pub(in crate::plugin_panel) fn state_matches_snapshot(&self, state: &EditorState) -> bool {
+        let doc_rev = state.document_revision();
+        if self.is_synced_rev(doc_rev) {
+            return true;
+        }
+        #[cfg(test)]
+        self.fallback_compare_count
+            .set(self.fallback_compare_count.get() + 1);
+        let matches = value_matches_bytes(
+            state.value().as_ref(),
+            &self.snapshot.contents,
+            self.format,
+        );
+        if matches && !self.pending_rebase && !state.has_marked_text() {
+            self.mark_synced_rev(doc_rev);
+        }
+        matches
+    }
+
     pub(in crate::plugin_panel) fn retains_local(
         &self,
         editor: &panel::Editor,
@@ -445,6 +496,7 @@ impl Table {
 pub(in crate::plugin_panel) struct Drawing {
     model: panel::Canvas,
     prepared: Option<Arc<canvas::PreparedCanvas>>,
+    shaped_text: Rc<RefCell<canvas::CanvasShapedTextCache>>,
     images: Arc<Vec<Arc<RenderImage>>>,
     error: Option<String>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -596,11 +648,7 @@ impl NativePanel {
             let state = document.state.read(cx);
             document.unsaved
                 || state.has_marked_text()
-                || !value_matches_bytes(
-                    state.value().as_ref(),
-                    &document.snapshot.contents,
-                    document.format,
-                )
+                || !document.state_matches_snapshot(state)
         })
     }
 
@@ -613,11 +661,7 @@ impl NativePanel {
                     && !document.read_only
                     && !document.pending_rebase
                     && !state.has_marked_text()
-                    && value_matches_bytes(
-                        state.value().as_ref(),
-                        &document.snapshot.contents,
-                        document.format,
-                    );
+                    && document.state_matches_snapshot(state);
                 synced.then_some((id, document.snapshot.revision))
             })
             .collect()
@@ -959,7 +1003,10 @@ pub(in crate::plugin_panel) fn capture_document(
     cx: &mut App,
 ) -> Result<EditorSnapshot, String> {
     let value = editing::snapshot(&document.state, window, cx).map_err(str::to_owned)?;
-    let raw_selection = document.state.read(cx).selected_range();
+    let (doc_rev, raw_selection) = {
+        let state = document.state.read(cx);
+        (state.document_revision(), state.selected_range())
+    };
     let start_idx = raw_selection.start.min(value.len());
     let end_idx = raw_selection.end.min(value.len()).max(start_idx);
     let (contents, start, end) = match document.format {
@@ -1005,6 +1052,11 @@ pub(in crate::plugin_panel) fn capture_document(
         selection_end: end as u64,
     };
     snapshot.validate()?;
+    document.last_synced_doc_rev.set(Some(SyncedDocRev {
+        snapshot_revision: snapshot.revision,
+        editor_doc_rev: doc_rev,
+        format: document.format,
+    }));
     Ok(snapshot)
 }
 

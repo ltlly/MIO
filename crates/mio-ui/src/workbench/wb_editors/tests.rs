@@ -770,3 +770,149 @@ fn hex_grid_in_place_edit_marks_repeater_tab_dirty(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[test]
+fn response_visual_caps_large_json_xml_plaintext_and_html_previews_while_preserving_browser_body() {
+    // 1. Large JSON (> 128 KiB) with multi-byte UTF-8 characters.
+    let json_body = format!("{{\"payload\":\"{}\"}}", "测试数据".repeat(25_000));
+    assert!(json_body.len() > response_visual::MAX_RENDER_PREVIEW_BYTES);
+    let json_raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{json_body}"
+    );
+    let json_cached =
+        response_visual::CachedRenderedResponse::from_raw_without_image(json_raw.as_bytes());
+    let json_preview = json_cached.preview_text().expect("JSON preview text");
+    assert!(
+        json_preview.len() < response_visual::MAX_RENDER_PREVIEW_BYTES + 512,
+        "JSON preview must be bounded, got {} bytes",
+        json_preview.len()
+    );
+    assert!(json_preview.contains("预览已截断"));
+    assert!(json_preview.contains(&format!("{} 字节", json_body.len())));
+    assert!(json_preview.contains("Raw/Pretty"));
+    assert_eq!(json_cached.body_for_browser(), json_body.as_bytes());
+
+    // 2. Large XML (> 128 KiB): both many-node XML and giant single-leaf XML.
+    let xml_body = format!(
+        "<root>{}</root>",
+        "<item>0123456789abcdef</item>".repeat(6_000)
+    );
+    assert!(xml_body.len() > response_visual::MAX_RENDER_PREVIEW_BYTES);
+    let xml_raw = format!("HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n{xml_body}");
+    let xml_cached =
+        response_visual::CachedRenderedResponse::from_raw_without_image(xml_raw.as_bytes());
+    let xml_preview = xml_cached.preview_text().expect("XML preview text");
+    assert!(
+        xml_preview.len() < response_visual::MAX_RENDER_PREVIEW_BYTES + 512,
+        "XML preview must be bounded, got {} bytes",
+        xml_preview.len()
+    );
+    assert!(xml_preview.contains("预览已截断"));
+    assert!(xml_preview.contains(&format!("{} 字节", xml_body.len())));
+    assert_eq!(xml_cached.body_for_browser(), xml_body.as_bytes());
+
+    let giant_leaf_xml = format!("<root><blob>{}</blob></root>", "数据".repeat(30_000));
+    assert!(giant_leaf_xml.len() > response_visual::MAX_RENDER_PREVIEW_BYTES);
+    let giant_leaf_raw =
+        format!("HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n{giant_leaf_xml}");
+    let giant_leaf_cached =
+        response_visual::CachedRenderedResponse::from_raw_without_image(giant_leaf_raw.as_bytes());
+    let giant_leaf_preview = giant_leaf_cached.preview_text().expect("giant XML preview");
+    assert!(giant_leaf_preview.len() < response_visual::MAX_RENDER_PREVIEW_BYTES + 512);
+    assert!(giant_leaf_preview.contains("预览已截断"));
+    assert!(giant_leaf_preview.contains(&format!("{} 字节", giant_leaf_xml.len())));
+    assert_eq!(giant_leaf_cached.body_for_browser(), giant_leaf_xml.as_bytes());
+
+    // 3. Large PlainText (> 128 KiB), both via parser and direct oversized summary.
+    let plain_body = "plain-line-0123456789\n".repeat(10_000);
+    assert!(plain_body.len() > response_visual::MAX_RENDER_PREVIEW_BYTES);
+    let plain_raw = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n{plain_body}");
+    let plain_cached =
+        response_visual::CachedRenderedResponse::from_raw_without_image(plain_raw.as_bytes());
+    let plain_preview = plain_cached.preview_text().expect("PlainText preview text");
+    assert!(plain_preview.len() < response_visual::MAX_RENDER_PREVIEW_BYTES + 512);
+    assert!(plain_preview.contains("预览已截断"));
+    assert!(plain_preview.contains(&format!("{} 字节", plain_body.len())));
+    assert_eq!(plain_cached.body_for_browser(), plain_body.as_bytes());
+
+    let direct_plain = response_visual::CachedRenderedDisplay::from_summary(
+        editing::RenderedBodySummary::PlainText {
+            text: plain_body.clone(),
+            byte_len: plain_body.len(),
+        },
+        plain_body.len(),
+    );
+    match direct_plain {
+        response_visual::CachedRenderedDisplay::PlainText { text, .. } => {
+            assert!(text.len() < response_visual::MAX_RENDER_PREVIEW_BYTES + 512);
+            assert!(text.contains("预览已截断"));
+        }
+        _ => panic!("expected PlainText display"),
+    }
+
+    // 4. Large HTML paragraph (> 128 KiB).
+    let html_body = format!(
+        "<!DOCTYPE html><html><body><p>{}</p></body></html>",
+        "html-chunk-".repeat(20_000)
+    );
+    assert!(html_body.len() > response_visual::MAX_RENDER_PREVIEW_BYTES);
+    let html_raw = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n{html_body}");
+    let html_cached =
+        response_visual::CachedRenderedResponse::from_raw_without_image(html_raw.as_bytes());
+    let paragraphs = html_cached.html_paragraphs().expect("HTML paragraphs");
+    let total_rendered: usize = paragraphs.iter().map(|p| p.len()).sum();
+    assert!(total_rendered < response_visual::MAX_RENDER_PREVIEW_BYTES + 1024);
+    assert!(paragraphs.iter().any(|p| p.contains("预览已截断")));
+    assert_eq!(html_cached.body_for_browser(), html_body.as_bytes());
+}
+
+#[gpui_kit::test]
+fn response_visual_render_card_reuses_cached_large_json_preview_across_frames(
+    cx: &mut TestAppContext,
+) {
+    let initial = tab("大 JSON 渲染缓存");
+    let tab_id = initial.id;
+    let mut f = fixture(cx, vec![initial], 64);
+    drain(&mut f.commands);
+
+    let json_body = format!("{{\"items\":\"{}\"}}", "abcdefghij".repeat(20_000));
+    let raw_response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json_body}",
+        json_body.len()
+    );
+
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("tool-repeater", cx);
+        f.view.update(cx, |view, cx| {
+            view.tab_editors
+                .get_mut(&tab_id)
+                .unwrap()
+                .response
+                .load(raw_response.as_bytes(), window, cx);
+        });
+        window.render_frame(cx);
+        window.click("repeater-response-render", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("repeater-response-render-card").is_some());
+        window.render_frame(cx);
+
+        let cache = f
+            .view
+            .read(cx)
+            .editor_ui_caches
+            .rendered_response_cache
+            .borrow();
+        let entry = cache
+            .last()
+            .and_then(|(_, val)| val.as_ref())
+            .expect("rendered response must be cached");
+        assert!(
+            entry
+                .preview_text()
+                .is_some_and(|preview| preview.contains("预览已截断")
+                    && preview.len() < response_visual::MAX_RENDER_PREVIEW_BYTES + 512)
+        );
+        assert_eq!(entry.body_for_browser(), json_body.as_bytes());
+    })
+    .unwrap();
+}

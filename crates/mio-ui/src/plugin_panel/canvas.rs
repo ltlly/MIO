@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, Bounds, ContentMask, Context, Corners, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, SharedString,
-    TestSupportExt, TextAlign, TextRun, accesskit::Role, canvas, div, fill, point, prelude::*, px,
+    AnyElement, Bounds, ContentMask, Context, Corners, Font, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, RenderImage,
+    ShapedLine, SharedString, TestSupportExt, TextAlign, TextRun, Window, accesskit::Role, canvas,
+    div, fill, point, prelude::*, px,
 };
 use mio_core::panel::{Canvas, PointerPhase, Rect, draw_command};
 
@@ -52,6 +53,99 @@ pub(in crate::plugin_panel) enum PreparedCommand {
 pub(in crate::plugin_panel) struct PreparedCanvas {
     pub(in crate::plugin_panel) commands: Vec<PreparedCommand>,
     pub(in crate::plugin_panel) image_count: usize,
+    pub(in crate::plugin_panel) has_text: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CanvasTextCacheKey {
+    theme_dark: bool,
+    font: Font,
+    scale_factor_bits: u32,
+}
+
+struct CachedShapedLine {
+    line: ShapedLine,
+    local_origin: Point<Pixels>,
+    font_size: Pixels,
+}
+
+#[derive(Default)]
+pub(in crate::plugin_panel) struct CanvasShapedTextCache {
+    key: Option<CanvasTextCacheKey>,
+    entries: Vec<Vec<CachedShapedLine>>,
+    #[cfg(test)]
+    pub(in crate::plugin_panel) shape_builds: usize,
+}
+
+impl CanvasShapedTextCache {
+    pub(in crate::plugin_panel) fn clear(&mut self) {
+        self.key = None;
+        self.entries.clear();
+    }
+
+    fn ensure_shaped(
+        &mut self,
+        prepared: &PreparedCanvas,
+        key: CanvasTextCacheKey,
+        window: &mut Window,
+    ) {
+        if self.key.as_ref() == Some(&key) {
+            return;
+        }
+        self.entries.clear();
+        let text_system = window.text_system();
+        for command in &prepared.commands {
+            let PreparedCommand::Text {
+                origin: text_origin,
+                text,
+                font_size,
+                tone: tone_val,
+                ..
+            } = command
+            else {
+                continue;
+            };
+            let mut lines = Vec::new();
+            if !text.is_empty() {
+                let color = tone(*tone_val);
+                let size = px(*font_size);
+                let line_height = size * 1.25;
+                for (line_idx, segment) in text.split('\n').enumerate() {
+                    if segment.is_empty() {
+                        continue;
+                    }
+                    let run = TextRun {
+                        len: segment.len(),
+                        font: key.font.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = text_system.shape_line(
+                        SharedString::from(segment.to_owned()),
+                        size,
+                        &[run],
+                        None,
+                    );
+                    lines.push(CachedShapedLine {
+                        line,
+                        local_origin: point(
+                            text_origin.x,
+                            text_origin.y + line_height * (line_idx as f32),
+                        ),
+                        font_size: size,
+                    });
+                }
+            }
+            self.entries.push(lines);
+        }
+        self.key = Some(key);
+        #[cfg(test)]
+        {
+            self.shape_builds += 1;
+        }
+    }
 }
 
 fn multiply(a: Matrix, b: Matrix) -> Result<Matrix, String> {
@@ -179,6 +273,7 @@ pub(in crate::plugin_panel) fn prepare_canvas(
     let mut matrices = vec![IDENTITY];
     let mut clips: Vec<Bounds<Pixels>> = Vec::new();
     let mut next_image_index = 0usize;
+    let mut has_text = false;
 
     for command in &canvas.commands {
         let matrix = *matrices.last().expect("identity matrix remains");
@@ -286,6 +381,7 @@ pub(in crate::plugin_panel) fn prepare_canvas(
                 } else {
                     value.size
                 };
+                has_text = true;
                 prepared.push(PreparedCommand::Text {
                     origin: transformed_origin,
                     text: SharedString::from(value.text.clone()),
@@ -301,6 +397,7 @@ pub(in crate::plugin_panel) fn prepare_canvas(
     Ok(PreparedCanvas {
         commands: prepared,
         image_count,
+        has_text,
     })
 }
 
@@ -339,6 +436,7 @@ impl NativePanel {
         let drawing = &self.drawings[&id];
         let bounds = drawing.bounds.clone();
         let prepared = drawing.prepared.clone();
+        let shaped_text = drawing.shaped_text.clone();
         let images = drawing.images.clone();
         let awaiting_images = drawing
             .prepared
@@ -376,8 +474,28 @@ impl NativePanel {
                         let Some(prepared) = prepared.as_ref() else {
                             return;
                         };
+                        let text_cache = if prepared.has_text {
+                            let key = CanvasTextCacheKey {
+                                theme_dark: theme::is_dark(),
+                                font: window.text_style().font(),
+                                scale_factor_bits: window.scale_factor().to_bits(),
+                            };
+                            let mut cache = shaped_text.borrow_mut();
+                            cache.ensure_shaped(prepared, key, window);
+                            Some(cache)
+                        } else {
+                            None
+                        };
+                        let mut text_cmd_idx = 0usize;
                         let origin = canvas_bounds.origin;
                         for command in &prepared.commands {
+                            let current_text_idx = if matches!(command, PreparedCommand::Text { .. }) {
+                                let idx = text_cmd_idx;
+                                text_cmd_idx += 1;
+                                idx
+                            } else {
+                                0
+                            };
                             let clip = match command {
                                 PreparedCommand::Quad { clip, .. }
                                 | PreparedCommand::Polygon { clip, .. }
@@ -455,51 +573,22 @@ impl NativePanel {
                                             window.paint_path(path, color);
                                         }
                                     }
-                                    PreparedCommand::Text {
-                                        origin: text_origin,
-                                        text,
-                                        font_size,
-                                        tone: tone_val,
-                                        ..
-                                    } => {
-                                        if text.is_empty() {
-                                            return;
-                                        }
-                                        let color = tone(*tone_val);
-                                        let font = window.text_style().font();
-                                        let size = px(*font_size);
-                                        let line_height = size * 1.25;
-                                        let base = offset_point(*text_origin, origin);
-                                        for (line_idx, segment) in text.split('\n').enumerate() {
-                                            if segment.is_empty() {
-                                                continue;
+                                    PreparedCommand::Text { .. } => {
+                                        if let Some(cache) = text_cache.as_deref()
+                                            && let Some(lines) = cache.entries.get(current_text_idx)
+                                        {
+                                            for shaped in lines {
+                                                let line_origin =
+                                                    offset_point(shaped.local_origin, origin);
+                                                let _ = shaped.line.paint(
+                                                    line_origin,
+                                                    shaped.font_size,
+                                                    TextAlign::Left,
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
                                             }
-                                            let run = TextRun {
-                                                len: segment.len(),
-                                                font: font.clone(),
-                                                color,
-                                                background_color: None,
-                                                underline: None,
-                                                strikethrough: None,
-                                            };
-                                            let line = window.text_system().shape_line(
-                                                SharedString::from(segment.to_owned()),
-                                                size,
-                                                &[run],
-                                                None,
-                                            );
-                                            let line_origin = point(
-                                                base.x,
-                                                base.y + line_height * (line_idx as f32),
-                                            );
-                                            let _ = line.paint(
-                                                line_origin,
-                                                size,
-                                                TextAlign::Left,
-                                                None,
-                                                window,
-                                                cx,
-                                            );
                                         }
                                     }
                                     PreparedCommand::Image {
@@ -824,6 +913,97 @@ mod tests {
         let fixture = crate::plugin_panel::tests::fixture(cx, snapshot);
         cx.update_window(fixture.window, |_, window, cx| {
             window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn native_canvas_caches_shaped_text_across_frames_and_invalidates_on_theme_change(
+        cx: &mut TestAppContext,
+    ) {
+        let make_snapshot = |revision: u64, text: &str| PanelSnapshot {
+            revision,
+            title: "Cached Text Canvas".into(),
+            root: Some(Node::new(
+                44,
+                "Canvas",
+                node::Kind::Canvas(Canvas {
+                    width: 180.,
+                    height: 120.,
+                    hit_regions: vec![],
+                    commands: vec![DrawCommand {
+                        op: Some(draw_command::Op::Text(DrawText {
+                            origin: Some(Point { x: 6., y: 8. }),
+                            text: text.into(),
+                            tone: Tone::Foreground as i32,
+                            size: 12.,
+                        })),
+                    }],
+                }),
+            )),
+        };
+        let fixture = crate::plugin_panel::tests::fixture(cx, make_snapshot(1, "alpha\nbeta"));
+        cx.update_window(fixture.window, |_, window, cx| {
+            // fixture() already rendered one frame.
+            let initial_builds = fixture.view.read(cx).drawings[&44]
+                .shaped_text
+                .borrow()
+                .shape_builds;
+            assert_eq!(initial_builds, 1);
+
+            // Repeated paint frames with unchanged theme/font/scale reuse shaped lines.
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                fixture.view.read(cx).drawings[&44]
+                    .shaped_text
+                    .borrow()
+                    .shape_builds,
+                1
+            );
+
+            // Switching theme invalidates shaped text cache so foreground color updates.
+            theme::apply_user_display(
+                &mio_core::UserDisplaySettings {
+                    theme: mio_core::UserThemeMode::Dark,
+                    ..mio_core::UserDisplaySettings::default()
+                },
+                &mio_core::UserMessageEditorSettings::default(),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                fixture.view.read(cx).drawings[&44]
+                    .shaped_text
+                    .borrow()
+                    .shape_builds,
+                2
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                fixture.view.read(cx).drawings[&44]
+                    .shaped_text
+                    .borrow()
+                    .shape_builds,
+                2
+            );
+
+            // Updating canvas commands clears the cache and reshapes once.
+            fixture.view.update(cx, |panel, cx| {
+                panel
+                    .replace(Arc::new(make_snapshot(2, "gamma\ndelta")), &[], window, cx)
+                    .unwrap();
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                fixture.view.read(cx).drawings[&44]
+                    .shaped_text
+                    .borrow()
+                    .shape_builds,
+                3
+            );
+
+            theme::init(cx);
         })
         .unwrap();
     }

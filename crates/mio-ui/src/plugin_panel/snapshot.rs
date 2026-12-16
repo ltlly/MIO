@@ -34,21 +34,35 @@ impl NativePanel {
         };
         walk(root, &mut nodes);
         let ids: HashSet<_> = nodes.iter().map(|node| node.id).collect();
+        let mut doc_revs = HashMap::with_capacity(self.documents.len());
         let pending_input: HashSet<_> = self
             .documents
             .iter()
             .filter_map(|(id, document)| {
-                document
-                    .state
-                    .update(cx, |state, cx| {
-                        state.marked_text_range(window, cx).is_some()
-                            || !value_matches_bytes(
-                                state.value().as_ref(),
-                                &document.snapshot.contents,
-                                document.format,
-                            )
-                    })
-                    .then_some(*id)
+                let (has_pending, doc_rev) = document.state.update(cx, |state, cx| {
+                    let doc_rev = state.document_revision();
+                    if state.marked_text_range(window, cx).is_some() {
+                        return (true, doc_rev);
+                    }
+                    if document.is_synced_rev(doc_rev) {
+                        return (false, doc_rev);
+                    }
+                    #[cfg(test)]
+                    document
+                        .fallback_compare_count
+                        .set(document.fallback_compare_count.get() + 1);
+                    let matches = value_matches_bytes(
+                        state.value().as_ref(),
+                        &document.snapshot.contents,
+                        document.format,
+                    );
+                    if matches && !document.pending_rebase {
+                        document.mark_synced_rev(doc_rev);
+                    }
+                    (!matches, doc_rev)
+                });
+                doc_revs.insert(*id, doc_rev);
+                has_pending.then_some(*id)
             })
             .collect();
         let mut rebased = Vec::new();
@@ -77,9 +91,9 @@ impl NativePanel {
                             && editor.revision >= document.snapshot.revision
                             && (editor.revision > document.snapshot.revision || same)
                         {
-                            if !same {
+                            let synced_rev = if !same {
                                 let value = display_bytes(&editor.contents, format);
-                                document.state.update(cx, |state, cx| {
+                                Some(document.state.update(cx, |state, cx| {
                                     let selection = state.selected_range();
                                     let start = value
                                         .floor_char_boundary(selection.start.min(value.len()));
@@ -88,11 +102,19 @@ impl NativePanel {
                                         .max(start);
                                     state.set_value(value, window, cx);
                                     state.set_selected_range(start..end, cx);
-                                });
-                            }
+                                    state.document_revision()
+                                }))
+                            } else {
+                                doc_revs.get(&editor.document_id).copied()
+                            };
                             document.format = format;
                             document.snapshot = initial_snapshot(editor);
                             document.pending_rebase = false;
+                            if let Some(doc_rev) = synced_rev {
+                                document.mark_synced_rev(doc_rev);
+                            } else {
+                                document.clear_synced_rev();
+                            }
                             match self.save_mode {
                                 PanelSaveMode::PluginManaged => {
                                     document.saved_contents = (editor.contents.clone(), format);
@@ -113,6 +135,7 @@ impl NativePanel {
                                 // Marked text and partial Hex stay native until a safe capture.
                                 document.snapshot.revision = editor.revision;
                                 document.pending_rebase = true;
+                                document.clear_synced_rev();
                             } else {
                                 document.snapshot.revision = editor
                                     .revision
@@ -120,12 +143,18 @@ impl NativePanel {
                                     .ok_or("编辑器 revision 已溢出。")?;
                                 rebased.push((node.id, document.snapshot.clone()));
                                 document.pending_rebase = false;
+                                if let Some(&doc_rev) = doc_revs.get(&editor.document_id) {
+                                    document.mark_synced_rev(doc_rev);
+                                } else {
+                                    document.clear_synced_rev();
+                                }
                             }
                         }
                     } else {
                         let state = editing::new_editor(window, cx);
-                        state.update(cx, |state, cx| {
-                            state.set_value(display_bytes(&editor.contents, format), window, cx)
+                        let initial_doc_rev = state.update(cx, |state, cx| {
+                            state.set_value(display_bytes(&editor.contents, format), window, cx);
+                            state.document_revision()
                         });
                         let id = editor.document_id;
                         let subscription =
@@ -168,6 +197,13 @@ impl NativePanel {
                                 live: true,
                                 unsaved: false,
                                 pending_rebase: false,
+                                last_synced_doc_rev: Cell::new(Some(SyncedDocRev {
+                                    snapshot_revision: editor.revision,
+                                    editor_doc_rev: initial_doc_rev,
+                                    format,
+                                })),
+                                #[cfg(test)]
+                                fallback_compare_count: Cell::new(0),
                                 selection_seq,
                                 _subscription: subscription,
                                 _selection_subscription: selection_subscription,
@@ -244,6 +280,7 @@ impl NativePanel {
                     let entry = self.drawings.entry(node.id).or_insert_with(|| Drawing {
                         model: model.clone(),
                         prepared: None,
+                        shaped_text: Rc::new(RefCell::new(canvas::CanvasShapedTextCache::default())),
                         images: Arc::new(Vec::new()),
                         error: None,
                         bounds: Rc::new(Cell::new(Bounds::default())),
@@ -254,6 +291,7 @@ impl NativePanel {
                     if entry.model != *model {
                         entry.model = model.clone();
                         entry.prepared = None;
+                        entry.shaped_text.borrow_mut().clear();
                         entry.images = Arc::new(Vec::new());
                         entry.dirty = true;
                         entry.error = None;
@@ -377,6 +415,7 @@ impl NativePanel {
         for (id, drawing) in &mut self.drawings {
             if !visible.contains(id) {
                 drawing.prepared = None;
+                drawing.shaped_text.borrow_mut().clear();
                 drawing.images = Arc::new(Vec::new());
                 drawing.dirty = true;
             }
@@ -405,6 +444,7 @@ impl NativePanel {
                 Ok(prepared) => {
                     let has_images = prepared.image_count > 0;
                     drawing.prepared = Some(Arc::new(prepared));
+                    drawing.shaped_text.borrow_mut().clear();
                     drawing.images = Arc::new(Vec::new());
                     drawing.error = None;
                     if has_images {
@@ -415,6 +455,7 @@ impl NativePanel {
                 }
                 Err(error) => {
                     drawing.prepared = None;
+                    drawing.shaped_text.borrow_mut().clear();
                     drawing.images = Arc::new(Vec::new());
                     drawing.error = Some(error);
                     drawing.dirty = false;
@@ -455,6 +496,7 @@ impl NativePanel {
                             }
                             Err(error) => {
                                 drawing.prepared = None;
+                                drawing.shaped_text.borrow_mut().clear();
                                 drawing.images = Arc::new(Vec::new());
                                 drawing.error = Some(error);
                             }
