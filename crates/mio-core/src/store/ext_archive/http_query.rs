@@ -800,7 +800,14 @@ fn query_connection_cached(
     if let Some(source) = source {
         validate_archive_bindings(&transaction, source, cancel)?;
     }
-    let (sql, values) = history_sql(&transaction, query, source, pending, cancel)?;
+    let (sql, values, _sql_guard) = history_sql(
+        connection,
+        query,
+        source,
+        pending,
+        &live_annotation_store,
+        cancel,
+    )?;
     validate_original_heads(&transaction, pending, cancel)?;
     if query.filter.only_with_notes || query.filter.only_highlighted {
         let mut statement =

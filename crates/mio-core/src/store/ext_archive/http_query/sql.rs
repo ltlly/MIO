@@ -8,9 +8,79 @@ use rusqlite::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use std::collections::BTreeMap;
+
 use super::*;
+use crate::store::plugin_storage::LiveHttpAnnotation;
 
 const TIME: &str = "$.record.mapping.value.time";
+
+pub(super) struct QueryScalarGuard<'conn> {
+    connection: &'conn Connection,
+}
+
+impl Drop for QueryScalarGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .connection
+            .remove_function("http_history_live_has_notes", 1);
+        let _ = self
+            .connection
+            .remove_function("http_history_live_highlighted", 1);
+        let _ = self
+            .connection
+            .remove_function("http_history_live_note_sort", 1);
+        let _ = self
+            .connection
+            .remove_function("http_history_archive_sort_meta", 1);
+        let _ = self
+            .connection
+            .remove_function("http_history_ext_match", 1);
+    }
+}
+
+fn matches_extension_set(
+    request_path: &str,
+    extensions: &HashSet<String>,
+    has_dotted_ext: bool,
+    min_ext_len: usize,
+    max_ext_len: usize,
+) -> bool {
+    if extensions.is_empty() {
+        return false;
+    }
+    let path = request_path.split('#').next().unwrap_or(request_path);
+    let last_segment = path.rsplit('/').next().unwrap_or(path);
+    let check_suffix = |suffix: &str| -> bool {
+        let len = suffix.len();
+        if len < min_ext_len || len > max_ext_len || !suffix.is_ascii() {
+            return false;
+        }
+        if len <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf[..len].iter_mut().zip(suffix.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // Safe because `suffix` is verified ASCII.
+            let lowered = std::str::from_utf8(&buf[..len]).unwrap_or("");
+            extensions.contains(lowered)
+        } else {
+            extensions.contains(&suffix.to_ascii_lowercase())
+        }
+    };
+    if !has_dotted_ext {
+        let Some((_, suffix)) = last_segment.rsplit_once('.') else {
+            return false;
+        };
+        return check_suffix(suffix);
+    }
+    for (idx, &byte) in last_segment.as_bytes().iter().enumerate() {
+        if byte == b'.' && check_suffix(&last_segment[idx + 1..]) {
+            return true;
+        }
+    }
+    false
+}
 const ANNOTATIONS: &str = "$.record.mapping.value.annotations";
 const HIGHLIGHT: &str = "$.record.mapping.value.highlight.observation.value";
 const SERVICE: &str = "$.record.mapping.value.request.parsed_request.observation.value.mapping.value.service.observation.value.mapping.value";
@@ -603,13 +673,14 @@ pub(super) fn validate_original_heads(
     Ok(())
 }
 
-pub(super) fn history_sql(
-    connection: &Connection,
+pub(super) fn history_sql<'conn>(
+    connection: &'conn Connection,
     query: &HttpHistoryQuery,
     source: Option<Uuid>,
     pending: &[HttpHistoryPending],
+    live_annotation_store: &BTreeMap<Uuid, LiveHttpAnnotation>,
     cancel: &CancellationToken,
-) -> Result<(String, Vec<SqlValue>)> {
+) -> Result<(String, Vec<SqlValue>, QueryScalarGuard<'conn>)> {
     let canonical = CANONICAL.trim_start_matches("WITH ").replace("?1", "?3");
     let live = unfiltered_live();
     let host = format!("json_extract(metadata,'{SERVICE}.host.observation.value.mapping.value')");
@@ -628,16 +699,17 @@ pub(super) fn history_sql(
         .iter()
         .map(|pending| (pending.summary.id, pending))
         .collect();
+    let active_sort = query.sort.column;
     let deep_archive_sort = source.is_some()
         && matches!(
-            query.sort.column,
+            active_sort,
             HttpHistorySortColumn::Params
                 | HttpHistorySortColumn::MimeType
                 | HttpHistorySortColumn::Title
                 | HttpHistorySortColumn::Notes
                 | HttpHistorySortColumn::Cookies
         );
-    let mut archive_sort_metadata = serde_json::Map::new();
+    let mut archive_sort_metadata: HashMap<String, String> = HashMap::new();
     if deep_archive_sort {
         let source_id = source.context("HTTP 归档来源缺失")?;
         let mut chunk_cache = search::ChunkCache::default();
@@ -649,7 +721,7 @@ pub(super) fn history_sql(
             ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
             let id = Uuid::parse_str(row.get_ref(0)?.as_str()?)?;
             let history = proxy_row(connection, source_id, id)?;
-            if query.sort.column == HttpHistorySortColumn::Notes {
+            if active_sort == HttpHistorySortColumn::Notes {
                 let HistoryRow::ExtProxy(archive) = &history else {
                     unreachable!()
                 };
@@ -658,7 +730,9 @@ pub(super) fn history_sql(
                 } else {
                     normalize_note_sql(Some(&archive.notes_preview)).unwrap_or_default()
                 };
-                archive_sort_metadata.insert(id.to_string(), cell.into());
+                if !cell.is_empty() {
+                    archive_sort_metadata.insert(id.to_string(), cell);
+                }
                 continue;
             }
             let metadata = row_metadata_for_entry_cached(
@@ -667,29 +741,102 @@ pub(super) fn history_sql(
                 &pending_by_id,
                 &mut chunk_cache,
             )?;
-            let value = match query.sort.column {
-                HttpHistorySortColumn::Params => {
-                    metadata.params_cell_text().to_owned().into()
-                }
-                HttpHistorySortColumn::MimeType => metadata.mime_type.clone().into(),
+            let value = match active_sort {
+                HttpHistorySortColumn::Params => metadata.params_cell_text().to_owned(),
+                HttpHistorySortColumn::MimeType => metadata.mime_type.clone(),
                 HttpHistorySortColumn::Title => {
                     if !metadata.title.is_empty() || metadata.title_error.is_none() {
-                        metadata.title.clone().into()
+                        metadata.title.clone()
                     } else {
-                        "标题读取失败".into()
+                        "标题读取失败".to_owned()
                     }
                 }
                 HttpHistorySortColumn::Cookies => {
                     if !metadata.cookies.is_empty() || metadata.cookies_error.is_none() {
-                        metadata.cookies.clone().into()
+                        metadata.cookies.clone()
                     } else {
-                        "Cookie 解析失败".into()
+                        "Cookie 解析失败".to_owned()
                     }
                 }
-                _ => unreachable!("deep archive sort is restricted to four metadata columns"),
+                _ => unreachable!("deep archive sort is restricted to metadata columns"),
             };
-            archive_sort_metadata.insert(id.to_string(), value);
+            if !value.is_empty() {
+                archive_sort_metadata.insert(id.to_string(), value);
+            }
         }
+    }
+    let guard = QueryScalarGuard { connection };
+    let scalar_flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    if query.filter.only_with_notes {
+        let live_has_notes: HashSet<String> = live_annotation_store
+            .iter()
+            .filter(|(_, entry)| !entry.notes.is_empty())
+            .map(|(id, _)| id.to_string())
+            .collect();
+        connection.create_scalar_function("http_history_live_has_notes", 1, scalar_flags, move |ctx| {
+            let id = ctx.get_raw(0).as_str().unwrap_or("");
+            Ok(i64::from(live_has_notes.contains(id)))
+        })?;
+    }
+    if query.filter.only_highlighted {
+        let live_highlighted: HashSet<String> = live_annotation_store
+            .iter()
+            .filter(|(_, entry)| entry.highlight > 0)
+            .map(|(id, _)| id.to_string())
+            .collect();
+        connection.create_scalar_function(
+            "http_history_live_highlighted",
+            1,
+            scalar_flags,
+            move |ctx| {
+                let id = ctx.get_raw(0).as_str().unwrap_or("");
+                Ok(i64::from(live_highlighted.contains(id)))
+            },
+        )?;
+    }
+    if active_sort == HttpHistorySortColumn::Notes {
+        let live_note_sort: HashMap<String, String> = live_annotation_store
+            .iter()
+            .filter_map(|(id, entry)| {
+                normalize_note_sql(Some(&entry.notes)).map(|norm| (id.to_string(), norm))
+            })
+            .collect();
+        connection.create_scalar_function(
+            "http_history_live_note_sort",
+            1,
+            scalar_flags,
+            move |ctx| {
+                let id = ctx.get_raw(0).as_str().unwrap_or("");
+                Ok(live_note_sort.get(id).cloned())
+            },
+        )?;
+    }
+    if deep_archive_sort {
+        connection.create_scalar_function(
+            "http_history_archive_sort_meta",
+            1,
+            scalar_flags,
+            move |ctx| {
+                let id = ctx.get_raw(0).as_str().unwrap_or("");
+                Ok(archive_sort_metadata.get(id).cloned())
+            },
+        )?;
+    }
+    if extension_mode != 0 {
+        let has_dotted_ext = extensions.iter().any(|ext| ext.contains('.'));
+        let min_ext_len = extensions.iter().map(String::len).min().unwrap_or(0);
+        let max_ext_len = extensions.iter().map(String::len).max().unwrap_or(0);
+        let ext_set: HashSet<String> = extensions.into_iter().collect();
+        connection.create_scalar_function("http_history_ext_match", 1, scalar_flags, move |ctx| {
+            let request_path = ctx.get_raw(0).as_str().unwrap_or("");
+            Ok(i64::from(matches_extension_set(
+                request_path,
+                &ext_set,
+                has_dotted_ext,
+                min_ext_len,
+                max_ext_len,
+            )))
+        })?;
     }
     let request_flags = i64::from(query.filter.hide_without_response)
         | (i64::from(query.filter.hide_connect) << 1);
@@ -795,15 +942,14 @@ pub(super) fn history_sql(
         status_mask.into(),
         i64::from(query.filter.only_with_notes).into(),
         i64::from(query.filter.only_highlighted).into(),
-        serde_json::to_string(&(extension_mode, extensions, archive_sort_metadata))?.into(),
+        extension_mode.into(),
         query
             .filter
             .listener_port
             .map_or(SqlValue::Null, |port| (port as i64).into()),
     ];
-    let active_sort = query.sort.column;
     let live_notes_sql = if active_sort == HttpHistorySortColumn::Notes {
-        "http_history_normalize_note((SELECT json_extract(data,'$.\"'||live_headers.id||'\".notes') FROM live_annotations))"
+        "http_history_live_note_sort(live_headers.id)"
     } else {
         "NULL"
     };
@@ -848,12 +994,12 @@ pub(super) fn history_sql(
         "NULL"
     };
     let live_has_notes_sql = if query.filter.only_with_notes {
-        "coalesce((SELECT length(CAST(coalesce(json_extract(data,'$.\"'||live_headers.id||'\".notes'),'') AS BLOB))>0 FROM live_annotations),0)"
+        "http_history_live_has_notes(live_headers.id)"
     } else {
         "0"
     };
     let live_highlighted_sql = if query.filter.only_highlighted {
-        "coalesce((SELECT coalesce(json_extract(data,'$.\"'||live_headers.id||'\".highlight'),0)>0 FROM live_annotations),0)"
+        "http_history_live_highlighted(live_headers.id)"
     } else {
         "0"
     };
@@ -866,6 +1012,41 @@ pub(super) fn history_sql(
         "CASE WHEN lower(substr(original_url,1,8))='https://' THEN '✓' END"
     } else {
         "NULL"
+    };
+    let archive_params_sql = if active_sort == HttpHistorySortColumn::Params && deep_archive_sort {
+        "http_history_archive_sort_meta(id)"
+    } else {
+        "NULL"
+    };
+    let archive_mime_sql = if active_sort == HttpHistorySortColumn::MimeType && deep_archive_sort {
+        "http_history_archive_sort_meta(id)"
+    } else {
+        "NULL"
+    };
+    let archive_title_sql = if active_sort == HttpHistorySortColumn::Title && deep_archive_sort {
+        "http_history_archive_sort_meta(id)"
+    } else {
+        "NULL"
+    };
+    let archive_notes_sql = if active_sort == HttpHistorySortColumn::Notes && deep_archive_sort {
+        "coalesce(http_history_archive_sort_meta(id),archive_notes_sort)"
+    } else {
+        "NULL"
+    };
+    let archive_cookies_sql = if active_sort == HttpHistorySortColumn::Cookies && deep_archive_sort {
+        "http_history_archive_sort_meta(id)"
+    } else {
+        "NULL"
+    };
+    let archive_notes_sort_sql = if active_sort == HttpHistorySortColumn::Notes {
+        format!(
+            "http_history_normalize_note(CASE WHEN notes_item IS NOT NULL THEN note \
+             WHEN json_extract(metadata,'{ANNOTATIONS}.observation.state')='null' THEN NULL \
+             WHEN json_extract(metadata,'{ANNOTATIONS}.observation.value.mapping.value.note.observation.state')='null' THEN NULL \
+             ELSE json_extract(metadata,'{ANNOTATIONS}.observation.value.mapping.value.note.observation.value.mapping.value.text.value') END)"
+        )
+    } else {
+        "NULL".to_owned()
     };
     let archive_extension_sql = if active_sort == HttpHistorySortColumn::Extension {
         "http_history_extension(CASE WHEN substr(target,1,1)='/' THEN coalesce(origin,'')||target ELSE target END)"
@@ -881,6 +1062,11 @@ pub(super) fn history_sql(
         "http_history_request_path(url)"
     } else {
         "''"
+    };
+    let ext_filter_sql = if extension_mode == 0 {
+        "(?9=0)"
+    } else {
+        "http_history_ext_match(request_path) = (?9=1)"
     };
     let sql = format!("WITH {live}, {canonical}, archive_base AS (
         SELECT coalesce(max(item_index) + 1, 0) AS base FROM canonical
@@ -957,10 +1143,6 @@ pub(super) fn history_sql(
         FROM live_with_stored_numbers
     ), live_headers AS (
         SELECT * FROM numbered_live
-    ), live_annotations AS (
-        SELECT CASE WHEN typeof(value)='blob' AND length(value)<=8388608 AND json_valid(CAST(value AS TEXT)) AND json_type(CAST(value AS TEXT))='object'
-          THEN CAST(value AS TEXT) END AS data
-        FROM main.metadata WHERE key='live_http_annotations' COLLATE BINARY
     ), live_values AS (
         SELECT *,CASE WHEN request_present THEN json_extract(CAST(request_head AS TEXT),'$.method') ELSE first_method END AS original_method,
           CASE WHEN request_present THEN json_extract(CAST(request_head AS TEXT),'$.url') ELSE first_url END AS original_url,
@@ -1029,10 +1211,7 @@ pub(super) fn history_sql(
                WHEN json_extract(metadata,'{ANNOTATIONS}.observation.value.mapping.value.note.observation.state')='null' THEN 0
                ELSE length(CAST(json_extract(metadata,'{ANNOTATIONS}.observation.value.mapping.value.note.observation.value.mapping.value.text.value') AS BLOB))>0 END AS has_notes,
           CASE WHEN highlight_item IS NOT NULL THEN color>0 ELSE json_extract(metadata,'{HIGHLIGHT}')>0 END AS highlighted,
-          http_history_normalize_note(CASE WHEN notes_item IS NOT NULL THEN note
-               WHEN json_extract(metadata,'{ANNOTATIONS}.observation.state')='null' THEN NULL
-               WHEN json_extract(metadata,'{ANNOTATIONS}.observation.value.mapping.value.note.observation.state')='null' THEN NULL
-               ELSE json_extract(metadata,'{ANNOTATIONS}.observation.value.mapping.value.note.observation.value.mapping.value.text.value') END) AS archive_notes_sort
+          {archive_notes_sort_sql} AS archive_notes_sort
         FROM archive_input
     ), candidates AS (
         SELECT 1 AS kind,id,'1:'||id AS identity,summary,original_method AS method,
@@ -1060,15 +1239,15 @@ pub(super) fn history_sql(
         SELECT 0,id,'0:'||?3||':'||id,NULL,method,
           CASE WHEN substr(target,1,1)='/' THEN coalesce(origin,'')||target ELSE target END,status,json_extract(response,'$.raw_bytes') AS length,time,(item_index + 1) AS number,has_notes,highlighted,response_id IS NOT NULL,
           -1,
-          nullif(json_extract(?9,'$[2].\"'||id||'\"'),''),
+          {archive_params_sql},
           CASE WHEN archive_edited THEN '✓' END,
-          nullif(json_extract(?9,'$[2].\"'||id||'\"'),''),
+          {archive_mime_sql},
           {archive_extension_sql},
-          nullif(json_extract(?9,'$[2].\"'||id||'\"'),''),
-          coalesce(nullif(json_extract(?9,'$[2].\"'||id||'\"'),''),archive_notes_sort),
+          {archive_title_sql},
+          {archive_notes_sql},
           {archive_tls_sql},
           http_history_ip_literal(coalesce(origin,CASE WHEN substr(target,1,1)='/' THEN coalesce(origin,'')||target ELSE target END)),
-          nullif(json_extract(?9,'$[2].\"'||id||'\"'),''),
+          {archive_cookies_sql},
           NULL,
           metadata IS NULL OR coalesce((request_id IS NOT NULL AND (request IS NULL OR json_type(request,'$.method') NOT IN ('null','text') OR json_type(request,'$.request_target') NOT IN ('null','text')))
           OR (response_id IS NOT NULL AND (response IS NULL OR json_type(response,'$.status') NOT IN ('null','integer') OR (status IS NOT NULL AND status NOT BETWEEN 100 AND 999)
@@ -1083,11 +1262,10 @@ pub(super) fn history_sql(
         AND ((?5 & 2)=0 OR coalesce(upper(method),'')!='CONNECT')
         AND (NOT has_response OR ?6=15 OR CASE WHEN status BETWEEN 200 AND 599 THEN (?6 & (1 << (status/100-2)))!=0 ELSE 0 END)
         AND (?7=0 OR has_notes) AND (?8=0 OR highlighted)
-        AND (json_extract(?9,'$[0]')=0 OR
-            EXISTS(SELECT 1 FROM json_each(?9,'$[1]') ext WHERE lower(CASE WHEN instr(request_path,'#')>0 THEN substr(request_path,1,instr(request_path,'#')-1) ELSE request_path END) GLOB '*.'||ext.value) = (json_extract(?9,'$[0]')=1))
+        AND {ext_filter_sql}
         AND (?10 IS NULL OR listener_port = ?10)
     )");
-    Ok((sql, values))
+    Ok((sql, values, guard))
 }
 
 pub(super) fn order_sql(column: HttpHistorySortColumn, ascending: bool) -> String {
@@ -1133,5 +1311,285 @@ pub(super) fn identity_id(identity: &str) -> Result<HistoryEntryId> {
             source_id: Uuid::parse_str(source)?,
             item_id: Uuid::parse_str(item)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod sql_perf_tests {
+    use super::*;
+    use crate::{
+        ExtHttpHighlightChange, FlowRecord, FlowState, Header, HttpHistorySort, HttpResponse,
+        HttpVersion, ProjectKey,
+    };
+    use serde_json::json;
+
+    fn make_live(url: &str, started: i64, title: Option<&str>, cookie: Option<&str>) -> FlowRecord {
+        let mut row = crate::store::tests::record();
+        row.summary.id = Uuid::new_v4();
+        row.summary.source = TrafficSource::Proxy;
+        row.summary.started_unix_ms = started;
+        row.summary.url = url.into();
+        row.request.url = url.into();
+        row.summary.method = "GET".into();
+        row.request.method = "GET".into();
+        row.summary.status = Some(200);
+        row.summary.state = FlowState::Complete;
+        if let Some(cookie) = cookie {
+            row.request.headers.push(Header {
+                name: "Cookie".into(),
+                value: cookie.as_bytes().to_vec(),
+            });
+        }
+        let body = match title {
+            Some(t) => format!("<html><head><title>{t}</title></head><body>ok</body></html>")
+                .into_bytes(),
+            None => b"plain-body".to_vec(),
+        };
+        row.response = Some(HttpResponse {
+            status: 200,
+            version: HttpVersion::Http11,
+            reason_phrase: None,
+            headers: vec![Header {
+                name: "Content-Type".into(),
+                value: if title.is_some() {
+                    b"text/html".to_vec()
+                } else {
+                    b"text/plain".to_vec()
+                },
+            }],
+            trailers: Vec::new(),
+            body,
+        });
+        row.summary.response_bytes = row.response.as_ref().unwrap().body.len() as u64;
+        row
+    }
+
+    fn base_query(store: &ProjectStore) -> HttpHistoryQuery {
+        HttpHistoryQuery {
+            project: ProjectKey {
+                id: store.id,
+                generation: 1,
+            },
+            query_revision: 1,
+            offset: 0,
+            limit: 200,
+            url_filter: String::new(),
+            filter: HttpHistoryFilter::default(),
+            sort: HttpHistorySort {
+                column: HttpHistorySortColumn::Number,
+                ascending: true,
+            },
+            selected_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mixed_archive_deep_sort_annotation_filters_and_extensions_use_scalar_functions_and_clean_up()
+    {
+        let (mut store, source, items) =
+            crate::store::ext_archive::proxy_history::tests::fixture(1, true, false);
+        let owner = ProjectKey {
+            id: store.id,
+            generation: 1,
+        };
+        let cancel = CancellationToken::new();
+
+        // Ensure archive items have valid mapped annotations & highlight metadata so annotation filters work.
+        let canonical_archive_items: Vec<&crate::ExtItem> = items
+            .iter()
+            .filter(|item| {
+                item.state == "mapped"
+                    && matches!(item.collection.as_str(), "root.f1.f0" | "root.f1.f1")
+            })
+            .collect();
+        for item in &canonical_archive_items {
+            let mut metadata: Value = serde_json::from_slice(&item.metadata_json).unwrap();
+            metadata["record"]["mapping"]["value"]["annotations"] = json!({
+                "id": 27,
+                "binding": {"source_id": source, "item_id": item.id},
+                "observation": {"state": "null"}
+            });
+            metadata["record"]["mapping"]["value"]["highlight"] = json!({
+                "id": 13,
+                "binding": {"source_id": source, "item_id": item.id},
+                "observation": {"state": "value", "value": 0}
+            });
+            store
+                .connection
+                .execute(
+                    "UPDATE ext_items SET metadata=?2 WHERE id=?1",
+                    params![item.id.to_string(), serde_json::to_vec(&metadata).unwrap()],
+                )
+                .unwrap();
+        }
+
+        // Annotate one canonical archive item with note + highlight.
+        let archive_annotated = items[0].id;
+        store
+            .set_ext_http_notes(owner, source, archive_annotated, 0, "beta archive note", &cancel)
+            .unwrap();
+        store
+            .set_ext_http_highlights(
+                owner,
+                &[ExtHttpHighlightChange {
+                    source_id: source,
+                    item_id: archive_annotated,
+                    expected_highlight_revision: 0,
+                    color: 2,
+                }],
+                &cancel,
+            )
+            .unwrap();
+
+        // Add live flows covering multi-dot extensions, case sensitivity, notes, highlights, titles, cookies, params.
+        let live_html = make_live(
+            "https://127.0.0.1/page.HTML?k=1",
+            1_000,
+            Some("Alpha Live Title"),
+            Some("a_sess=1"),
+        );
+        let live_targz = make_live(
+            "https://127.0.0.1/bundle.TAR.GZ",
+            2_000,
+            None,
+            Some("z_sess=2"),
+        );
+        let live_plain = make_live("https://127.0.0.1/plain.txt", 3_000, None, None);
+        store.put(&live_html).unwrap();
+        store.put(&live_targz).unwrap();
+        store.put(&live_plain).unwrap();
+
+        store
+            .set_ext_http_notes(
+                owner,
+                Uuid::nil(),
+                live_html.summary.id,
+                0,
+                "alpha\nlive note",
+                &cancel,
+            )
+            .unwrap();
+        store
+            .set_ext_http_highlights(
+                owner,
+                &[ExtHttpHighlightChange {
+                    source_id: Uuid::nil(),
+                    item_id: live_html.summary.id,
+                    expected_highlight_revision: 0,
+                    color: 4,
+                }],
+                &cancel,
+            )
+            .unwrap();
+        store
+            .set_ext_http_notes(
+                owner,
+                Uuid::nil(),
+                live_targz.summary.id,
+                0,
+                "gamma archive.tar.gz note",
+                &cancel,
+            )
+            .unwrap();
+
+        let live_html_id = HistoryEntryId::Live(live_html.summary.id);
+        let live_targz_id = HistoryEntryId::Live(live_targz.summary.id);
+        let live_plain_id = HistoryEntryId::Live(live_plain.summary.id);
+        let archive_annotated_id = HistoryEntryId::External {
+            source_id: source,
+            item_id: archive_annotated,
+        };
+
+        // 1. only_with_notes + Notes sort (tests both live_http_annotations table and archive overlay).
+        let mut q = base_query(&store);
+        q.url_filter = "127.0.0.1".into();
+        q.filter.only_with_notes = true;
+        q.sort = HttpHistorySort {
+            column: HttpHistorySortColumn::Notes,
+            ascending: true,
+        };
+        let res = store.query_http_history(&q, &cancel).unwrap();
+        let ids: Vec<HistoryEntryId> = res.rows.iter().map(HistoryRow::id).collect();
+        assert_eq!(ids, vec![live_html_id, archive_annotated_id, live_targz_id]);
+
+        // 2. only_with_notes + only_highlighted combined.
+        q.filter.only_highlighted = true;
+        q.sort.ascending = false;
+        let res_both = store.query_http_history(&q, &cancel).unwrap();
+        let ids_both: Vec<HistoryEntryId> = res_both.rows.iter().map(HistoryRow::id).collect();
+        assert_eq!(ids_both, vec![archive_annotated_id, live_html_id]);
+
+        // 3. Extension filter: Only single-dot & multi-dot extensions (case-insensitive) + Hide + empty filter.
+        let mut q_ext = base_query(&store);
+        q_ext.filter.extensions = HttpExtensionFilter::Only(".html, tar.gz".into());
+        let res_ext = store.query_http_history(&q_ext, &cancel).unwrap();
+        let ext_ids: HashSet<HistoryEntryId> = res_ext.rows.iter().map(HistoryRow::id).collect();
+        assert_eq!(ext_ids, HashSet::from([live_html_id, live_targz_id]));
+
+        q_ext.filter.extensions = HttpExtensionFilter::Hide("HTML, tar.gz".into());
+        let res_hide = store.query_http_history(&q_ext, &cancel).unwrap();
+        let hide_ids: HashSet<HistoryEntryId> = res_hide.rows.iter().map(HistoryRow::id).collect();
+        assert!(!hide_ids.contains(&live_html_id));
+        assert!(!hide_ids.contains(&live_targz_id));
+        assert!(hide_ids.contains(&live_plain_id));
+        assert!(hide_ids.contains(&archive_annotated_id));
+
+        q_ext.filter.extensions = HttpExtensionFilter::Only("   ".into());
+        assert_eq!(store.query_http_history(&q_ext, &cancel).unwrap().total, 0);
+
+        q_ext.filter.extensions = HttpExtensionFilter::Hide("".into());
+        assert!(store.query_http_history(&q_ext, &cancel).unwrap().total >= 4);
+
+        // 4. All 5 deep_archive_sort columns on mixed store (asc & desc, preserving NULLS LAST).
+        for column in [
+            HttpHistorySortColumn::Params,
+            HttpHistorySortColumn::MimeType,
+            HttpHistorySortColumn::Title,
+            HttpHistorySortColumn::Notes,
+            HttpHistorySortColumn::Cookies,
+        ] {
+            for ascending in [true, false] {
+                let mut q_sort = base_query(&store);
+                q_sort.sort = HttpHistorySort { column, ascending };
+                let sorted = store.query_http_history(&q_sort, &cancel).unwrap();
+                assert!(sorted.total >= 4);
+                assert!(sorted.rows.iter().any(|r| r.id() == live_html_id));
+                assert!(sorted.rows.iter().any(|r| r.id() == archive_annotated_id));
+                // live_plain has no note, no title, no cookie -> NULLS LAST when sorting those columns!
+                if matches!(
+                    column,
+                    HttpHistorySortColumn::Title
+                        | HttpHistorySortColumn::Notes
+                        | HttpHistorySortColumn::Cookies
+                ) {
+                    assert_ne!(
+                        sorted.rows[0].id(),
+                        live_plain_id,
+                        "NULL rows must sort last for column={column:?} ascending={ascending}"
+                    );
+                }
+            }
+        }
+
+        // 5. Verify QueryScalarGuard cleaned up all 5 query-scoped scalar functions from the connection.
+        for fn_name in [
+            "http_history_live_has_notes",
+            "http_history_live_highlighted",
+            "http_history_live_note_sort",
+            "http_history_archive_sort_meta",
+            "http_history_ext_match",
+        ] {
+            let err = store
+                .connection
+                .query_row(&format!("SELECT {fn_name}('x')"), [], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("no such function"),
+                "expected {fn_name} to be removed after query, got: {err}"
+            );
+        }
+        store.close().unwrap();
     }
 }

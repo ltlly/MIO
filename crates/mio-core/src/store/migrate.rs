@@ -32,6 +32,7 @@ const STANDARD_PASSTHROUGH_TABLES: &[&str] = &[
     "ext_messages",
     "ext_http_notes",
     "ext_http_highlights",
+    "live_http_annotations",
     "intruder_runs",
     "intruder_payloads",
     "intruder_results",

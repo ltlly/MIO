@@ -3,6 +3,11 @@ use rusqlite::Transaction;
 
 use super::TABLES;
 
+const OPTIONAL_TABLES: &[(&str, &[&str])] = &[(
+    crate::store::plugin_storage::LIVE_HTTP_ANNOTATIONS_TABLE,
+    crate::store::plugin_storage::LIVE_HTTP_ANNOTATIONS_COLUMNS,
+)];
+
 pub(in crate::store) fn validate(transaction: &Transaction<'_>) -> Result<()> {
     validate_for_schema(transaction, crate::store::SCHEMA)
 }
@@ -66,6 +71,18 @@ pub(in crate::store) fn validate_for_schema(
                         || columns
                             .iter()
                             .any(|column| column.eq_ignore_ascii_case(name))
+                }),
+                "项目数据表 {table} 缺少必需列"
+            );
+        } else if let Some((_, required)) = OPTIONAL_TABLES
+            .iter()
+            .find(|(name, _)| table.eq_ignore_ascii_case(name))
+        {
+            ensure!(
+                required.iter().all(|name| {
+                    columns
+                        .iter()
+                        .any(|column| column.eq_ignore_ascii_case(name))
                 }),
                 "项目数据表 {table} 缺少必需列"
             );

@@ -79,6 +79,7 @@ pub(in crate::store) fn create_all_schema(
     ext_archive::create_schema(connection)?;
     ext_archive::http_notes::create_schema(connection)?;
     ext_archive::http_highlights::create_schema(connection)?;
+    plugin_storage::create_live_http_annotations_schema(connection)?;
     intruder::create_schema(connection)?;
     repeater_history::create_schema(connection)?;
     target_site_map::create_schema(connection)?;

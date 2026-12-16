@@ -86,10 +86,14 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::ExtArchiveRepo<S> 
         let transaction = self.0.connection.unchecked_transaction()?;
         project_guard(&transaction, project, self.0.id)?;
         let owners = owners(&transaction, ids, cancel)?;
-        let live_map = if ids.iter().any(|(source, _)| source.is_nil()) {
-            read_live_http_annotations(&transaction)?
-        } else {
+        let live_ids: Vec<Uuid> = ids
+            .iter()
+            .filter_map(|&(source, item)| source.is_nil().then_some(item))
+            .collect();
+        let live_map = if live_ids.is_empty() {
             std::collections::BTreeMap::new()
+        } else {
+            read_live_http_annotations_subset(&transaction, &live_ids)?
         };
         let mut states = Vec::with_capacity(ids.len());
         let mut common_text: Option<String> = None;
@@ -160,17 +164,43 @@ impl crate::store::ExtArchiveRepo<&mut ProjectStore> {
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             project_guard(&transaction, project, self.0.id)?;
             let owners = owners(&transaction, &ids, cancel)?;
+            let live_ids: Vec<Uuid> = changes
+                .iter()
+                .filter_map(|&(source, item, _)| source.is_nil().then_some(item))
+                .collect();
+            let live_map = if live_ids.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                read_live_http_annotations_subset(&transaction, &live_ids)?
+            };
+            let mut live_updates = Vec::with_capacity(live_ids.len());
             let mut receipts = Vec::with_capacity(changes.len());
             for &(source, item, revision) in changes {
                 ensure!(!cancel.is_cancelled(), "外部归档 HTTP 批量备注修改已取消");
-                let note = if source.is_nil() {
-                    write_live(&transaction, item, revision, text, cancel)?
+                let saved_revision = if source.is_nil() {
+                    let mut current = live_map.get(&item).cloned().unwrap_or_default();
+                    ensure!(
+                        current.notes_revision == revision,
+                        "外部归档 HTTP 备注已改变；请确认当前备注后重试"
+                    );
+                    if current.notes == text {
+                        current.notes_revision
+                    } else {
+                        let next_revision = current.notes_revision + 1;
+                        current.notes_revision = next_revision;
+                        current.notes = text.into();
+                        live_updates.push((item, current));
+                        next_revision
+                    }
                 } else {
                     let (owner, metadata) =
                         read_alias(&transaction, source, item, owners[&(source, item)])?;
-                    write(&transaction, &owner, &metadata, revision, text, cancel)?
+                    write(&transaction, &owner, &metadata, revision, text, cancel)?.revision
                 };
-                receipts.push((source, item, note.revision));
+                receipts.push((source, item, saved_revision));
+            }
+            if !live_updates.is_empty() {
+                upsert_live_http_annotations(&transaction, &live_updates, cancel)?;
             }
             ensure!(!cancel.is_cancelled(), "外部归档 HTTP 批量备注修改已取消");
             transaction.commit()?;

@@ -10,7 +10,7 @@ use super::{
     proxy_history::{canonical_item_ids, read_http_item, validate_http_item, validate_http_source},
 };
 use crate::store::plugin_storage::{
-    read_live_http_annotations, validate_live_proxy_flow, write_live_http_annotations,
+    read_live_http_annotations_subset, upsert_live_http_annotations, validate_live_proxy_flow,
 };
 use crate::{
     ExtHttpHighlight, ExtHttpHighlightChange, ExtHttpHighlightError, ExtItem, ProjectKey, Uuid,
@@ -177,11 +177,14 @@ fn write_batch(
                 .map(|(id, owner)| ((source, id), owner)),
         );
     }
-    let has_live = changes.iter().any(|change| change.source_id.is_nil());
-    let mut live_map = if has_live {
-        read_live_http_annotations(transaction)?
-    } else {
+    let live_ids: Vec<Uuid> = changes
+        .iter()
+        .filter_map(|change| change.source_id.is_nil().then_some(change.item_id))
+        .collect();
+    let live_map = if live_ids.is_empty() {
         std::collections::BTreeMap::new()
+    } else {
+        read_live_http_annotations_subset(transaction, &live_ids)?
     };
     let mut unique = HashSet::new();
     let mut ready = Vec::with_capacity(changes.len());
@@ -224,7 +227,7 @@ fn write_batch(
         );
         ready.push((owner, stored));
     }
-    let mut live_dirty = false;
+    let mut live_updates = Vec::with_capacity(live_ids.len());
     let mut saved = Vec::with_capacity(changes.len());
     for (change, (owner, stored)) in changes.iter().zip(ready) {
         ensure!(!cancel.is_cancelled(), "外部归档 HTTP 高亮修改已取消");
@@ -232,10 +235,10 @@ fn write_batch(
             stored
         } else if change.source_id.is_nil() {
             let revision = stored.revision + 1;
-            let entry = live_map.entry(owner).or_default();
+            let mut entry = live_map.get(&owner).cloned().unwrap_or_default();
             entry.highlight_revision = revision;
             entry.highlight = change.color;
-            live_dirty = true;
+            live_updates.push((owner, entry));
             ExtHttpHighlight {
                 revision,
                 color: change.color,
@@ -258,8 +261,8 @@ fn write_batch(
         };
         saved.push((change.source_id, change.item_id, value));
     }
-    if live_dirty {
-        write_live_http_annotations(transaction, &mut live_map, cancel)?;
+    if !live_updates.is_empty() {
+        upsert_live_http_annotations(transaction, &live_updates, cancel)?;
     }
     ensure!(!cancel.is_cancelled(), "外部归档 HTTP 高亮修改已取消");
     Ok(saved)
@@ -301,10 +304,16 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::ExtArchiveRepo<S> 
         }
         let mut seen = HashSet::new();
         let mut saved = Vec::new();
-        let live_map = if changes.iter().any(|change| change.source_id.is_nil()) {
-            read_live_http_annotations(&transaction).ok()
-        } else {
+        let live_ids: Vec<Uuid> = changes
+            .iter()
+            .filter_map(|change| {
+                (change.source_id.is_nil() && !change.item_id.is_nil()).then_some(change.item_id)
+            })
+            .collect();
+        let live_map = if live_ids.is_empty() {
             None
+        } else {
+            read_live_http_annotations_subset(&transaction, &live_ids).ok()
         };
         for change in changes {
             if !seen.insert((change.source_id, change.item_id)) {

@@ -10,7 +10,8 @@ use super::{
     proxy_history::{notes_owner, validate_notes_item},
 };
 use crate::store::plugin_storage::{
-    read_live_http_annotations, validate_live_proxy_flow, write_live_http_annotations,
+    read_live_http_annotation, read_live_http_annotations_subset, upsert_live_http_annotations,
+    validate_live_proxy_flow,
 };
 use crate::{ExtHttpNotes, ExtHttpNotesChange, ExtHttpNotesError, ExtItem, ProjectKey, Uuid};
 
@@ -207,12 +208,10 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::ExtArchiveRepo<S> 
         project_guard(&transaction, project, self.0.id)?;
         if source.is_nil() {
             validate_live_proxy_flow(&transaction, item)?;
-            let map = read_live_http_annotations(&transaction)?;
-            let notes = map
-                .get(&item)
+            let notes = read_live_http_annotation(&transaction, item)?
                 .map_or_else(ExtHttpNotes::default, |entry| ExtHttpNotes {
                     revision: entry.notes_revision,
-                    text: entry.notes.clone(),
+                    text: entry.notes,
                 });
             transaction.commit()?;
             return Ok(notes);
@@ -331,30 +330,53 @@ pub(in crate::store) fn write_changes(
         );
         owners.push(Some(owner));
     }
-    changes
+    let live_ids: Vec<Uuid> = changes
         .iter()
-        .zip(&owners)
-        .map(|(change, owner)| {
-            let saved = match owner {
-                Some((owner, metadata)) => write(
-                    transaction,
-                    owner,
-                    metadata,
-                    change.expected_notes_revision,
-                    &change.text,
-                    cancel,
-                )?,
-                None => write_live(
-                    transaction,
-                    change.item_id,
-                    change.expected_notes_revision,
-                    &change.text,
-                    cancel,
-                )?,
-            };
-            Ok((change.source_id, change.item_id, saved.revision))
-        })
-        .collect()
+        .filter_map(|change| change.source_id.is_nil().then_some(change.item_id))
+        .collect();
+    let live_map = if live_ids.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        read_live_http_annotations_subset(transaction, &live_ids)?
+    };
+    let mut live_updates = Vec::with_capacity(live_ids.len());
+    let mut receipts = Vec::with_capacity(changes.len());
+    for (change, owner) in changes.iter().zip(&owners) {
+        let revision = match owner {
+            Some((owner, metadata)) => write(
+                transaction,
+                owner,
+                metadata,
+                change.expected_notes_revision,
+                &change.text,
+                cancel,
+            )?
+            .revision,
+            None => {
+                ensure!(!cancel.is_cancelled(), "外部归档 HTTP 备注修改已取消");
+                let mut current = live_map.get(&change.item_id).cloned().unwrap_or_default();
+                ensure!(
+                    current.notes_revision == change.expected_notes_revision,
+                    "外部归档 HTTP 备注已改变；请确认当前备注后重试"
+                );
+                if current.notes == change.text {
+                    current.notes_revision
+                } else {
+                    let next_revision = current.notes_revision + 1;
+                    current.notes_revision = next_revision;
+                    current.notes = change.text.clone();
+                    live_updates.push((change.item_id, current));
+                    next_revision
+                }
+            }
+        };
+        receipts.push((change.source_id, change.item_id, revision));
+    }
+    if !live_updates.is_empty() {
+        upsert_live_http_annotations(transaction, &live_updates, cancel)?;
+    }
+    ensure!(!cancel.is_cancelled(), "外部归档 HTTP 备注修改已取消");
+    Ok(receipts)
 }
 
 fn write_live(
@@ -366,23 +388,21 @@ fn write_live(
 ) -> Result<ExtHttpNotes> {
     ensure!(!cancel.is_cancelled(), "外部归档 HTTP 备注修改已取消");
     validate_live_proxy_flow(transaction, flow_id)?;
-    let mut map = read_live_http_annotations(transaction)?;
-    let current = map.get(&flow_id).cloned().unwrap_or_default();
+    let mut entry = read_live_http_annotation(transaction, flow_id)?.unwrap_or_default();
     ensure!(
-        current.notes_revision == expected,
+        entry.notes_revision == expected,
         "外部归档 HTTP 备注已改变；请确认当前备注后重试"
     );
-    if current.notes == text {
+    if entry.notes == text {
         return Ok(ExtHttpNotes {
-            revision: current.notes_revision,
-            text: current.notes,
+            revision: entry.notes_revision,
+            text: entry.notes,
         });
     }
-    let revision = current.notes_revision + 1;
-    let entry = map.entry(flow_id).or_default();
+    let revision = entry.notes_revision + 1;
     entry.notes_revision = revision;
     entry.notes = text.into();
-    write_live_http_annotations(transaction, &mut map, cancel)?;
+    upsert_live_http_annotations(transaction, &[(flow_id, entry)], cancel)?;
     ensure!(!cancel.is_cancelled(), "外部归档 HTTP 备注修改已取消");
     Ok(ExtHttpNotes {
         revision,
