@@ -96,6 +96,7 @@ impl store::IntruderRepo<&mut ProjectStore> {
             "Intruder Session 数据集达到限额；未驱逐"
         );
         let total = spec.validate()?;
+        let before_tc = store::query_total_changes(&self.0.connection)?;
         let source = self
             .0
             .connection
@@ -171,6 +172,8 @@ impl store::IntruderRepo<&mut ProjectStore> {
             "Intruder Start 已取消；未创建资源池或运行"
         );
         source.commit()?;
+        self.0
+            .advance_intruder_validation_after_metadata_write(before_tc, false)?;
         let run = data.run.clone();
         self.0.intruder_sessions.logical_bytes += logical_bytes;
         self.0.intruder_sessions.reserved_bytes += STATE_RESERVE;

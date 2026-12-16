@@ -347,8 +347,8 @@ impl SessionData {
             let mut insert_flow = tx.prepare(
                 "INSERT INTO main.flows(
                     id, revision, started, url, method, state, summary,
-                    source, status, response_bytes, elapsed_ms
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    source, status, response_bytes, elapsed_ms, response_length
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             )?;
             let mut insert_msg = tx.prepare(
                 "INSERT INTO main.messages(flow, side, head, body, body_codec) VALUES(?1,?2,?3,?4,?5)",
@@ -376,6 +376,22 @@ impl SessionData {
                         .flows
                         .get(&flow_id)
                         .context("Intruder flow 数据缺失；RAM 保留")?;
+                    let response_length = if flow.summary.status.is_some()
+                        && let Some((head_bytes, _)) = flow.messages.get(&1)
+                        && head_bytes.len() <= intruder_mod::query::MAX_SEARCH_HEAD_BYTES
+                    {
+                        let head: store::OwnedResponseHead = strict_json(head_bytes)?;
+                        i64::try_from(crate::http::intruder_response_len(
+                            head.version,
+                            head.status,
+                            head.reason_phrase.as_deref(),
+                            &head.headers,
+                            flow.summary.response_bytes,
+                        ))
+                        .ok()
+                    } else {
+                        None
+                    };
                     let flow_str = flow_id.to_string();
                     insert_flow.execute(params![
                         &flow_str,
@@ -389,6 +405,7 @@ impl SessionData {
                         flow.summary.status.map(i64::from),
                         i64::try_from(flow.summary.response_bytes)?,
                         i64::try_from(flow.summary.elapsed_ms)?,
+                        response_length,
                     ])?;
                     for (&side, (head, body)) in &flow.messages {
                         ensure!(!cancel.is_cancelled(), "Intruder 保留切换已取消；数据保留");

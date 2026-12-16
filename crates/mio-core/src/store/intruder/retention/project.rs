@@ -13,6 +13,7 @@ impl store::IntruderRepo<&mut ProjectStore> {
             self.0.intruder_sessions.runs.len() < MAX_SESSION_DATASETS,
             "Intruder Session 达到 {MAX_SESSION_DATASETS} 个数据集限额；未驱逐或写入临时文件"
         );
+        let before_tc = store::query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -134,6 +135,7 @@ impl store::IntruderRepo<&mut ProjectStore> {
             }
         };
         self.0.update_workspace_cache(&receipt.workspace);
+        self.0.record_intruder_run_removed(before_tc, id, true)?;
         Ok(IntruderRetentionReceipt {
             run: retained,
             retention: IntruderRetention::Session,
@@ -160,6 +162,7 @@ impl store::IntruderRepo<&mut ProjectStore> {
             "Intruder run revision 已改变；数据保留"
         );
         let revision = next_revision(expected_revision);
+        let before_tc = store::query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -214,6 +217,7 @@ impl store::IntruderRepo<&mut ProjectStore> {
         ensure!(!cancel.is_cancelled(), "Intruder 保留切换已取消；RAM 保留");
         transaction.commit()?;
         self.0.update_workspace_cache(&workspace);
+        self.0.record_intruder_run_removed(before_tc, id, false)?;
         self.0.intruder_sessions.remove(id);
         Ok(IntruderRetentionReceipt {
             run,
@@ -242,6 +246,7 @@ impl store::IntruderRepo<&mut ProjectStore> {
             "Intruder 终态或 revision 已改变；数据保留"
         );
         let revision = next_revision(expected_revision);
+        let before_tc = store::query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -308,6 +313,8 @@ impl store::IntruderRepo<&mut ProjectStore> {
         ensure!(!cancel.is_cancelled(), "Intruder 丢弃已取消；数据保留");
         transaction.commit()?;
         self.0.update_workspace_cache(&workspace);
+        self.0
+            .advance_intruder_validation_after_metadata_write(before_tc, false)?;
         // Independently retained disk flows and other Session owners are not owned by this drop.
         self.0.intruder_sessions.remove(id);
         Ok(IntruderDiscardReceipt {

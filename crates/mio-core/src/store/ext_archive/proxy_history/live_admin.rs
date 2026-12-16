@@ -1,8 +1,15 @@
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    fmt,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Row, params, types::ValueRef};
-use serde_json::Value;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, MapAccess, Visitor},
+};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
@@ -47,35 +54,34 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::FlowsRepo<S> {
         );
         let _progress_guard = LoggerProgressGuard(&self.0.connection);
         let result = (|| -> Result<(usize, Vec<FlowSummary>)> {
-            crate::store::json_validate::register_unique_json_function(&self.0.connection)?;
             let transaction = self.0.connection.unchecked_transaction()?;
-            let invalid: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM flows WHERE NOT mio_unique_json_object(summary, ?1)
-                    OR url != coalesce(json_extract(CAST(summary AS TEXT),'$.url'), '')
-                    OR method != coalesce(json_extract(CAST(summary AS TEXT),'$.method'), '')
-                    OR typeof(started)!='integer' OR started != json_extract(CAST(summary AS TEXT),'$.started_unix_ms')
-                    OR state IS NOT CASE json_type(CAST(summary AS TEXT),'$.state')
-                        WHEN 'text' THEN lower(json_extract(CAST(summary AS TEXT),'$.state'))
-                        WHEN 'object' THEN CASE WHEN json_type(CAST(summary AS TEXT),'$.state.Failed')='text' THEN 'failed' END
-                        END
-                    OR CASE json_type(CAST(summary AS TEXT),'$.source')
-                        WHEN 'text' THEN json_extract(CAST(summary AS TEXT),'$.source') NOT IN ('Proxy','Repeater','Intruder','Scanner')
-                        WHEN 'object' THEN json_type(CAST(summary AS TEXT),'$.source.Plugin')!='text'
-                            OR length(trim(json_extract(CAST(summary AS TEXT),'$.source.Plugin')))=0
-                        ELSE 1 END
-                    OR (json_type(CAST(summary AS TEXT),'$.status') NOT IN ('null','integer'))
-                    OR (json_type(CAST(summary AS TEXT),'$.status')='integer'
-                        AND json_extract(CAST(summary AS TEXT),'$.status') NOT BETWEEN 100 AND 999))",
-                [MAX_SUMMARY_BYTES as i64],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                !invalid,
-                "Logger 流量摘要 JSON 损坏或包含重复字段；未省略无法分类的记录"
-            );
+            let dv: i64 =
+                transaction.pragma_query_value(None, "data_version", |row| row.get(0))?;
+            let sv: i64 =
+                transaction.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+            let tc = crate::store::query_total_changes(&transaction)?;
+            let validation_key = (dv, sv, tc);
+            let already_validated = self
+                .0
+                .cache
+                .lock()
+                .ok()
+                .is_some_and(|g| g.validated_logger_flows == Some(validation_key));
             let needle = filter.to_lowercase();
+            let needle_is_ascii = needle.is_ascii();
             let mut query = if let Some(src) = source {
                 let code = crate::store::messages::source_code(src);
+                if !already_validated {
+                    let mut other_stmt = transaction.prepare(
+                        "SELECT id,revision,started,url,method,state,summary FROM flows WHERE source IS NOT ?1",
+                    )?;
+                    other_stmt.raw_bind_parameter(1, code)?;
+                    let mut other_rows = other_stmt.raw_query();
+                    while let Some(row) = other_rows.next()? {
+                        check_logger_cancel(cancel, deadline)?;
+                        let _ = read_logger_flow(row)?;
+                    }
+                }
                 let mut stmt = transaction.prepare(
                     "SELECT id,revision,started,url,method,state,summary FROM flows WHERE source=?1 ORDER BY started DESC,id",
                 )?;
@@ -95,7 +101,7 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::FlowsRepo<S> {
                 check_logger_cancel(cancel, deadline)?;
                 let (summary, bytes_len) = read_logger_flow(row)?;
                 if !matches_logger_source(&summary.source, source)
-                    || !matches_logger_filter(&summary, &needle)
+                    || !matches_logger_filter(&summary, &needle, needle_is_ascii)
                 {
                     continue;
                 }
@@ -110,6 +116,11 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::FlowsRepo<S> {
                         page.push(summary);
                     }
                 }
+            }
+            if !already_validated
+                && let Ok(mut g) = self.0.cache.lock()
+            {
+                g.validated_logger_flows = Some(validation_key);
             }
             ensure!(
                 !page.is_empty() || offset >= total,
@@ -502,11 +513,7 @@ fn read_logger_flow(row: &Row<'_>) -> Result<(FlowSummary, usize)> {
         bytes.len() <= MAX_SUMMARY_BYTES,
         "Logger 流量摘要超过 1 MiB"
     );
-    let raw: Value = serde_json::from_slice(bytes).context("Logger 流量摘要 JSON 损坏")?;
-    validate_logger_source_json(&raw)?;
-    let summary: FlowSummary = serde_json::from_value::<StrictFlowSummary>(raw)
-        .context("Logger 流量摘要字段或来源损坏")?
-        .into();
+    let summary = parse_strict_unique_logger_summary(bytes)?;
     ensure!(
         !summary.id.is_nil()
             && summary.id == id
@@ -534,24 +541,270 @@ fn read_logger_flow(row: &Row<'_>) -> Result<(FlowSummary, usize)> {
     Ok((summary, bytes.len()))
 }
 
-fn validate_logger_source_json(summary: &Value) -> Result<()> {
-    let object = summary.as_object().context("Logger 流量摘要不是对象")?;
-    let source = object.get("source").context("Logger 流量摘要缺少来源")?;
-    let valid = match source {
-        Value::String(name) => {
-            matches!(name.as_str(), "Proxy" | "Repeater" | "Intruder" | "Scanner")
+struct BorrowedOrOwnedKey<'de>(Cow<'de, str>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for BorrowedOrOwnedKey<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = BorrowedOrOwnedKey<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object key string")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedOrOwnedKey(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedOrOwnedKey(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(BorrowedOrOwnedKey(Cow::Owned(v)))
+            }
         }
-        Value::Object(map) => {
-            map.len() == 1
-                && map
-                    .get("Plugin")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| !name.trim().is_empty() && name.len() <= 4096)
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+struct StrictTrafficSource(TrafficSource);
+
+impl<'de> Deserialize<'de> for StrictTrafficSource {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct SourceVisitor;
+        impl<'de> Visitor<'de> for SourceVisitor {
+            type Value = StrictTrafficSource;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a valid TrafficSource string or {\"Plugin\": string}")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                match v {
+                    "Proxy" => Ok(StrictTrafficSource(TrafficSource::Proxy)),
+                    "Repeater" => Ok(StrictTrafficSource(TrafficSource::Repeater)),
+                    "Intruder" => Ok(StrictTrafficSource(TrafficSource::Intruder)),
+                    "Scanner" => Ok(StrictTrafficSource(TrafficSource::Scanner)),
+                    _ => Err(de::Error::custom(
+                        "Logger 流量来源摘要损坏或未知；未省略无法分类的流量",
+                    )),
+                }
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut plugin: Option<String> = None;
+                let mut count = 0usize;
+                while let Some(BorrowedOrOwnedKey(key)) =
+                    map.next_key::<BorrowedOrOwnedKey<'de>>()?
+                {
+                    count += 1;
+                    if key.as_ref() != "Plugin" || plugin.is_some() || count > 1 {
+                        return Err(de::Error::custom(
+                            "Logger 流量来源摘要损坏或包含重复字段；未省略无法分类的流量",
+                        ));
+                    }
+                    let name: String = map.next_value()?;
+                    plugin = Some(name);
+                }
+                let Some(name) = plugin else {
+                    return Err(de::Error::custom(
+                        "Logger 流量来源摘要损坏或未知；未省略无法分类的流量",
+                    ));
+                };
+                Ok(StrictTrafficSource(TrafficSource::Plugin(name)))
+            }
         }
-        _ => false,
-    };
-    ensure!(valid, "Logger 流量来源摘要损坏或未知；未省略无法分类的流量");
-    Ok(())
+        deserializer.deserialize_any(SourceVisitor)
+    }
+}
+
+struct StrictFlowState(FlowState);
+
+impl<'de> Deserialize<'de> for StrictFlowState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct StateVisitor;
+        impl<'de> Visitor<'de> for StateVisitor {
+            type Value = StrictFlowState;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a valid FlowState string or {\"Failed\": string}")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                match v {
+                    "Pending" => Ok(StrictFlowState(FlowState::Pending)),
+                    "Intercepted" => Ok(StrictFlowState(FlowState::Intercepted)),
+                    "Complete" => Ok(StrictFlowState(FlowState::Complete)),
+                    "Dropped" => Ok(StrictFlowState(FlowState::Dropped)),
+                    "Cancelled" => Ok(StrictFlowState(FlowState::Cancelled)),
+                    _ => Err(de::Error::custom("Logger 流量状态摘要损坏或未知")),
+                }
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut failed: Option<String> = None;
+                let mut count = 0usize;
+                while let Some(BorrowedOrOwnedKey(key)) =
+                    map.next_key::<BorrowedOrOwnedKey<'de>>()?
+                {
+                    count += 1;
+                    if key.as_ref() != "Failed" || failed.is_some() || count > 1 {
+                        return Err(de::Error::custom(
+                            "Logger 流量状态摘要损坏或包含重复字段",
+                        ));
+                    }
+                    let reason: String = map.next_value()?;
+                    failed = Some(reason);
+                }
+                let Some(reason) = failed else {
+                    return Err(de::Error::custom("Logger 流量状态摘要损坏或未知"));
+                };
+                Ok(StrictFlowState(FlowState::Failed(reason)))
+            }
+        }
+        deserializer.deserialize_any(StateVisitor)
+    }
+}
+
+fn parse_strict_unique_logger_summary(bytes: &[u8]) -> Result<FlowSummary> {
+    const FIELDS: &[&str] = &[
+        "id",
+        "revision",
+        "source",
+        "method",
+        "url",
+        "status",
+        "state",
+        "request_bytes",
+        "response_bytes",
+        "started_unix_ms",
+        "elapsed_ms",
+    ];
+
+    struct SummaryVisitor;
+    impl<'de> Visitor<'de> for SummaryVisitor {
+        type Value = FlowSummary;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a strict FlowSummary JSON object with unique keys")
+        }
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut id: Option<crate::FlowId> = None;
+            let mut revision: Option<u64> = None;
+            let mut source: Option<TrafficSource> = None;
+            let mut method: Option<String> = None;
+            let mut url: Option<String> = None;
+            let mut status_seen = false;
+            let mut status: Option<u16> = None;
+            let mut state: Option<FlowState> = None;
+            let mut request_bytes: Option<u64> = None;
+            let mut response_bytes: Option<u64> = None;
+            let mut started_unix_ms: Option<i64> = None;
+            let mut elapsed_ms: Option<u64> = None;
+
+            while let Some(BorrowedOrOwnedKey(key)) =
+                map.next_key::<BorrowedOrOwnedKey<'de>>()?
+            {
+                match key.as_ref() {
+                    "id" => {
+                        if id.is_some() {
+                            return Err(de::Error::duplicate_field("id"));
+                        }
+                        id = Some(map.next_value()?);
+                    }
+                    "revision" => {
+                        if revision.is_some() {
+                            return Err(de::Error::duplicate_field("revision"));
+                        }
+                        revision = Some(map.next_value()?);
+                    }
+                    "source" => {
+                        if source.is_some() {
+                            return Err(de::Error::duplicate_field("source"));
+                        }
+                        let StrictTrafficSource(s) = map.next_value()?;
+                        source = Some(s);
+                    }
+                    "method" => {
+                        if method.is_some() {
+                            return Err(de::Error::duplicate_field("method"));
+                        }
+                        method = Some(map.next_value()?);
+                    }
+                    "url" => {
+                        if url.is_some() {
+                            return Err(de::Error::duplicate_field("url"));
+                        }
+                        url = Some(map.next_value()?);
+                    }
+                    "status" => {
+                        if status_seen {
+                            return Err(de::Error::duplicate_field("status"));
+                        }
+                        status_seen = true;
+                        status = map.next_value()?;
+                    }
+                    "state" => {
+                        if state.is_some() {
+                            return Err(de::Error::duplicate_field("state"));
+                        }
+                        let StrictFlowState(st) = map.next_value()?;
+                        state = Some(st);
+                    }
+                    "request_bytes" => {
+                        if request_bytes.is_some() {
+                            return Err(de::Error::duplicate_field("request_bytes"));
+                        }
+                        request_bytes = Some(map.next_value()?);
+                    }
+                    "response_bytes" => {
+                        if response_bytes.is_some() {
+                            return Err(de::Error::duplicate_field("response_bytes"));
+                        }
+                        response_bytes = Some(map.next_value()?);
+                    }
+                    "started_unix_ms" => {
+                        if started_unix_ms.is_some() {
+                            return Err(de::Error::duplicate_field("started_unix_ms"));
+                        }
+                        started_unix_ms = Some(map.next_value()?);
+                    }
+                    "elapsed_ms" => {
+                        if elapsed_ms.is_some() {
+                            return Err(de::Error::duplicate_field("elapsed_ms"));
+                        }
+                        elapsed_ms = Some(map.next_value()?);
+                    }
+                    other => return Err(de::Error::unknown_field(other, FIELDS)),
+                }
+            }
+
+            Ok(FlowSummary {
+                id: id.ok_or_else(|| de::Error::missing_field("id"))?,
+                revision: revision.ok_or_else(|| de::Error::missing_field("revision"))?,
+                source: source.ok_or_else(|| de::Error::missing_field("source"))?,
+                method: method.ok_or_else(|| de::Error::missing_field("method"))?,
+                url: url.ok_or_else(|| de::Error::missing_field("url"))?,
+                status,
+                state: state.ok_or_else(|| de::Error::missing_field("state"))?,
+                request_bytes: request_bytes
+                    .ok_or_else(|| de::Error::missing_field("request_bytes"))?,
+                response_bytes: response_bytes
+                    .ok_or_else(|| de::Error::missing_field("response_bytes"))?,
+                started_unix_ms: started_unix_ms
+                    .ok_or_else(|| de::Error::missing_field("started_unix_ms"))?,
+                elapsed_ms: elapsed_ms.ok_or_else(|| de::Error::missing_field("elapsed_ms"))?,
+            })
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let summary = de
+        .deserialize_map(SummaryVisitor)
+        .context("Logger 流量摘要 JSON 损坏或包含重复字段；未省略无法分类的记录")?;
+    de.end()
+        .context("Logger 流量摘要 JSON 损坏或包含尾随数据；未省略无法分类的记录")?;
+    Ok(summary)
 }
 
 fn logger_state_code(state: &FlowState) -> &'static str {
@@ -575,15 +828,88 @@ fn matches_logger_source(actual: &TrafficSource, filter: Option<&TrafficSource>)
     }
 }
 
-fn matches_logger_filter(summary: &FlowSummary, needle: &str) -> bool {
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower_ascii: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower_ascii;
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let limit = h.len() - n.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = h[i];
+        if b == first || b == first_upper {
+            let mut j = 1;
+            while j < n.len() && h[i + j].to_ascii_lowercase() == n[j] {
+                j += 1;
+            }
+            if j == n.len() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn status_matches_needle(status: u16, needle_bytes: &[u8]) -> bool {
+    if needle_bytes.len() > 5 || !needle_bytes.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let mut buf = [0u8; 5];
+    let mut n = status;
+    let mut len = 0usize;
+    if n == 0 {
+        buf[0] = b'0';
+        len = 1;
+    } else {
+        while n > 0 {
+            buf[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+        buf[..len].reverse();
+    }
+    buf[..len].windows(needle_bytes.len()).any(|w| w == needle_bytes)
+}
+
+fn matches_logger_filter(summary: &FlowSummary, needle: &str, needle_is_ascii: bool) -> bool {
     if needle.is_empty() {
         return true;
     }
-    summary.url.to_lowercase().contains(needle)
-        || summary.method.to_lowercase().contains(needle)
-        || summary
+    if needle_is_ascii {
+        let needle_bytes = needle.as_bytes();
+        let url_match = if summary.url.is_ascii() {
+            contains_ascii_case_insensitive(&summary.url, needle_bytes)
+        } else {
+            summary.url.to_lowercase().contains(needle)
+        };
+        if url_match {
+            return true;
+        }
+        let method_match = if summary.method.is_ascii() {
+            contains_ascii_case_insensitive(&summary.method, needle_bytes)
+        } else {
+            summary.method.to_lowercase().contains(needle)
+        };
+        if method_match {
+            return true;
+        }
+        summary
             .status
-            .is_some_and(|status| status.to_string().contains(needle))
+            .is_some_and(|status| status_matches_needle(status, needle_bytes))
+    } else {
+        summary.url.to_lowercase().contains(needle)
+            || summary.method.to_lowercase().contains(needle)
+            || summary
+                .status
+                .is_some_and(|status| status.to_string().contains(needle))
+    }
 }
 
 #[cfg(test)]
@@ -710,5 +1036,160 @@ mod tests {
             .unwrap();
         assert_eq!(deleted, vec![ws_flow.summary.id]);
         assert!(store.flows().read_optional(ws_flow.summary.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn logger_history_page_single_pass_validation_cache_and_ascii_case_insensitive_filter() {
+        let mut store = ProjectStore::create(None).unwrap();
+        let cancel = CancellationToken::new();
+
+        let mut f_proxy = sample_proxy_flow("http://example.invalid/MiXeD-Path/Alpha", 100);
+        f_proxy.summary.method = "POST".into();
+        f_proxy.request.method = "POST".into();
+        f_proxy.summary.status = Some(404);
+        f_proxy.response.as_mut().unwrap().status = 404;
+
+        let mut f_rep = sample_proxy_flow("http://example.invalid/other/Übung", 200);
+        f_rep.summary.source = TrafficSource::Repeater;
+        f_rep.summary.status = Some(201);
+        f_rep.response.as_mut().unwrap().status = 201;
+
+        let mut f_plugin = sample_proxy_flow("http://example.invalid/plugin-endpoint", 300);
+        f_plugin.summary.source = TrafficSource::Plugin("demo-ext".into());
+        f_plugin.summary.state = FlowState::Failed("upstream reset".into());
+        f_plugin.summary.status = None;
+        f_plugin.summary.response_bytes = 0;
+        f_plugin.response = None;
+
+        store.flows_mut().put(&f_proxy).unwrap();
+        store.flows_mut().put(&f_rep).unwrap();
+        store.flows_mut().put(&f_plugin).unwrap();
+
+        // ASCII case-insensitive URL, method, and status matching + Unicode fallback.
+        let (total, rows) = store
+            .flows()
+            .logger_history_page(0, 50, "mIxEd-pAtH", None, &cancel)
+            .unwrap();
+        assert_eq!((total, rows.len()), (1, 1));
+        assert_eq!(rows[0].id, f_proxy.summary.id);
+
+        let (total, rows) = store
+            .flows()
+            .logger_history_page(0, 50, "pOsT", None, &cancel)
+            .unwrap();
+        assert_eq!((total, rows.len()), (1, 1));
+        assert_eq!(rows[0].id, f_proxy.summary.id);
+
+        let (total, rows) = store
+            .flows()
+            .logger_history_page(0, 50, "04", None, &cancel)
+            .unwrap();
+        assert_eq!((total, rows.len()), (1, 1));
+        assert_eq!(rows[0].id, f_proxy.summary.id);
+
+        let (total, rows) = store
+            .flows()
+            .logger_history_page(0, 50, "übung", None, &cancel)
+            .unwrap();
+        assert_eq!((total, rows.len()), (1, 1));
+        assert_eq!(rows[0].id, f_rep.summary.id);
+
+        // Validation cache must be populated and survive unrelated workspace save.
+        assert!(store.cache.lock().unwrap().validated_logger_flows.is_some());
+        let mut ws = store.metadata().workspace().unwrap();
+        ws.revision += 1;
+        store.metadata_mut().save_workspace(&ws).unwrap();
+        let tc = crate::store::query_total_changes(&store.connection).unwrap();
+        assert_eq!(
+            store.cache.lock().unwrap().validated_logger_flows.map(|k| k.2),
+            Some(tc)
+        );
+
+        let (total, rows) = store
+            .flows()
+            .logger_history_page(0, 50, "", Some(&TrafficSource::Proxy), &cancel)
+            .unwrap();
+        assert_eq!((total, rows.len()), (1, 1));
+        assert_eq!(rows[0].id, f_proxy.summary.id);
+
+        // Tampering an excluded row (Repeater) with duplicate nested keys, unknown fields,
+        // or trailing bytes must invalidate the cache and fail both filtered and unfiltered queries.
+        let orig_rep_json = serde_json::to_string(&f_rep.summary).unwrap();
+        let orig_plugin_json = serde_json::to_string(&f_plugin.summary).unwrap();
+        let bad_cases = [
+            (
+                f_rep.summary.id,
+                orig_rep_json.replacen("\"method\":\"GET\"", "\"method\":\"GET\",\"method\":\"GET\"", 1),
+            ),
+            (
+                f_rep.summary.id,
+                orig_rep_json.replacen("\"elapsed_ms\":5}", "\"elapsed_ms\":5,\"extra\":1}", 1),
+            ),
+            (
+                f_rep.summary.id,
+                format!("{orig_rep_json} trailing"),
+            ),
+            (
+                f_plugin.summary.id,
+                orig_plugin_json.replacen(
+                    "{\"Plugin\":\"demo-ext\"}",
+                    "{\"Plugin\":\"demo-ext\",\"Plugin\":\"dup\"}",
+                    1,
+                ),
+            ),
+            (
+                f_plugin.summary.id,
+                orig_plugin_json.replacen(
+                    "{\"Failed\":\"upstream reset\"}",
+                    "{\"Failed\":\"upstream reset\",\"Failed\":\"dup\"}",
+                    1,
+                ),
+            ),
+        ];
+
+        for (target_id, bad_json) in bad_cases {
+            // Re-prime cache on clean DB before each tamper case.
+            store
+                .connection
+                .execute(
+                    "UPDATE flows SET summary=?2 WHERE id=?1",
+                    params![f_rep.summary.id.to_string(), orig_rep_json.as_bytes()],
+                )
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE flows SET summary=?2 WHERE id=?1",
+                    params![f_plugin.summary.id.to_string(), orig_plugin_json.as_bytes()],
+                )
+                .unwrap();
+            store
+                .flows()
+                .logger_history_page(0, 50, "", Some(&TrafficSource::Proxy), &cancel)
+                .unwrap();
+            assert!(store.cache.lock().unwrap().validated_logger_flows.is_some());
+
+            store
+                .connection
+                .execute(
+                    "UPDATE flows SET summary=?2 WHERE id=?1",
+                    params![target_id.to_string(), bad_json.as_bytes()],
+                )
+                .unwrap();
+            assert!(
+                store
+                    .flows()
+                    .logger_history_page(0, 50, "", Some(&TrafficSource::Proxy), &cancel)
+                    .is_err(),
+                "source-filtered query must reject tampered summary: {bad_json}"
+            );
+            assert!(
+                store
+                    .flows()
+                    .logger_history_page(0, 50, "", None, &cancel)
+                    .is_err(),
+                "unfiltered query must reject tampered summary: {bad_json}"
+            );
+        }
     }
 }

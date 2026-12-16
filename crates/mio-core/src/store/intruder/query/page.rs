@@ -336,11 +336,13 @@ pub(super) struct ViewRowContext<'a, 'conn> {
     pub payloads: &'a mut BTreeMap<u64, Vec<result_view::PayloadSummary>>,
     pub precomputed: &'a mut BTreeMap<u64, super::filters::PrecomputedRowData>,
     pub grep_config: &'a crate::IntruderGrepConfig,
-    pub result_query: &'a mut rusqlite::Statement<'conn>,
-    pub annotation_query: &'a mut rusqlite::Statement<'conn>,
+    pub result_query: Option<&'a mut rusqlite::Statement<'conn>>,
+    pub annotation_query: Option<&'a mut rusqlite::Statement<'conn>>,
     pub head_query: Option<&'a mut rusqlite::Statement<'conn>>,
     pub full_query: Option<&'a mut rusqlite::Statement<'conn>>,
     pub decoder: &'a mut crate::store::body_codec::ReusableBodyDecoder,
+    pub body_buf: &'a mut Vec<u8>,
+    pub raw_buf: &'a mut Vec<u8>,
 }
 
 pub(super) fn view_row(
@@ -362,8 +364,12 @@ pub(super) fn view_row(
     {
         None
     } else {
+        let result_stmt = ctx
+            .result_query
+            .as_deref_mut()
+            .context("Intruder 查询缺少结果语句")?;
         Some(
-            read_result_with_stmt(ctx.result_query, ctx.run_id_str, ordinal)?
+            read_result_with_stmt(result_stmt, ctx.run_id_str, ordinal)?
                 .context("Intruder 页面结果缺失")?,
         )
     };
@@ -377,7 +383,7 @@ pub(super) fn view_row(
             let pre_grep = pre.and_then(|p| p.grep);
             if ctx.grep_config.is_empty() {
                 let length = match pre_len {
-                    Some(len) => Some(len),
+                    Some(len) => len,
                     None => response_length(
                         ctx.recovery_responses,
                         ordinal,
@@ -393,7 +399,7 @@ pub(super) fn view_row(
                 (length, Vec::new(), Vec::new(), Vec::new())
             } else if let Some((matches, extracts, hits)) = pre_grep {
                 let length = match pre_len {
-                    Some(len) => Some(len),
+                    Some(len) => len,
                     None => response_length(
                         ctx.recovery_responses,
                         ordinal,
@@ -409,42 +415,60 @@ pub(super) fn view_row(
                 (length, matches, extracts, hits)
             } else {
                 let expected_status = summary.status.expect("status checked");
-                let (raw, computed_len) =
-                    if let Some(&response) = ctx.recovery_responses.get(&ordinal) {
-                        ensure!(
-                            response.status == expected_status
-                                && response.body.len() as u64 == summary.response_bytes,
-                            "Intruder 恢复响应状态或长度不一致"
-                        );
-                        let len = crate::http::intruder_response_len(
-                            response.version,
-                            response.status,
-                            response.reason_phrase.as_deref(),
-                            &response.headers,
-                            response.body.len() as u64,
-                        );
-                        (crate::response_to_raw(response), len)
-                    } else {
-                        let full_stmt = ctx
-                            .full_query
-                            .as_deref_mut()
-                            .context("Intruder grep 查询缺少完整响应语句")?;
-                        super::filters::read_search_response(
-                            full_stmt,
-                            ctx.decoder,
-                            &flow,
-                            expected_status,
-                            summary.response_bytes,
-                            check,
-                        )?
-                    };
+                let computed_len = if let Some(&response) = ctx.recovery_responses.get(&ordinal) {
+                    ensure!(
+                        response.status == expected_status
+                            && response.body.len() as u64 == summary.response_bytes,
+                        "Intruder 恢复响应状态或长度不一致"
+                    );
+                    let len = crate::http::intruder_response_len(
+                        response.version,
+                        response.status,
+                        response.reason_phrase.as_deref(),
+                        &response.headers,
+                        response.body.len() as u64,
+                    );
+                    let chunked = crate::http::write_response_head_into(
+                        response.version,
+                        response.status,
+                        response.reason_phrase.as_deref(),
+                        &response.headers,
+                        &response.trailers,
+                        ctx.raw_buf,
+                    );
+                    crate::http::append_body_into(
+                        ctx.raw_buf,
+                        &response.body,
+                        &response.trailers,
+                        chunked,
+                    );
+                    len
+                } else {
+                    let full_stmt = ctx
+                        .full_query
+                        .as_deref_mut()
+                        .context("Intruder grep 查询缺少完整响应语句")?;
+                    super::filters::read_search_response_into(
+                        full_stmt,
+                        ctx.decoder,
+                        &flow,
+                        expected_status,
+                        summary.response_bytes,
+                        ctx.body_buf,
+                        ctx.raw_buf,
+                        check,
+                    )?
+                };
                 let payload_slices: Vec<&[u8]> = payloads
                     .iter()
                     .map(|payload| payload.preview_bytes.as_slice())
                     .collect();
-                let (matches, extracts, hits) =
-                    crate::intruder::evaluate_grep_row(&raw, ctx.grep_config, &payload_slices);
-                (pre_len.or(Some(computed_len)), matches, extracts, hits)
+                let (matches, extracts, hits) = crate::intruder::evaluate_grep_row(
+                    ctx.raw_buf,
+                    ctx.grep_config,
+                    &payload_slices,
+                );
+                (pre_len.flatten().or(Some(computed_len)), matches, extracts, hits)
             }
         }
         _ => (None, Vec::new(), Vec::new(), Vec::new()),
@@ -458,6 +482,8 @@ pub(super) fn view_row(
         (None, 0, None, 0)
     } else {
         ctx.annotation_query
+            .as_deref_mut()
+            .context("Intruder 查询缺少注解语句")?
             .query_row(params![MAX_ERROR_BYTES, ctx.run_id_str, ordinal], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })

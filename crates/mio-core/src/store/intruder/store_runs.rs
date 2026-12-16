@@ -36,6 +36,7 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
             "Intruder Session run ID 已存在；未重新开始"
         );
         let total = spec.validate()?;
+        let before_tc = super::super::query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -110,6 +111,7 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
             "Intruder Start 已取消；未创建资源池或运行"
         );
         transaction.commit()?;
+        self.0.record_intruder_run_created(before_tc, &run)?;
         Ok((run, catalog))
     }
 
@@ -126,6 +128,7 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
             return self.discard_session(id, expected_revision, workspace, cancel);
         }
         self.0.intruder().validate_session_workspace(&workspace)?;
+        let before_tc = super::super::query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -140,6 +143,7 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
         )?;
         transaction.commit()?;
         self.0.update_workspace_cache(&receipt.workspace);
+        self.0.record_intruder_run_removed(before_tc, id, true)?;
         Ok(receipt)
     }
 
@@ -161,6 +165,7 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
                 cancel,
             );
         }
+        let before_tc = super::super::query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -176,6 +181,8 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
         );
         let run = bind_resource_pool(&transaction, id, expected_pool_revision, pool_id, cancel)?;
         transaction.commit()?;
+        self.0
+            .advance_intruder_validation_after_metadata_write(before_tc, false)?;
         Ok(run)
     }
 
@@ -204,6 +211,7 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
         if self.0.intruder_sessions.contains(id) {
             return self.request_session_baseline(id, expected_revision, cancel, prepare);
         }
+        let before_tc = super::super::query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -215,6 +223,8 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
         validate_pool_binding(&transaction, &read_run(&transaction, id)?)?;
         let prepared = request_baseline(&transaction, id, expected_revision, cancel, prepare)?;
         transaction.commit()?;
+        self.0
+            .record_intruder_run_mutated(before_tc, &prepared.0, expected_revision, true, false)?;
         Ok(prepared)
     }
 }

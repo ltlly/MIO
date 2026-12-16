@@ -25,10 +25,10 @@ pub(in crate::store) fn write_result_with_reason_phrase(
         previous.is_none() || ordinal < run.dispatched,
         "Intruder 已有结果超过已派发计数"
     );
-    let terminal = match result {
+    let (terminal, response_head_len) = match result {
         Ok(record) => {
-            validate_record_with_reason_phrase(record, reason_phrase)?;
-            is_flow_terminal(&record.summary.state)
+            let head_len = validate_record_with_reason_phrase_head_len(record, reason_phrase)?;
+            (is_flow_terminal(&record.summary.state), head_len)
         }
         Err(message) => {
             ensure!(
@@ -39,7 +39,7 @@ pub(in crate::store) fn write_result_with_reason_phrase(
                 message.len() <= MAX_ERROR_BYTES,
                 "Intruder 拒绝原因超过 64 KiB"
             );
-            true
+            (true, None)
         }
     };
     if let Some(previous) = &previous {
@@ -107,6 +107,24 @@ pub(in crate::store) fn write_result_with_reason_phrase(
                 record,
                 reason_phrase,
             )?;
+            if let Some(response) = &record.response
+                && response_head_len.is_some_and(|len| len <= query::MAX_SEARCH_HEAD_BYTES)
+            {
+                let effective_reason = reason_phrase.or(response.reason_phrase.as_deref());
+                let response_length = crate::http::intruder_response_len(
+                    response.version,
+                    response.status,
+                    effective_reason,
+                    &response.headers,
+                    record.summary.response_bytes,
+                );
+                if let Ok(len) = i64::try_from(response_length) {
+                    transaction.execute(
+                        "UPDATE flows SET response_length=?1 WHERE id=?2",
+                        params![len, record.summary.id.to_string()],
+                    )?;
+                }
+            }
             if previous.is_none() {
                 transaction.execute(
                     "INSERT INTO intruder_results(run,ordinal,flow,error) VALUES(?1,?2,?3,NULL)",

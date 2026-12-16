@@ -31,10 +31,19 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
                 .intruder()
                 .reject_session_flow_write(record.summary.id)?;
         }
+        let before_tc = super::super::query_total_changes(&self.0.connection)?;
         let transaction = self.0.connection.transaction()?;
         let run =
             write_result_with_reason_phrase(&transaction, id, ordinal, result, reason_phrase)?;
         transaction.commit()?;
+        let allow_target_update = !matches!(result, Ok(record) if record.summary.id.is_nil());
+        self.0.record_intruder_run_mutated(
+            before_tc,
+            &run,
+            run.revision.saturating_sub(1),
+            allow_target_update,
+            result.is_ok(),
+        )?;
         Ok(run)
     }
 
@@ -46,9 +55,17 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
         if self.0.intruder_sessions.contains(id) {
             return self.write_session_state(id, state);
         }
+        let before_tc = super::super::query_total_changes(&self.0.connection)?;
         let transaction = self.0.connection.transaction()?;
         let run = write_state(&transaction, id, state)?;
         transaction.commit()?;
+        self.0.record_intruder_run_mutated(
+            before_tc,
+            &run,
+            run.revision.saturating_sub(1),
+            true,
+            false,
+        )?;
         Ok(run)
     }
 
@@ -83,6 +100,7 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
                 cancel,
             );
         }
+        let before_tc = super::super::query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -100,6 +118,8 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
             "Intruder 结果备注修改已取消；数据保留"
         );
         transaction.commit()?;
+        self.0
+            .advance_intruder_validation_after_metadata_write(before_tc, false)?;
         Ok(saved)
     }
 
@@ -146,6 +166,7 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
         if self.0.intruder_sessions.contains(id) {
             return self.write_session_result_highlight(id, entries, highlight, cancel);
         }
+        let before_tc = super::super::query_total_changes(&self.0.connection)?;
         let transaction = self
             .0
             .connection
@@ -156,6 +177,8 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
             "Intruder 结果高亮修改已取消；数据保留"
         );
         transaction.commit()?;
+        self.0
+            .advance_intruder_validation_after_metadata_write(before_tc, false)?;
         Ok(updated)
     }
 
@@ -166,8 +189,10 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
     }
 
     pub fn recover_runs_on_open(&mut self, pause_remaining: bool) -> Result<usize> {
+        let before_tc = super::super::query_total_changes(&self.0.connection)?;
         let transaction = self.0.connection.transaction()?;
         let mut changed = 0;
+        let mut modified_run_ids = Vec::new();
         let ids: Vec<Option<String>> = {
             let mut query = transaction.prepare(
                 "SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))=36 THEN id END
@@ -248,10 +273,13 @@ impl crate::store::IntruderRepo<&mut ProjectStore> {
             if run.state != next_state || already_complete != seen {
                 run.state = next_state;
                 update_run(&transaction, &mut run)?;
+                modified_run_ids.push(run.id);
                 changed += 1;
             }
         }
         transaction.commit()?;
+        self.0
+            .record_intruder_runs_recovered(before_tc, &modified_run_ids)?;
         Ok(changed)
     }
 }

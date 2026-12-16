@@ -188,6 +188,7 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::IntruderRepo<S> {
                 run,
                 &recovery,
                 recovery_responses,
+                already_validated,
                 &check,
             )?;
             check()?;
@@ -209,15 +210,23 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::IntruderRepo<S> {
             let mut bytes = serde_json::to_vec(run)?.len() + 128;
             ensure!(bytes < PAGE_BYTES, "Intruder 运行摘要超过分页限额");
             let run_id_str = run.id.to_string();
-            let mut result_query = transaction.prepare(&format!(
-                "{} WHERE r.run=?1 AND r.ordinal=?2",
-                result_select()
-            ))?;
-            let mut annotation_query = transaction.prepare(
-                "SELECT CASE WHEN typeof(notes)='blob' AND length(notes)<=?1 THEN substr(notes,1,259) END,
-                        notes_revision,highlight,highlight_revision
-                 FROM intruder_results WHERE run=?2 AND ordinal=?3",
-            )?;
+            let mut result_query = (!requested.is_empty())
+                .then(|| {
+                    transaction.prepare(&format!(
+                        "{} WHERE r.run=?1 AND r.ordinal=?2",
+                        result_select()
+                    ))
+                })
+                .transpose()?;
+            let mut annotation_query = (!requested.is_empty())
+                .then(|| {
+                    transaction.prepare(
+                        "SELECT CASE WHEN typeof(notes)='blob' AND length(notes)<=?1 THEN substr(notes,1,259) END,
+                                notes_revision,highlight,highlight_revision
+                         FROM intruder_results WHERE run=?2 AND ordinal=?3",
+                    )
+                })
+                .transpose()?;
             let need_full_in_view = !query.grep_config.is_empty()
                 && requested
                     .iter()
@@ -236,6 +245,8 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::IntruderRepo<S> {
                 .then(|| transaction.prepare(FULL_MESSAGE_QUERY))
                 .transpose()?;
             let mut decoder = crate::store::body_codec::ReusableBodyDecoder::new();
+            let mut body_buf = Vec::new();
+            let mut raw_buf = Vec::new();
             let mut view_ctx = ViewRowContext {
                 run,
                 run_id_str: &run_id_str,
@@ -244,11 +255,13 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::IntruderRepo<S> {
                 payloads: &mut payloads,
                 precomputed: &mut precomputed,
                 grep_config: &query.grep_config,
-                result_query: &mut result_query,
-                annotation_query: &mut annotation_query,
+                result_query: result_query.as_mut(),
+                annotation_query: annotation_query.as_mut(),
                 head_query: head_query.as_mut(),
                 full_query: full_query.as_mut(),
                 decoder: &mut decoder,
+                body_buf: &mut body_buf,
+                raw_buf: &mut raw_buf,
             };
             let mut selected_row = None;
             if selected_rank.is_some() {

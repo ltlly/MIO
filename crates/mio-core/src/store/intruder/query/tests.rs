@@ -542,3 +542,287 @@ fn search_grep_length_sort_reuses_precomputed_data_without_duplicate_message_rea
     assert_eq!(head_col_refs.load(Ordering::SeqCst), 5);
     store.close().unwrap();
 }
+
+#[test]
+fn incremental_validated_intruder_runs_survives_appends_and_unrelated_writes_but_catches_tampering() {
+    let (mut store, run_a) = fixture(false, 4, false);
+    let project = ProjectKey {
+        id: store.id,
+        generation: 1,
+    };
+    let spec_b = store.read_intruder_spec(run_a.id).unwrap();
+    let run_b = store
+        .create_intruder_run_with_retention(
+            project,
+            Uuid::new_v4(),
+            run_a.tab_id,
+            &spec_b,
+            20,
+        )
+        .unwrap();
+
+    insert_record(&mut store, run_a.id, 0, &response(200));
+    insert_record(&mut store, run_b.id, 0, &response(201));
+    let run_b = store
+        .set_intruder_state(run_b.id, IntruderRunState::Stopped)
+        .unwrap();
+
+    let mut qa = query(&store, &run_a);
+    qa.limit = 10;
+    let qb = query(&store, &run_b);
+    assert_eq!(fetch(&store, &qa).total, 1);
+    assert_eq!(fetch(&store, &qb).total, 1);
+
+    // Append another result, edit notes/highlights/title, write unrelated Proxy flow & workspace,
+    // and discard run_b — run_a's validation cache entry must stay warm throughout.
+    insert_record(&mut store, run_a.id, 1, &response(202));
+    store
+        .set_intruder_result_notes(project, run_a.id, 1, 0, b"note", &CancellationToken::new())
+        .unwrap();
+    store
+        .set_intruder_result_highlight(
+            project,
+            run_a.id,
+            &[(1, 0)],
+            Some(2),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    store
+        .rename_intruder_run(project, run_a.id, 0, "renamed", &CancellationToken::new())
+        .unwrap();
+    let mut proxy_flow = crate::store::tests::record();
+    proxy_flow.summary.source = TrafficSource::Proxy;
+    proxy_flow.summary.url = "http://example.invalid/unrelated".into();
+    proxy_flow.request.url = proxy_flow.summary.url.clone();
+    store.put(&proxy_flow).unwrap();
+
+    let mut ws = store.workspace().unwrap();
+    ws.revision += 1;
+    store.save_workspace(&ws).unwrap();
+
+    let mut discard_ws = store.workspace().unwrap();
+    discard_ws.revision += 1;
+    store
+        .discard_intruder_run(run_b.id, run_b.revision, discard_ws, &CancellationToken::new())
+        .unwrap();
+
+    let run_a_now = store.read_intruder_run(run_a.id).unwrap();
+    let tc_now = crate::store::query_total_changes(&store.connection).unwrap();
+    {
+        let cache = store.cache.lock().unwrap();
+        assert!(!cache.validated_intruder_runs.contains_key(&run_b.id));
+        let entry = cache
+            .validated_intruder_runs
+            .get(&run_a.id)
+            .expect("run_a must stay cached after legitimate writes");
+        assert_eq!(entry.total_changes, tc_now);
+        assert_eq!(entry.run_revision, run_a_now.revision);
+        assert_eq!(entry.dispatched, run_a_now.dispatched);
+        assert_eq!(entry.completed, run_a_now.completed);
+    }
+
+    // Verify validate_results is actually skipped: an out-of-range page query does not touch
+    // flows.revision (which is only read by result_select / validate_results).
+    let revision_reads = Arc::new(AtomicUsize::new(0));
+    store.connection.authorizer(Some({
+        let revision_reads = revision_reads.clone();
+        move |context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "flows",
+                    column_name: "revision",
+                    ..
+                }
+            ) {
+                revision_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        }
+    }));
+    let mut empty_page_q = qa.clone();
+    empty_page_q.offset = 100;
+    assert_eq!(fetch(&store, &empty_page_q).total, 2);
+    store
+        .connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(revision_reads.load(Ordering::SeqCst), 0);
+
+    // Raw SQLite tampering on flows must invalidate the cache and fail validation immediately.
+    store
+        .connection
+        .execute(
+            "UPDATE flows SET revision = revision + 7 WHERE id = (SELECT flow FROM intruder_results WHERE run=?1 AND ordinal=0)",
+            [run_a.id.to_string()],
+        )
+        .unwrap();
+    let err = store
+        .query_intruder_result_view(
+            &qa,
+            None,
+            &[],
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("摘要与索引不一致"),
+        "expected tampered flow rejection, got: {err:#}"
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn length_sort_uses_denormalized_flows_response_length_without_reading_messages() {
+    let (mut store, run) = fixture(false, 4, false);
+
+    let mut r0 = response(200);
+    r0.response.as_mut().unwrap().body = b"short".to_vec();
+    r0.summary.response_bytes = 5;
+    insert_record(&mut store, run.id, 0, &r0);
+
+    let mut r1 = response(200);
+    r1.response.as_mut().unwrap().headers = vec![Header {
+        name: "X-Custom".into(),
+        value: b"long-header-value".to_vec(),
+    }];
+    r1.response.as_mut().unwrap().body = b"0123456789".to_vec();
+    r1.summary.response_bytes = 10;
+    insert_record(&mut store, run.id, 1, &r1);
+
+    let mut r2 = response(404);
+    r2.response.as_mut().unwrap().reason_phrase = Some(b"Custom Not Found".to_vec());
+    r2.response.as_mut().unwrap().body = b"x".to_vec();
+    r2.summary.response_bytes = 1;
+    insert_record(&mut store, run.id, 2, &r2);
+
+    store
+        .put_intruder_result(run.id, 3, Err("not sent"))
+        .unwrap();
+    store
+        .set_intruder_state(run.id, IntruderRunState::Completed)
+        .unwrap();
+
+    let expected_lengths = [
+        crate::http::intruder_response_len(
+            r0.response.as_ref().unwrap().version,
+            200,
+            None,
+            &r0.response.as_ref().unwrap().headers,
+            5,
+        ),
+        crate::http::intruder_response_len(
+            r1.response.as_ref().unwrap().version,
+            200,
+            None,
+            &r1.response.as_ref().unwrap().headers,
+            10,
+        ),
+        crate::http::intruder_response_len(
+            r2.response.as_ref().unwrap().version,
+            404,
+            Some(b"Custom Not Found"),
+            &r2.response.as_ref().unwrap().headers,
+            1,
+        ),
+    ];
+    for (ordinal, expected) in expected_lengths.iter().enumerate() {
+        let stored: Option<u64> = store
+            .connection
+            .query_row(
+                "SELECT f.response_length FROM intruder_results r JOIN flows f ON f.id=r.flow WHERE r.run=?1 AND r.ordinal=?2",
+                params![run.id.to_string(), ordinal as u64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, Some(*expected));
+    }
+
+    // Deny ALL reads from `messages` — Length sort and Request sort must succeed using
+    // denormalized `flows.response_length` alone.
+    let message_reads = Arc::new(AtomicUsize::new(0));
+    store.connection.authorizer(Some({
+        let message_reads = message_reads.clone();
+        move |context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "messages",
+                ..
+            } => {
+                message_reads.fetch_add(1, Ordering::SeqCst);
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }
+    }));
+
+    let mut q = query(&store, &run);
+    q.limit = 10;
+    q.sort = IntruderResultSort {
+        column: IntruderResultSortColumn::Length,
+        ascending: true,
+    };
+    let asc = fetch(&store, &q);
+    assert_eq!(ordinals(&asc), [3, 0, 2, 1]);
+    assert_eq!(
+        row_lengths(&asc),
+        [
+            None,
+            Some(expected_lengths[0]),
+            Some(expected_lengths[2]),
+            Some(expected_lengths[1]),
+        ]
+    );
+
+    q.sort.ascending = false;
+    let desc = fetch(&store, &q);
+    assert_eq!(ordinals(&desc), [1, 2, 0, 3]);
+    assert_eq!(
+        row_lengths(&desc),
+        [
+            Some(expected_lengths[1]),
+            Some(expected_lengths[2]),
+            Some(expected_lengths[0]),
+            None,
+        ]
+    );
+    assert_eq!(message_reads.load(Ordering::SeqCst), 0);
+
+    store
+        .connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+
+    // Legacy fallback: clearing response_length to NULL still computes exact length from messages.head,
+    // and tampering messages.head directly invalidates the cache and is caught.
+    store
+        .connection
+        .execute(
+            "UPDATE flows SET response_length = NULL WHERE id = (SELECT flow FROM intruder_results WHERE run=?1 AND ordinal=1)",
+            [run.id.to_string()],
+        )
+        .unwrap();
+    let fallback_desc = fetch(&store, &q);
+    assert_eq!(ordinals(&fallback_desc), [1, 2, 0, 3]);
+    assert_eq!(row_lengths(&fallback_desc)[0], Some(expected_lengths[1]));
+
+    store
+        .connection
+        .execute(
+            "UPDATE messages SET head = X'00' WHERE flow = (SELECT flow FROM intruder_results WHERE run=?1 AND ordinal=0) AND side = 1",
+            [run.id.to_string()],
+        )
+        .unwrap();
+    assert!(
+        store
+            .query_intruder_result_view(
+                &q,
+                None,
+                &[],
+                &CancellationToken::new(),
+                &CancellationToken::new(),
+            )
+            .is_err(),
+        "tampering messages.head must invalidate cache and be rejected"
+    );
+    store.close().unwrap();
+}

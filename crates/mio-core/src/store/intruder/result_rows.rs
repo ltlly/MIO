@@ -44,6 +44,13 @@ pub(in crate::store::intruder) fn validate_record_with_reason_phrase(
     record: &FlowRecord,
     reason_phrase: Option<&[u8]>,
 ) -> Result<()> {
+    validate_record_with_reason_phrase_head_len(record, reason_phrase).map(|_| ())
+}
+
+pub(in crate::store::intruder) fn validate_record_with_reason_phrase_head_len(
+    record: &FlowRecord,
+    reason_phrase: Option<&[u8]>,
+) -> Result<Option<usize>> {
     validate_summary(&record.summary)?;
     ensure!(
         record.summary.method == record.request.method
@@ -81,15 +88,19 @@ pub(in crate::store::intruder) fn validate_record_with_reason_phrase(
             <= MAX_MESSAGE_HEAD,
         "Intruder 请求元数据超过编码限额"
     );
-    if let Some(response) = &record.response {
+    let response_head_len = if let Some(response) = &record.response {
         let mut head = super::super::heads::ResponseHead::from(response);
         head.reason_phrase = reason_phrase.or(response.reason_phrase.as_deref());
+        let head_len = serde_json::to_vec(&head)?.len();
         ensure!(
-            serde_json::to_vec(&head)?.len() <= MAX_MESSAGE_HEAD,
+            head_len <= MAX_MESSAGE_HEAD,
             "Intruder 响应元数据超过编码限额"
         );
-    }
-    Ok(())
+        Some(head_len)
+    } else {
+        None
+    };
+    Ok(response_head_len)
 }
 
 pub(in crate::store::intruder) fn request_matches(

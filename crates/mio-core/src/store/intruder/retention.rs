@@ -186,6 +186,7 @@ impl store::IntruderRepo<&mut ProjectStore> {
         );
         ensure!(!cancel.is_cancelled(), "Intruder 重命名已取消；名称未改变");
         let Some(dataset) = self.0.intruder_sessions.runs.get_mut(&id) else {
+            let before_tc = store::query_total_changes(&self.0.connection)?;
             let transaction = self
                 .0
                 .connection
@@ -196,6 +197,8 @@ impl store::IntruderRepo<&mut ProjectStore> {
             );
             let run = rename_run(&transaction, id, expected_title_revision, title, cancel)?;
             transaction.commit()?;
+            self.0
+                .advance_intruder_validation_after_metadata_write(before_tc, false)?;
             return Ok(run);
         };
         let ticket = self.0.connection.unchecked_transaction()?;

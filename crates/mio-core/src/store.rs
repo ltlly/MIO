@@ -314,6 +314,7 @@ pub(in crate::store) struct StoreCache {
     pub(in crate::store) history_deltas: HistoryDeltaTracker,
     pub(in crate::store) validated_intruder_runs:
         std::collections::HashMap<Uuid, ValidatedIntruderRunKey>,
+    pub(in crate::store) validated_logger_flows: Option<(i64, i64, i64)>,
     pub(in crate::store) site_map_base: Option<Arc<target_site_map::CachedSiteMapBase>>,
     pub(in crate::store) site_map_deltas: SiteMapDeltaState,
 }
@@ -381,6 +382,17 @@ impl ProjectStore {
             {
                 entry.total_changes = after_tc;
             }
+            for entry in g.validated_intruder_runs.values_mut() {
+                if entry.total_changes == before_tc {
+                    entry.total_changes = after_tc;
+                }
+            }
+            if !(keep_workspace && keep_audit && keep_site_map_summary)
+                && let Some(entry) = g.validated_logger_flows.as_mut()
+                && entry.2 == before_tc
+            {
+                entry.2 = after_tc;
+            }
         }
         Ok(())
     }
@@ -394,6 +406,11 @@ impl ProjectStore {
                 g.history_deltas.accounted_tc = after_tc;
             }
             g.site_map_deltas.advance_unrelated(before_tc, after_tc);
+            for entry in g.validated_intruder_runs.values_mut() {
+                if entry.total_changes == before_tc {
+                    entry.total_changes = after_tc;
+                }
+            }
         }
         Ok(())
     }
@@ -412,6 +429,11 @@ impl ProjectStore {
             }
             g.site_map_deltas
                 .record_flow_changes(before_tc, after_tc, flow_ids);
+            for entry in g.validated_intruder_runs.values_mut() {
+                if entry.total_changes == before_tc {
+                    entry.total_changes = after_tc;
+                }
+            }
         }
         Ok(())
     }
@@ -426,6 +448,16 @@ impl ProjectStore {
             }
             g.site_map_deltas
                 .record_explicit_change(before_tc, after_tc);
+            for entry in g.validated_intruder_runs.values_mut() {
+                if entry.total_changes == before_tc {
+                    entry.total_changes = after_tc;
+                }
+            }
+            if let Some(entry) = g.validated_logger_flows.as_mut()
+                && entry.2 == before_tc
+            {
+                entry.2 = after_tc;
+            }
         }
         Ok(())
     }
@@ -452,6 +484,193 @@ impl ProjectStore {
             }
             g.site_map_deltas
                 .record_flow_changes(before_tc, after_tc, flow_ids);
+            if after_tc != before_tc {
+                for entry in g.validated_intruder_runs.values_mut() {
+                    if entry.total_changes == before_tc {
+                        entry.total_changes = after_tc;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn advance_intruder_validation_after_metadata_write(
+        &self,
+        before_tc: i64,
+        touches_flows: bool,
+    ) -> Result<()> {
+        let after_tc = query_total_changes(&self.connection)?;
+        if after_tc != before_tc
+            && let Ok(mut g) = self.cache.lock()
+        {
+            for entry in g.validated_intruder_runs.values_mut() {
+                if entry.total_changes == before_tc {
+                    entry.total_changes = after_tc;
+                }
+            }
+            if !touches_flows {
+                if g.history_deltas.initialized && g.history_deltas.accounted_tc == before_tc {
+                    g.history_deltas.accounted_tc = after_tc;
+                }
+                g.site_map_deltas.advance_unrelated(before_tc, after_tc);
+                if let Some(entry) = g.validated_logger_flows.as_mut()
+                    && entry.2 == before_tc
+                {
+                    entry.2 = after_tc;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn record_intruder_run_created(
+        &self,
+        before_tc: i64,
+        run: &crate::IntruderRunSummary,
+    ) -> Result<()> {
+        let after_tc = query_total_changes(&self.connection)?;
+        let dv: i64 = self
+            .connection
+            .pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let sv: i64 = self
+            .connection
+            .pragma_query_value(None, "schema_version", |row| row.get(0))?;
+        if let Ok(mut g) = self.cache.lock() {
+            if after_tc != before_tc {
+                if g.history_deltas.initialized && g.history_deltas.accounted_tc == before_tc {
+                    g.history_deltas.accounted_tc = after_tc;
+                }
+                g.site_map_deltas.advance_unrelated(before_tc, after_tc);
+                for entry in g.validated_intruder_runs.values_mut() {
+                    if entry.total_changes == before_tc {
+                        entry.total_changes = after_tc;
+                    }
+                }
+                if let Some(entry) = g.validated_logger_flows.as_mut()
+                    && entry.2 == before_tc
+                {
+                    entry.2 = after_tc;
+                }
+            }
+            if run.dispatched == 0 && run.completed == 0 {
+                if g.validated_intruder_runs.len() >= 64
+                    && !g.validated_intruder_runs.contains_key(&run.id)
+                {
+                    g.validated_intruder_runs.clear();
+                }
+                g.validated_intruder_runs.insert(
+                    run.id,
+                    ValidatedIntruderRunKey {
+                        data_version: dv,
+                        schema_version: sv,
+                        total_changes: after_tc,
+                        run_revision: run.revision,
+                        dispatched: run.dispatched,
+                        completed: run.completed,
+                        state_terminal: run.state.is_terminal(),
+                        baseline: run.baseline.map(|b| (b.ordinal, b.completed)),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn record_intruder_run_mutated(
+        &self,
+        before_tc: i64,
+        run: &crate::IntruderRunSummary,
+        expected_prev_revision: u64,
+        allow_target_update: bool,
+        touches_flows: bool,
+    ) -> Result<()> {
+        let after_tc = query_total_changes(&self.connection)?;
+        if after_tc == before_tc {
+            return Ok(());
+        }
+        if let Ok(mut g) = self.cache.lock() {
+            let mut remove_target = false;
+            for (&id, entry) in &mut g.validated_intruder_runs {
+                if id == run.id {
+                    if allow_target_update
+                        && entry.total_changes == before_tc
+                        && entry.run_revision == expected_prev_revision
+                    {
+                        entry.total_changes = after_tc;
+                        entry.run_revision = run.revision;
+                        entry.dispatched = run.dispatched;
+                        entry.completed = run.completed;
+                        entry.state_terminal = run.state.is_terminal();
+                        entry.baseline = run.baseline.map(|b| (b.ordinal, b.completed));
+                    } else {
+                        remove_target = true;
+                    }
+                } else if entry.total_changes == before_tc {
+                    entry.total_changes = after_tc;
+                }
+            }
+            if remove_target {
+                g.validated_intruder_runs.remove(&run.id);
+            }
+            if !touches_flows {
+                if g.history_deltas.initialized && g.history_deltas.accounted_tc == before_tc {
+                    g.history_deltas.accounted_tc = after_tc;
+                }
+                g.site_map_deltas.advance_unrelated(before_tc, after_tc);
+                if let Some(entry) = g.validated_logger_flows.as_mut()
+                    && entry.2 == before_tc
+                {
+                    entry.2 = after_tc;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn record_intruder_run_removed(
+        &self,
+        before_tc: i64,
+        run_id: Uuid,
+        deletes_only_flows: bool,
+    ) -> Result<()> {
+        let after_tc = query_total_changes(&self.connection)?;
+        if after_tc != before_tc
+            && let Ok(mut g) = self.cache.lock()
+        {
+            g.validated_intruder_runs.remove(&run_id);
+            for entry in g.validated_intruder_runs.values_mut() {
+                if entry.total_changes == before_tc {
+                    entry.total_changes = after_tc;
+                }
+            }
+            if deletes_only_flows
+                && let Some(entry) = g.validated_logger_flows.as_mut()
+                && entry.2 == before_tc
+            {
+                entry.2 = after_tc;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn record_intruder_runs_recovered(
+        &self,
+        before_tc: i64,
+        modified_run_ids: &[Uuid],
+    ) -> Result<()> {
+        let after_tc = query_total_changes(&self.connection)?;
+        if after_tc != before_tc
+            && let Ok(mut g) = self.cache.lock()
+        {
+            for id in modified_run_ids {
+                g.validated_intruder_runs.remove(id);
+            }
+            for entry in g.validated_intruder_runs.values_mut() {
+                if entry.total_changes == before_tc {
+                    entry.total_changes = after_tc;
+                }
+            }
         }
         Ok(())
     }
