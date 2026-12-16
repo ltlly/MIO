@@ -192,34 +192,22 @@ impl MessageEditor {
         }
         let next_offset = canonical_next_offset.unwrap_or(range.start + expanded.len());
         let _ = self.update_search(None, window, cx);
-        let steps_needed = {
+        let target_ix = {
             let active = self.state();
             let state = active.read(cx);
             let matcher = &state.search_session().matcher;
             let ranges = matcher.matched_ranges();
             if ranges.is_empty() {
-                0
+                None
             } else {
-                let target_ix = ranges
-                    .iter()
-                    .position(|r| r.start >= next_offset)
-                    .unwrap_or(0);
-                let cur_ix = matcher.current_match_index();
-                if target_ix >= cur_ix {
-                    target_ix - cur_ix
-                } else {
-                    ranges.len() - cur_ix + target_ix
-                }
+                let pos = ranges.partition_point(|r| r.start < next_offset);
+                let target_ix = if pos < ranges.len() { pos } else { 0 };
+                (target_ix != matcher.current_match_index()).then_some(target_ix)
             }
         };
-        if steps_needed > 0 {
-            let revealed = target.update(cx, |state, cx| {
-                let mut last = None;
-                for _ in 0..steps_needed {
-                    last = state.next_search_match(cx);
-                }
-                last
-            });
+        if let Some(target_ix) = target_ix {
+            let revealed =
+                target.update(cx, |state, cx| state.select_search_match_index(target_ix, cx));
             if view == MessageView::Hex
                 && !pretty_active
                 && let Some(match_range) = revealed

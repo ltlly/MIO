@@ -212,7 +212,7 @@ impl<S: std::ops::Deref<Target = ProjectStore>> FlowsRepo<S> {
             let sb = &rows_out[b].1;
             sa.started_unix_ms
                 .cmp(&sb.started_unix_ms)
-                .then_with(|| sa.id.to_string().cmp(&sb.id.to_string()))
+                .then_with(|| sa.id.as_bytes().cmp(sb.id.as_bytes()))
         });
         for idx in unnumbered_indices {
             next_num = next_num.saturating_add(1);
@@ -391,7 +391,7 @@ impl<S: std::ops::Deref<Target = ProjectStore>> FlowsRepo<S> {
                 .started_unix_ms
                 .cmp(&b.summary.started_unix_ms)
                 .then_with(|| a.number.cmp(&b.number))
-                .then_with(|| a.summary.id.to_string().cmp(&b.summary.id.to_string()));
+                .then_with(|| a.summary.id.as_bytes().cmp(b.summary.id.as_bytes()));
             if ascending { ord } else { ord.reverse() }
         });
         let total = combined.len();

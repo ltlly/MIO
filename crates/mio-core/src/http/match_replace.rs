@@ -198,64 +198,74 @@ pub(super) fn apply_header_rule(
     }
 
     let mut changed = false;
-    let mut index = 0;
-    while index < headers.len() {
+    let mut total_wire_bytes = headers_wire_bytes(headers);
+    let mut kept_count = headers.len();
+    let mut write_idx = 0usize;
+    for read_idx in 0..headers.len() {
         check()?;
-        let Ok(val_str) = std::str::from_utf8(&headers[index].value) else {
-            index += 1;
-            continue;
-        };
-        if headers[index]
-            .name
-            .len()
-            .saturating_add(val_str.len())
-            .saturating_add(2)
-            > MAX_HEAD
+        let mut keep = true;
+        if let Ok(val_str) = std::str::from_utf8(&headers[read_idx].value)
+            && headers[read_idx]
+                .name
+                .len()
+                .saturating_add(val_str.len())
+                .saturating_add(2)
+                <= MAX_HEAD
         {
-            index += 1;
-            continue;
-        }
-        let line = format!("{}: {}", headers[index].name, val_str);
-        let replaced = match replace_text_with_rule(&line, rule, compiled_regex, MAX_HEAD, check) {
-            Ok(replaced) => replaced,
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<UnpackError>(),
-                    Some(UnpackError::Failed(_))
-                ) =>
+            let line = format!("{}: {}", headers[read_idx].name, val_str);
+            let replaced = match replace_text_with_rule(&line, rule, compiled_regex, MAX_HEAD, check)
             {
-                index += 1;
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some(replaced) = replaced {
-            if replaced.trim().is_empty() {
-                headers.remove(index);
-                changed = true;
-                continue;
-            }
-            if let Some((new_name, new_val)) = replaced.split_once(':') {
-                let new_name = new_name.trim();
-                let new_val = new_val.trim().as_bytes();
-                let old_bytes = headers[index].name.len() + headers[index].value.len() + 4;
-                let new_bytes = new_name.len() + new_val.len() + 4;
-                let next_total = headers_wire_bytes(headers)
-                    .saturating_sub(old_bytes)
-                    .saturating_add(new_bytes);
-                if token(new_name.as_bytes())
-                    && valid_header_value_bytes(new_val)
-                    && headers.len() <= 1024
-                    && next_total <= MAX_HEAD
+                Ok(replaced) => replaced,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<UnpackError>(),
+                        Some(UnpackError::Failed(_))
+                    ) =>
                 {
-                    headers[index].name = new_name.to_owned();
-                    headers[index].value = new_val.to_vec();
+                    None
+                }
+                Err(error) => {
+                    if write_idx < read_idx {
+                        headers.drain(write_idx..read_idx);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(replaced) = replaced {
+                let old_bytes = headers[read_idx].name.len() + headers[read_idx].value.len() + 4;
+                if replaced.trim().is_empty() {
+                    total_wire_bytes = total_wire_bytes.saturating_sub(old_bytes);
+                    kept_count -= 1;
+                    keep = false;
                     changed = true;
+                } else if let Some((new_name, new_val)) = replaced.split_once(':') {
+                    let new_name = new_name.trim();
+                    let new_val = new_val.trim().as_bytes();
+                    let new_bytes = new_name.len() + new_val.len() + 4;
+                    let next_total = total_wire_bytes
+                        .saturating_sub(old_bytes)
+                        .saturating_add(new_bytes);
+                    if token(new_name.as_bytes())
+                        && valid_header_value_bytes(new_val)
+                        && kept_count <= 1024
+                        && next_total <= MAX_HEAD
+                    {
+                        headers[read_idx].name = new_name.to_owned();
+                        headers[read_idx].value = new_val.to_vec();
+                        total_wire_bytes = next_total;
+                        changed = true;
+                    }
                 }
             }
         }
-        index += 1;
+        if keep {
+            if write_idx != read_idx {
+                headers.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
     }
+    headers.truncate(write_idx);
     Ok(changed)
 }
 

@@ -125,36 +125,90 @@ impl TargetTreeState {
         node.subtree_count > node.direct_count
     }
 
+    fn branch_keys(&self, ancestor_key: &str) -> Vec<String> {
+        let n = self.nodes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut index_by_key: HashMap<&str, usize> = HashMap::with_capacity(n);
+        for (idx, node) in self.nodes.iter().enumerate() {
+            index_by_key.entry(node.key.as_str()).or_insert(idx);
+        }
+        // 0 = unvisited, 1 = visiting/cycle, 2 = not descendant, 3 = descendant
+        let mut state = vec![0u8; n];
+        let mut path = Vec::new();
+        let mut keys = Vec::new();
+        for start in 0..n {
+            if state[start] == 0 {
+                path.clear();
+                let mut cur = Some(start);
+                let result = loop {
+                    let Some(idx) = cur else {
+                        break 2u8;
+                    };
+                    if self.nodes[idx].key == ancestor_key {
+                        break 3u8;
+                    }
+                    match state[idx] {
+                        2 => break 2u8,
+                        3 => break 3u8,
+                        1 => break 2u8,
+                        _ => {
+                            state[idx] = 1;
+                            path.push(idx);
+                            cur = self.nodes[idx]
+                                .parent_key
+                                .as_deref()
+                                .and_then(|parent| index_by_key.get(parent).copied());
+                        }
+                    }
+                };
+                for &visited in &path {
+                    state[visited] = result;
+                }
+                if self.nodes[start].key == ancestor_key {
+                    state[start] = 3;
+                }
+            }
+            if state[start] == 3 {
+                keys.push(self.nodes[start].key.clone());
+            }
+        }
+        keys
+    }
+
     pub(in crate::workbench) fn is_descendant_or_self(
         &self,
         node: &SiteMapNode,
         ancestor_key: &str,
     ) -> bool {
-        let mut current = node.key.as_str();
+        if node.key == ancestor_key {
+            return true;
+        }
+        let mut index_by_key: HashMap<&str, usize> = HashMap::with_capacity(self.nodes.len());
+        for (idx, item) in self.nodes.iter().enumerate() {
+            index_by_key.entry(item.key.as_str()).or_insert(idx);
+        }
+        let mut current = node.parent_key.as_deref();
         let mut hops = 0usize;
-        while hops <= self.nodes.len() {
-            if current == ancestor_key {
+        while let Some(key) = current {
+            if hops > self.nodes.len() {
+                break;
+            }
+            if key == ancestor_key {
                 return true;
             }
-            let Some(found) = self.nodes.iter().find(|n| n.key == current) else {
+            let Some(&idx) = index_by_key.get(key) else {
                 break;
             };
-            let Some(parent) = found.parent_key.as_deref() else {
-                break;
-            };
-            current = parent;
+            current = self.nodes[idx].parent_key.as_deref();
             hops += 1;
         }
         false
     }
 
     pub(in crate::workbench) fn expand_branch(&mut self, key: &str) -> usize {
-        let keys: Vec<String> = self
-            .nodes
-            .iter()
-            .filter(|node| self.is_descendant_or_self(node, key))
-            .map(|node| node.key.clone())
-            .collect();
+        let keys = self.branch_keys(key);
         let mut count = 0usize;
         for node_key in keys {
             if self.expanded.insert(node_key) {
@@ -165,12 +219,7 @@ impl TargetTreeState {
     }
 
     pub(in crate::workbench) fn collapse_branch(&mut self, key: &str) -> usize {
-        let keys: Vec<String> = self
-            .nodes
-            .iter()
-            .filter(|node| self.is_descendant_or_self(node, key))
-            .map(|node| node.key.clone())
-            .collect();
+        let keys = self.branch_keys(key);
         let mut count = 0usize;
         for node_key in keys {
             if self.expanded.remove(&node_key) {

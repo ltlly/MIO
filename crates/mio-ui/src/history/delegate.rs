@@ -321,11 +321,7 @@ impl TableDelegate for HistoryDelegate {
         } else {
             None
         };
-        let targets = if combo_owner.is_some() {
-            self.highlight_targets(row)
-        } else {
-            Vec::new()
-        };
+        let has_targets = combo_owner.is_some() && self.rows.get(row).is_some();
         let active_color = hl_color.unwrap_or(0);
         let can_highlight = combo_owner
             .as_ref()
@@ -333,7 +329,7 @@ impl TableDelegate for HistoryDelegate {
             .is_some_and(|entity| entity.read(cx).project.is_some());
         let show_combo = combo_owner
             .as_ref()
-            .is_some_and(|_| can_highlight && !targets.is_empty());
+            .is_some_and(|_| can_highlight && has_targets);
         let is_combo_open = show_combo && self.open_highlight_combo_row == Some(row);
         let number_label = text.clone();
         let display_text: SharedString = if is_combo_open {
@@ -388,7 +384,7 @@ impl TableDelegate for HistoryDelegate {
             );
         if is_number_col {
             let table_entity = cx.entity();
-            td.when_some(combo_owner.filter(|_| can_highlight && !targets.is_empty()), |this, owner| {
+            td.when_some(combo_owner.filter(|_| can_highlight && has_targets), |this, owner| {
                 this.child(
                     div()
                         .absolute()
@@ -419,7 +415,6 @@ impl TableDelegate for HistoryDelegate {
                                         menu.flush_swatches(),
                                         |menu, color| {
                                             let owner = owner.clone();
-                                            let ids = targets.clone();
                                             let color_name = HIGHLIGHT_COMBO_NAMES[usize::from(color)];
                                             let swatch_label = number_label.clone();
                                             menu.item(
@@ -452,7 +447,14 @@ impl TableDelegate for HistoryDelegate {
                                                 .on_click(move |_, _, cx| {
                                                     let _ = owner.update(cx, |view, cx| {
                                                         if view.project.is_some() {
-                                                            view.set_http_highlights(&ids, color, cx);
+                                                            let ids = view
+                                                                .history
+                                                                .read(cx)
+                                                                .delegate()
+                                                                .highlight_targets(row);
+                                                            if !ids.is_empty() {
+                                                                view.set_http_highlights(&ids, color, cx);
+                                                            }
                                                         }
                                                     });
                                                 }),

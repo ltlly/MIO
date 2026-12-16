@@ -11,7 +11,6 @@ use crate::{
 
 const MAX_NOTES_BYTES: usize = 64 * 1024;
 const PREVIEW_CHARACTERS: usize = 256;
-const ARCHIVE_PAGE_LIMIT: usize = 500;
 
 pub(crate) fn snapshot_ext_ordinal_base(
     connection: &rusqlite::Connection,
@@ -254,71 +253,50 @@ pub(crate) fn merge_ext_websocket_history(
                 })?,
         )
     };
-    let mut page_offset = 0usize;
     let mut mapped_ordinal = 0u64;
-    loop {
+    let mut visit_row = |row: ExtWebSocketRow| -> Result<()> {
         ensure!(!cancel.is_cancelled(), "WebSocket 查询已取消");
-        let page = store
-            .ext_archive()
-            .websocket_page(source_id, page_offset, ARCHIVE_PAGE_LIMIT)?;
-        for row in &page.rows {
-            ensure!(!cancel.is_cancelled(), "WebSocket 查询已取消");
-            if row.item.state != "mapped" || (row.payload.is_none() && row.edited_payload.is_none())
-            {
-                continue;
+        if row.item.state != "mapped" || (row.payload.is_none() && row.edited_payload.is_none()) {
+            return Ok(());
+        }
+        mapped_ordinal += 1;
+        let ordinal = ordinal_base + mapped_ordinal;
+        let entry = row_to_archive_summary(&row, ordinal)?;
+        if excluded.contains(&entry.summary.id) {
+            return Ok(());
+        }
+        let meta_matches = flow_id.is_none_or(|target| target == entry.summary.flow_id)
+            && (!filter.hide_incoming
+                || entry.summary.direction != WebSocketDirection::ServerToClient)
+            && (!filter.hide_outgoing
+                || entry.summary.direction != WebSocketDirection::ClientToServer)
+            && filter
+                .listener_port
+                .is_none_or(|port| entry.summary.listener_port == Some(port))
+            && (!filter.only_with_notes || entry.has_notes);
+        if !meta_matches {
+            if selected_message_id == Some(entry.summary.id) {
+                result.selected_match = Some((entry.summary.id, false));
             }
-            mapped_ordinal += 1;
-            let ordinal = ordinal_base + mapped_ordinal;
-            let entry = row_to_archive_summary(row, ordinal)?;
-            if excluded.contains(&entry.summary.id) {
-                continue;
-            }
-            let meta_matches = flow_id.is_none_or(|target| target == entry.summary.flow_id)
-                && (!filter.hide_incoming
-                    || entry.summary.direction != WebSocketDirection::ServerToClient)
-                && (!filter.hide_outgoing
-                    || entry.summary.direction != WebSocketDirection::ClientToServer)
-                && filter
-                    .listener_port
-                    .is_none_or(|port| entry.summary.listener_port == Some(port))
-                && (!filter.only_with_notes || entry.has_notes);
-            if !meta_matches {
-                if selected_message_id == Some(entry.summary.id) {
-                    result.selected_match = Some((entry.summary.id, false));
-                }
-                continue;
-            }
-            let matches = match &matcher {
-                None => true,
-                Some(regex) => {
-                    let hit = match (entry.raw_bytes, entry.edited_bytes) {
-                        (raw_opt, Some(edited_len)) => {
-                            let (_, final_bytes) = read_full_payload(
-                                store,
-                                source_id,
-                                entry.summary.id,
-                                true,
-                                edited_len,
-                                Some(cancel),
-                            )?;
-                            if match_bytes(&final_bytes, regex, cancel)? {
-                                true
-                            } else if let Some(raw_len) = raw_opt {
-                                let (_, orig_bytes) = read_full_payload(
-                                    store,
-                                    source_id,
-                                    entry.summary.id,
-                                    false,
-                                    raw_len,
-                                    Some(cancel),
-                                )?;
-                                match_bytes(&orig_bytes, regex, cancel)?
-                            } else {
-                                false
-                            }
-                        }
-                        (Some(raw_len), None) => {
-                            let (_, final_bytes) = read_full_payload(
+            return Ok(());
+        }
+        let matches = match &matcher {
+            None => true,
+            Some(regex) => {
+                let hit = match (entry.raw_bytes, entry.edited_bytes) {
+                    (raw_opt, Some(edited_len)) => {
+                        let (_, final_bytes) = read_full_payload(
+                            store,
+                            source_id,
+                            entry.summary.id,
+                            true,
+                            edited_len,
+                            Some(cancel),
+                        )?;
+                        if match_bytes(&final_bytes, regex, cancel)? {
+                            true
+                        } else if let Some(raw_len) = raw_opt {
+                            let (_, orig_bytes) = read_full_payload(
                                 store,
                                 source_id,
                                 entry.summary.id,
@@ -326,31 +304,44 @@ pub(crate) fn merge_ext_websocket_history(
                                 raw_len,
                                 Some(cancel),
                             )?;
-                            match_bytes(&final_bytes, regex, cancel)?
+                            match_bytes(&orig_bytes, regex, cancel)?
+                        } else {
+                            false
                         }
-                        (None, None) => false,
-                    };
-                    hit != filter.negative
-                }
-            };
-            if selected_message_id == Some(entry.summary.id) {
-                result.selected_match = Some((entry.summary.id, matches));
+                    }
+                    (Some(raw_len), None) => {
+                        let (_, final_bytes) = read_full_payload(
+                            store,
+                            source_id,
+                            entry.summary.id,
+                            false,
+                            raw_len,
+                            Some(cancel),
+                        )?;
+                        match_bytes(&final_bytes, regex, cancel)?
+                    }
+                    (None, None) => false,
+                };
+                hit != filter.negative
             }
-            if matches {
-                if result.total >= offset && result.rows.len() < limit {
-                    result.rows.push(entry.summary);
-                }
-                result.total = result
-                    .total
-                    .checked_add(1)
-                    .context("WebSocket 查询总数溢出")?;
+        };
+        if selected_message_id == Some(entry.summary.id) {
+            result.selected_match = Some((entry.summary.id, matches));
+        }
+        if matches {
+            if result.total >= offset && result.rows.len() < limit {
+                result.rows.push(entry.summary);
             }
+            result.total = result
+                .total
+                .checked_add(1)
+                .context("WebSocket 查询总数溢出")?;
         }
-        match page.next_offset {
-            Some(next) => page_offset = next,
-            None => break,
-        }
-    }
+        Ok(())
+    };
+    store
+        .ext_archive()
+        .visit_websocket_rows(source_id, cancel, &mut visit_row)?;
     Ok(())
 }
 

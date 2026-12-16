@@ -1026,10 +1026,11 @@ impl MessageEditor {
         match view {
             MessageView::Raw => {
                 let raw_state = self.raw.read(cx);
+                if self.raw_baseline_revision == Some(raw_state.document_revision()) {
+                    return self.shared.borrow().wire_bytes.clone();
+                }
                 let text = raw_state.value();
-                if self.raw_baseline_revision == Some(raw_state.document_revision())
-                    || self.raw_baseline_text.as_deref() == Some(text.as_ref())
-                {
+                if self.raw_baseline_text.as_deref() == Some(text.as_ref()) {
                     return self.shared.borrow().wire_bytes.clone();
                 }
                 let wire = self.shared.borrow().wire_bytes.clone();

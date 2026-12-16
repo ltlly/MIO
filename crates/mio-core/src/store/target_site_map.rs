@@ -298,7 +298,7 @@ impl crate::store::SiteMapRepo<&mut crate::store::ProjectStore> {
             "INSERT OR IGNORE INTO main.site_map_entries(id,owner,revision,row,detail) VALUES(?1,?2,1,?3,?4)",
         )?;
         let mut added = 0usize;
-        let mut added_owners: Vec<String> = Vec::new();
+        let mut added_owners: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (owner, mut row, mut detail) in filtered {
             if cancel.is_cancelled() || count >= MAX_SITE_MAP_NODES {
                 break;
@@ -306,7 +306,7 @@ impl crate::store::SiteMapRepo<&mut crate::store::ProjectStore> {
             if owner.is_empty()
                 || owner.len() > 4096
                 || owners_arc.contains(owner.as_str())
-                || added_owners.iter().any(|existing| existing == &owner)
+                || added_owners.contains(owner.as_str())
             {
                 continue;
             }
@@ -347,7 +347,7 @@ impl crate::store::SiteMapRepo<&mut crate::store::ProjectStore> {
             if inserted > 0 {
                 count += 1;
                 total_detail_bytes += encoded.len();
-                added_owners.push(owner);
+                added_owners.insert(owner);
                 added += 1;
             }
         }

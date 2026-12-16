@@ -207,7 +207,8 @@ impl NativePanel {
             );
         }
         let snapshot = self.snapshot.clone();
-        let selected = table.selected.clone();
+        let selected: std::collections::HashSet<String> =
+            table.selected.iter().cloned().collect();
         let weak = cx.weak_entity();
         let rows = uniform_list(
             ("plugin-table-rows", id),

@@ -342,12 +342,12 @@ impl Workbench {
         }
         let max_entries = self.extra_tools.logger_max_entries.max(1);
         let existing_len = self.extra_tools.logger_entries.len();
-        let mut id_to_idx: HashMap<FlowId, usize> =
-            HashMap::with_capacity(existing_len + rows.len().min(max_entries));
+        let mut existing_by_id: HashMap<FlowId, usize> = HashMap::with_capacity(existing_len);
         for (idx, item) in self.extra_tools.logger_entries.iter().enumerate() {
-            id_to_idx.insert(item.id, idx);
+            existing_by_id.insert(item.id, idx);
         }
-        let mut added = false;
+        let mut new_refs: Vec<&mio_core::FlowSummary> = Vec::new();
+        let mut new_by_id: HashMap<FlowId, usize> = HashMap::new();
         for row in rows {
             let Some(summary) = row.live() else {
                 continue;
@@ -359,25 +359,50 @@ impl Workbench {
             ) {
                 continue;
             }
-            if let Some(&idx) = id_to_idx.get(&summary.id) {
+            if let Some(&idx) = existing_by_id.get(&summary.id) {
                 let existing = &mut self.extra_tools.logger_entries[idx];
                 if summary.revision >= existing.revision {
                     *existing = summary.clone();
                 }
                 continue;
             }
-            let idx = self.extra_tools.logger_entries.len();
-            id_to_idx.insert(summary.id, idx);
-            self.extra_tools.logger_entries.push(summary.clone());
-            added = true;
+            if let Some(&pos) = new_by_id.get(&summary.id) {
+                if summary.revision >= new_refs[pos].revision {
+                    new_refs[pos] = summary;
+                }
+            } else {
+                let pos = new_refs.len();
+                new_by_id.insert(summary.id, pos);
+                new_refs.push(summary);
+            }
         }
-        if self.extra_tools.logger_entries.len() > max_entries {
-            let excess = self.extra_tools.logger_entries.len() - max_entries;
-            for removed in self.extra_tools.logger_entries.drain(0..excess) {
+        let added = !new_refs.is_empty();
+        let total = existing_len + new_refs.len();
+        let excess = total.saturating_sub(max_entries);
+        let drain_existing = excess.min(existing_len);
+        if drain_existing > 0 {
+            for removed in self.extra_tools.logger_entries.drain(0..drain_existing) {
                 self.extra_tools
                     .logger_filters
                     .param_counts
                     .remove(&removed.id);
+            }
+        }
+        let skip_new = excess.saturating_sub(drain_existing);
+        if skip_new > 0 {
+            for skipped in &new_refs[..skip_new] {
+                self.extra_tools
+                    .logger_filters
+                    .param_counts
+                    .remove(&skipped.id);
+            }
+        }
+        if skip_new < new_refs.len() {
+            self.extra_tools
+                .logger_entries
+                .reserve(new_refs.len() - skip_new);
+            for summary in &new_refs[skip_new..] {
+                self.extra_tools.logger_entries.push((*summary).clone());
             }
         }
         if added && self.extra_tools.logger_filters.continuous_scroll {

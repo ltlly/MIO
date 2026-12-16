@@ -1247,14 +1247,24 @@ pub(super) fn search_page(
             });
         }
     }
+    let mut selected_slots: HashMap<HistoryEntryId, usize> =
+        HashMap::with_capacity(selected_rows.len());
+    let mut selected_rows: Vec<Option<HistoryRow>> = selected_rows
+        .into_iter()
+        .enumerate()
+        .map(|(slot, row)| {
+            selected_slots.entry(row.id()).or_insert(slot);
+            Some(row)
+        })
+        .collect();
     let mut page = Vec::with_capacity(page_candidates.len());
     for candidate in page_candidates {
         debug_assert!((query.offset..page_end).contains(&candidate.rank));
-        let selected_index = selected_rows
-            .iter()
-            .position(|selected| selected.id() == candidate.entry_id);
-        let (value, next_bytes) = if let Some(index) = selected_index {
-            (selected_rows.remove(index), 0)
+        let selected_taken = selected_slots
+            .remove(&candidate.entry_id)
+            .and_then(|slot| selected_rows[slot].take());
+        let (value, next_bytes) = if let Some(selected_row) = selected_taken {
+            (selected_row, 0)
         } else {
             (candidate.row, candidate.row_bytes)
         };
@@ -1287,12 +1297,15 @@ pub(super) fn search_page(
     );
     let mut selected_ranks: Vec<_> = selected_ranks_by_id.into_iter().collect();
     selected_ranks.sort_by_key(|(_, rank)| *rank);
+    let matched_selected_ids: HashSet<HistoryEntryId> =
+        selected_ranks.iter().map(|(id, _)| *id).collect();
     let mut selected_matches: Vec<_> = selected_ranks.iter().map(|(id, _)| (*id, true)).collect();
     for id in &query.selected_ids {
-        if !selected_ranks.iter().any(|(matched, _)| matched == id) {
+        if !matched_selected_ids.contains(id) {
             selected_matches.push((*id, false));
         }
     }
+    let selected_rows: Vec<HistoryRow> = selected_rows.into_iter().flatten().collect();
     Ok(HttpHistoryResult {
         total,
         rows: page,

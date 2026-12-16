@@ -5002,6 +5002,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         self.last_input_edits.clear();
         self.mode.adjust_auto_closed_pair(&range, new_text.len());
         self.text.replace(range.clone(), new_text);
+        self.search_session.matcher.invalidate_revision();
 
         if self.is_single_line() {
             let pending_text = self.text.to_string();

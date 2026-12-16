@@ -92,6 +92,7 @@ pub(in crate::store) fn create_flows_secondary_indexes(connection: &Connection) 
         CREATE INDEX IF NOT EXISTS flows_source_started ON flows(source, started DESC, id);
         CREATE INDEX IF NOT EXISTS flows_source_status ON flows(source, status);
         CREATE INDEX IF NOT EXISTS flows_source_capture ON flows(source, capture_number);
+        CREATE INDEX IF NOT EXISTS flows_capture_number ON flows(capture_number);
     ")?;
     Ok(())
 }

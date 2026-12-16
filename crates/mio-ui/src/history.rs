@@ -289,17 +289,33 @@ impl HistoryDelegate {
     }
 
     pub(crate) fn selection_rows(&self) -> Vec<&HistoryRow> {
-        let mut seen = HashSet::new();
+        if self.selected_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut by_id: HashMap<HistoryEntryId, &HistoryRow> =
+            HashMap::with_capacity(self.selected_ids.len());
+        for row in &self.rows {
+            let id = row.id();
+            if self.selected_ids.contains(&id) {
+                by_id.entry(id).or_insert(row);
+            }
+        }
+        let mut seen = HashSet::with_capacity(self.selected_ids.len());
         self.selected_order
             .iter()
             .copied()
             .chain(self.rows.iter().map(HistoryRow::id))
             .filter(|id| self.selected_ids.contains(id) && seen.insert(*id))
-            .filter_map(|id| self.row_by_id(id))
+            .filter_map(|id| {
+                by_id
+                    .get(&id)
+                    .copied()
+                    .or_else(|| self.selected_rows.get(&id))
+            })
             .collect()
     }
 
-    fn highlight_targets(&self, row: usize) -> Vec<HistoryEntryId> {
+    pub(crate) fn highlight_targets(&self, row: usize) -> Vec<HistoryEntryId> {
         let Some(clicked) = self.rows.get(row).map(HistoryRow::id) else {
             return Vec::new();
         };

@@ -101,6 +101,69 @@ impl<S: std::ops::Deref<Target = ProjectStore>> crate::store::ExtArchiveRepo<S> 
         })
     }
 
+    /// Streams all canonical WebSocket rows for `source_id` in a single CTE evaluation
+    /// instead of repeated OFFSET pagination, releasing the transaction before invoking
+    /// `visit` so callers may safely issue nested fragment reads.
+    pub(crate) fn visit_websocket_rows(
+        &self,
+        source_id: Uuid,
+        cancel: &tokio_util::sync::CancellationToken,
+        mut visit: impl FnMut(ExtWebSocketRow) -> Result<()>,
+    ) -> Result<()> {
+        const BATCH_SIZE: usize = 512;
+        if let Some(direct) = self.read_direct_source()?
+            && direct.id == source_id
+        {
+            return Ok(());
+        }
+        let item_ids: Vec<Uuid> = {
+            let transaction = self.0.connection.unchecked_transaction()?;
+            ensure!(
+                source_state(&transaction, source_id)?.complete,
+                "External 源文件导入尚未完成"
+            );
+            let mut query = transaction.prepare(&format!(
+                "{CANONICAL_WEBSOCKET_SQL}
+                SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))=36 THEN id END
+                FROM canonical ORDER BY item_index ASC,collection,id"
+            ))?;
+            let mut cursor = query.query([source_id.to_string()])?;
+            let mut ids = Vec::new();
+            while let Some(row) = cursor.next()? {
+                ensure!(!cancel.is_cancelled(), "WebSocket 查询已取消");
+                let raw_id: Option<String> = row.get(0)?;
+                ids.push(Uuid::parse_str(
+                    &raw_id.context("外部归档 WebSocket 条目 ID 损坏")?,
+                )?);
+            }
+            drop(cursor);
+            drop(query);
+            transaction.commit()?;
+            ids
+        };
+        for chunk in item_ids.chunks(BATCH_SIZE) {
+            ensure!(!cancel.is_cancelled(), "WebSocket 查询已取消");
+            let batch: Vec<ExtWebSocketRow> = {
+                let transaction = self.0.connection.unchecked_transaction()?;
+                ensure!(
+                    source_state(&transaction, source_id)?.complete,
+                    "External 源文件导入尚未完成"
+                );
+                let mut rows = Vec::with_capacity(chunk.len());
+                for &item_id in chunk {
+                    ensure!(!cancel.is_cancelled(), "WebSocket 查询已取消");
+                    rows.push(build_websocket_row(&transaction, source_id, item_id)?);
+                }
+                transaction.commit()?;
+                rows
+            };
+            for entry in batch {
+                visit(entry)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn websocket_fragment(
         &self,
         source_id: Uuid,

@@ -136,10 +136,10 @@ pub fn evaluate_grep_matches(
 ) -> Vec<String> {
     let raw = &response_bytes[..response_bytes.len().min(MAX_REQUEST_BYTES)];
     let text_utf8 = std::str::from_utf8(raw).ok();
-    let has_literal = expressions
+    let has_non_ascii_literal = expressions
         .iter()
-        .any(|expr| !expr.is_empty() && !expr.starts_with("re:"));
-    let lower_utf8 = (!case_sensitive && has_literal)
+        .any(|expr| !expr.is_empty() && !expr.starts_with("re:") && !expr.is_ascii());
+    let lower_utf8 = (!case_sensitive && has_non_ascii_literal)
         .then(|| text_utf8.map(str::to_lowercase))
         .flatten();
     let lower_lossy = (text_utf8.is_none()
@@ -200,17 +200,61 @@ fn find_subslice(haystack: &[u8], needle: &[u8], case_sensitive: bool) -> Option
     if needle.is_empty() {
         return Some(0);
     }
-    if needle.len() > haystack.len() {
+    let nlen = needle.len();
+    if nlen > haystack.len() {
         return None;
     }
     if case_sensitive {
-        haystack
-            .windows(needle.len())
-            .position(|window| window == needle)
+        if nlen == 1 {
+            let b0 = needle[0];
+            return haystack.iter().position(|&b| b == b0);
+        }
+        // Two-way linear-time search via str::find when both slices are valid UTF-8,
+        // avoiding O(H * M) worst-case on repetitive prefixes.
+        if let (Ok(h_str), Ok(n_str)) =
+            (std::str::from_utf8(haystack), std::str::from_utf8(needle))
+        {
+            return h_str.find(n_str);
+        }
+        let first = needle[0];
+        let last = needle[nlen - 1];
+        let last_start = haystack.len() - nlen;
+        let mut i = 0;
+        while i <= last_start {
+            let Some(off) = haystack[i..=last_start].iter().position(|&b| b == first) else {
+                return None;
+            };
+            let pos = i + off;
+            if haystack[pos + nlen - 1] == last
+                && haystack[pos + 1..pos + nlen - 1] == needle[1..nlen - 1]
+            {
+                return Some(pos);
+            }
+            i = pos + 1;
+        }
+        None
     } else {
-        haystack
-            .windows(needle.len())
-            .position(|window| window.eq_ignore_ascii_case(needle))
+        let first_lo = needle[0].to_ascii_lowercase();
+        let first_hi = needle[0].to_ascii_uppercase();
+        let last_lo = needle[nlen - 1].to_ascii_lowercase();
+        let last_start = haystack.len() - nlen;
+        let mut i = 0;
+        while i <= last_start {
+            let Some(off) = haystack[i..=last_start]
+                .iter()
+                .position(|&b| b == first_lo || b == first_hi)
+            else {
+                return None;
+            };
+            let pos = i + off;
+            if haystack[pos + nlen - 1].to_ascii_lowercase() == last_lo
+                && haystack[pos + 1..pos + nlen - 1].eq_ignore_ascii_case(&needle[1..nlen - 1])
+            {
+                return Some(pos);
+            }
+            i = pos + 1;
+        }
+        None
     }
 }
 

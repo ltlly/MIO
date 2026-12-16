@@ -28,6 +28,9 @@ pub(crate) fn merge_audit_findings(
     existing: &mut Vec<AuditFinding>,
     incoming: Vec<AuditFinding>,
 ) -> Vec<AuditFinding> {
+    if incoming.is_empty() || existing.len() >= MAX_AUDIT_FINDINGS {
+        return Vec::new();
+    }
     let mut seen: HashSet<FindingKey> = existing.iter().map(finding_key).collect();
     let mut added = Vec::new();
     for finding in incoming {

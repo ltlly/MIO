@@ -907,7 +907,7 @@ fn query_connection_cached(
             }
             (matches, ranks)
         };
-        let mut selected_rows = Vec::with_capacity(selected_ranks.len());
+        let mut selected_rows: Vec<Option<HistoryRow>> = Vec::with_capacity(selected_ranks.len());
         {
             let mut statement = transaction.prepare(&format!(
                 "{sql} SELECT kind,id,summary,method,url,status,number FROM filtered
@@ -941,11 +941,21 @@ fn query_connection_cached(
                     )?;
                     row_metadata.push((entry_id, meta));
                 }
-                selected_rows.push(value);
+                selected_rows.push(Some(value));
             }
         }
         (selected_matches, selected_ranks, selected_rows)
     };
+    let mut selected_slots: HashMap<(u8, Uuid), usize> = HashMap::with_capacity(selected_rows.len());
+    for (slot, row_opt) in selected_rows.iter().enumerate() {
+        if let Some(row) = row_opt {
+            let key = match row.id() {
+                HistoryEntryId::Live(id) => (1u8, id),
+                HistoryEntryId::External { item_id, .. } => (0u8, item_id),
+            };
+            selected_slots.entry(key).or_insert(slot);
+        }
+    }
     let mut page_values = values;
     page_values.push((query.limit as i64).into());
     page_values.push((query.offset as i64).into());
@@ -966,21 +976,15 @@ fn query_connection_cached(
         } else {
             None
         };
-        let selected_index = selected_rows
-            .iter()
-            .position(|selected| match selected.id() {
-                HistoryEntryId::Live(selected) => kind == 1 && selected == id,
-                HistoryEntryId::External { item_id, .. } => kind == 0 && item_id == id,
-            });
-        let value = if let Some(index) = selected_index {
-            selected_rows.remove(index)
+        let selected_taken = selected_slots
+            .remove(&(kind, id))
+            .and_then(|slot| selected_rows[slot].take());
+        let (value, next_bytes) = if let Some(selected_row) = selected_taken {
+            (selected_row, 0)
         } else {
-            read_history_row(&transaction, source, row)?
-        };
-        let next_bytes = if selected_index.is_some() {
-            0
-        } else {
-            summary_bytes(&value)?
+            let value = read_history_row(&transaction, source, row)?;
+            let row_bytes = summary_bytes(&value)?;
+            (value, row_bytes)
         };
         if bytes + next_bytes > MAX_HTTP_HISTORY_SUMMARY_BYTES {
             break;
@@ -1011,6 +1015,7 @@ fn query_connection_cached(
     drop(rows);
     drop(statement);
     transaction.commit()?;
+    let selected_rows: Vec<HistoryRow> = selected_rows.into_iter().flatten().collect();
     Ok((
         HttpHistoryResult {
             total,

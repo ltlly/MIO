@@ -231,6 +231,30 @@ impl Workbench {
         }
 
         let findings = &self.audit_dashboard.snapshot.findings;
+        let mut count_by_flow: HashMap<FlowId, usize> = HashMap::new();
+        let mut count_by_url: HashMap<&str, usize> = HashMap::new();
+        let mut count_by_flow_and_url: HashMap<(FlowId, &str), usize> = HashMap::new();
+        for f in findings {
+            if !f.url.is_empty() {
+                *count_by_url.entry(f.url.as_str()).or_insert(0) += 1;
+            }
+            if let Some(fid) = f.flow_id {
+                *count_by_flow.entry(fid).or_insert(0) += 1;
+                if !f.url.is_empty() {
+                    *count_by_flow_and_url.entry((fid, f.url.as_str())).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut empty_url_findings = 0usize;
+        let mut empty_url_by_flow: HashMap<FlowId, usize> = HashMap::new();
+        for f in findings {
+            if f.url.is_empty() {
+                empty_url_findings += 1;
+                if let Some(fid) = f.flow_id {
+                    *empty_url_by_flow.entry(fid).or_insert(0) += 1;
+                }
+            }
+        }
         self.history
             .read(cx)
             .delegate()
@@ -247,10 +271,22 @@ impl Workbench {
                     if scope_only_live && !self.workspace.scope.is_url_in_scope(&flow.url) {
                         return None;
                     }
-                    let issue_cnt = findings
-                        .iter()
-                        .filter(|f| f.flow_id == Some(flow.id) || f.url == flow.url)
-                        .count();
+                    let by_flow = count_by_flow.get(&flow.id).copied().unwrap_or(0);
+                    let (by_url, both) = if flow.url.is_empty() {
+                        (
+                            empty_url_findings,
+                            empty_url_by_flow.get(&flow.id).copied().unwrap_or(0),
+                        )
+                    } else {
+                        (
+                            count_by_url.get(flow.url.as_str()).copied().unwrap_or(0),
+                            count_by_flow_and_url
+                                .get(&(flow.id, flow.url.as_str()))
+                                .copied()
+                                .unwrap_or(0),
+                        )
+                    };
+                    let issue_cnt = by_flow + by_url - both;
                     Some(AuditItemRow {
                         scan_task_id: None,
                         entry_id: Some(HistoryEntryId::Live(flow.id)),
@@ -289,10 +325,11 @@ impl Workbench {
                     if scope_only_live && !self.workspace.scope.is_url_in_scope(&full_url) {
                         return None;
                     }
-                    let issue_cnt = findings
-                        .iter()
-                        .filter(|f| !full_url.is_empty() && f.url == full_url)
-                        .count();
+                    let issue_cnt = if full_url.is_empty() {
+                        0
+                    } else {
+                        count_by_url.get(full_url.as_str()).copied().unwrap_or(0)
+                    };
                     Some(AuditItemRow {
                         scan_task_id: None,
                         entry_id: Some(HistoryEntryId::External {

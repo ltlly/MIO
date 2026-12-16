@@ -107,6 +107,19 @@ pub(super) fn response_length(
     )))
 }
 
+fn apply_permutation_in_place<T>(slice: &mut [T], src_for_pos: &mut [usize]) {
+    for i in 0..slice.len() {
+        let mut cur = i;
+        while src_for_pos[cur] != i {
+            let next = src_for_pos[cur];
+            slice.swap(cur, next);
+            src_for_pos[cur] = cur;
+            cur = next;
+        }
+        src_for_pos[cur] = cur;
+    }
+}
+
 pub(in crate::store::intruder) fn sort_filtered_rows(
     rows: &mut [MatchedResult],
     sort: crate::IntruderResultSort,
@@ -198,9 +211,17 @@ pub(in crate::store::intruder) fn sort_filtered_rows(
         }
         IntruderResultSortColumn::GrepMatch(idx) => {
             let target = grep_config.match_expressions.get(idx).map(String::as_str);
+            let mut keyed: Vec<(bool, u64, usize)> = Vec::with_capacity(rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    check()?;
+                }
+                let hit = target.is_some_and(|expr| row.grep_matches.iter().any(|m| m == expr));
+                keyed.push((hit, row.number, i));
+            }
             let mut comparisons = 0usize;
             let mut aborted = None;
-            rows.sort_by(|left, right| {
+            keyed.sort_by(|left, right| {
                 if aborted.is_some() {
                     return std::cmp::Ordering::Equal;
                 }
@@ -211,30 +232,38 @@ pub(in crate::store::intruder) fn sort_filtered_rows(
                     aborted = Some(error);
                     return std::cmp::Ordering::Equal;
                 }
-                let left_hit =
-                    target.is_some_and(|expr| left.grep_matches.iter().any(|m| m == expr));
-                let right_hit =
-                    target.is_some_and(|expr| right.grep_matches.iter().any(|m| m == expr));
-                let ordering = left_hit.cmp(&right_hit);
+                let ordering = left.0.cmp(&right.0);
                 let ordering = if sort.ascending {
                     ordering
                 } else {
                     ordering.reverse()
                 };
-                ordering.then_with(|| left.number.cmp(&right.number))
+                ordering.then_with(|| left.1.cmp(&right.1))
             });
             if let Some(error) = aborted {
                 return Err(error);
             }
+            let mut order: Vec<usize> = keyed.into_iter().map(|(_, _, idx)| idx).collect();
+            apply_permutation_in_place(rows, &mut order);
         }
         IntruderResultSortColumn::GrepExtract(idx) => {
             let key_label = grep_config
                 .extract_rules
                 .get(idx)
                 .map(crate::IntruderGrepExtractRule::key_label);
+            let mut keyed: Vec<(Option<usize>, u64, usize)> = Vec::with_capacity(rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    check()?;
+                }
+                let extract_pos = key_label
+                    .as_deref()
+                    .and_then(|key| row.grep_extracts.iter().position(|(k, _)| k == key));
+                keyed.push((extract_pos, row.number, i));
+            }
             let mut comparisons = 0usize;
             let mut aborted = None;
-            rows.sort_by(|left, right| {
+            keyed.sort_by(|left, right| {
                 if aborted.is_some() {
                     return std::cmp::Ordering::Equal;
                 }
@@ -245,30 +274,25 @@ pub(in crate::store::intruder) fn sort_filtered_rows(
                     aborted = Some(error);
                     return std::cmp::Ordering::Equal;
                 }
-                let left_val = key_label.as_deref().and_then(|key| {
-                    left.grep_extracts
-                        .iter()
-                        .find(|(k, _)| k == key)
-                        .map(|(_, v)| v.as_str())
-                });
-                let right_val = key_label.as_deref().and_then(|key| {
-                    right
-                        .grep_extracts
-                        .iter()
-                        .find(|(k, _)| k == key)
-                        .map(|(_, v)| v.as_str())
-                });
+                let left_val = left
+                    .0
+                    .map(|p| rows[left.2].grep_extracts[p].1.as_str());
+                let right_val = right
+                    .0
+                    .map(|p| rows[right.2].grep_extracts[p].1.as_str());
                 let ordering = left_val.cmp(&right_val);
                 let ordering = if sort.ascending {
                     ordering
                 } else {
                     ordering.reverse()
                 };
-                ordering.then_with(|| left.number.cmp(&right.number))
+                ordering.then_with(|| left.1.cmp(&right.1))
             });
             if let Some(error) = aborted {
                 return Err(error);
             }
+            let mut order: Vec<usize> = keyed.into_iter().map(|(_, _, idx)| idx).collect();
+            apply_permutation_in_place(rows, &mut order);
         }
         IntruderResultSortColumn::GrepPayload(idx) => {
             let mut comparisons = 0usize;

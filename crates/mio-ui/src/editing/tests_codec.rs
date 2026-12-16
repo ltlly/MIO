@@ -460,3 +460,19 @@ fn cjk_charsets_and_hex_byte_range_mapping_roundtrip_accurately() {
     assert_eq!(hex_text_range_to_byte_range(0..2, 16), Some(0..1));
     assert_eq!(hex_text_range_to_byte_range(6..14, 16), Some(2..5));
 }
+
+#[test]
+fn html_decode_stays_linear_on_many_unmatched_ampersands() {
+    let mut input = "&".repeat(100_000);
+    input.push_str("&lt;ok&gt;&amp;&#x41;&#66;;");
+    let start = std::time::Instant::now();
+    let decoded = super::convert_bytes(ConvertKind::HtmlDecode, input.as_bytes(), &input).unwrap();
+    let text = String::from_utf8(decoded).unwrap();
+    assert!(text.ends_with("<ok>&AB;"));
+    assert_eq!(text.len(), 100_000 + "<ok>&AB;".len());
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "html_decode took too long: {:?}",
+        start.elapsed()
+    );
+}

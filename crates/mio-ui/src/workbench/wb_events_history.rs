@@ -254,12 +254,15 @@ impl Workbench {
                         if offset == 0 {
                             let plain_filter =
                                 self.extra_tools.logger_query_filter.trim().to_lowercase();
+                            let mut id_to_idx: HashMap<FlowId, usize> =
+                                HashMap::with_capacity(rows.len());
+                            for (idx, row) in rows.iter().enumerate() {
+                                id_to_idx.entry(row.id).or_insert(idx);
+                            }
                             for live in std::mem::take(&mut self.extra_tools.logger_entries) {
-                                if let Some(existing) =
-                                    rows.iter_mut().find(|row| row.id == live.id)
-                                {
-                                    if live.revision > existing.revision {
-                                        *existing = live;
+                                if let Some(&idx) = id_to_idx.get(&live.id) {
+                                    if live.revision > rows[idx].revision {
+                                        rows[idx] = live;
                                     }
                                 } else if self.extra_tools.logger_source_filter.as_ref().is_none_or(
                                     |src| match (src, &live.source) {
@@ -276,19 +279,26 @@ impl Workbench {
                                         .status
                                         .is_some_and(|code| code.to_string().contains(&plain_filter)))
                                 {
+                                    let idx = rows.len();
+                                    id_to_idx.insert(live.id, idx);
                                     rows.push(live);
                                 }
                             }
                         } else {
                             let mut merged = std::mem::take(&mut self.extra_tools.logger_entries);
+                            let mut id_to_idx: HashMap<FlowId, usize> =
+                                HashMap::with_capacity(merged.len() + rows.len());
+                            for (idx, item) in merged.iter().enumerate() {
+                                id_to_idx.entry(item.id).or_insert(idx);
+                            }
                             for row in rows {
-                                if let Some(existing) =
-                                    merged.iter_mut().find(|item| item.id == row.id)
-                                {
-                                    if row.revision > existing.revision {
-                                        *existing = row;
+                                if let Some(&idx) = id_to_idx.get(&row.id) {
+                                    if row.revision > merged[idx].revision {
+                                        merged[idx] = row;
                                     }
                                 } else {
+                                    let idx = merged.len();
+                                    id_to_idx.insert(row.id, idx);
                                     merged.push(row);
                                 }
                             }
@@ -297,7 +307,7 @@ impl Workbench {
                         rows.sort_by(|a, b| {
                             a.started_unix_ms
                                 .cmp(&b.started_unix_ms)
-                                .then_with(|| a.id.as_hyphenated().cmp(b.id.as_hyphenated()))
+                                .then_with(|| a.id.as_bytes().cmp(b.id.as_bytes()))
                         });
                         let max_entries = self.extra_tools.logger_max_entries.max(1);
                         if rows.len() > max_entries {

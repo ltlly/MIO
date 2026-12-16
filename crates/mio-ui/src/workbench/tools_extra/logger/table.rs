@@ -84,8 +84,15 @@ impl LoggerUiTableState {
             self.anchor_id = None;
             self.explicit_empty = None;
         } else {
-            self.selected_set
-                .retain(|id| entries.iter().any(|e| e.id == *id));
+            if !self.selected_set.is_empty() {
+                if self.selected_set.len() <= 2 {
+                    self.selected_set
+                        .retain(|id| entries.iter().any(|e| e.id == *id));
+                } else {
+                    let valid_ids: HashSet<FlowId> = entries.iter().map(|e| e.id).collect();
+                    self.selected_set.retain(|id| valid_ids.contains(id));
+                }
+            }
             if let Some(sel) = primary_selected
                 && self.selected_set.is_empty()
                 && self.explicit_empty != Some(sel)

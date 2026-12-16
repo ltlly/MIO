@@ -253,7 +253,43 @@ impl Workbench {
             && !loading
             && self.websocket.table.read(cx).delegate().error.is_none()
         {
-            self.query_websocket_history(self.websocket.filter, offset, window, cx);
+            const AUTO_REFRESH_MIN_INTERVAL: std::time::Duration =
+                std::time::Duration::from_millis(150);
+            if cfg!(test) {
+                self.query_websocket_history(self.websocket.filter, offset, window, cx);
+                return;
+            }
+            let remaining = self
+                .websocket
+                .last_auto_query
+                .and_then(|last| AUTO_REFRESH_MIN_INTERVAL.checked_sub(last.elapsed()));
+            let Some(delay) = remaining else {
+                self.websocket.auto_refresh_task = None;
+                self.query_websocket_history(self.websocket.filter, offset, window, cx);
+                return;
+            };
+            if self.websocket.auto_refresh_task.is_some() {
+                return;
+            }
+            let timer = cx.background_executor().timer(delay);
+            let owner = self.owner_window;
+            self.websocket.auto_refresh_task = Some(cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = owner.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| {
+                        view.websocket.auto_refresh_task = None;
+                        if view.shutdown_requested
+                            || view.runtime_result.is_some()
+                            || view.project.is_none()
+                            || !view.backend_available()
+                            || view.transition.is_some()
+                        {
+                            return;
+                        }
+                        view.refresh_websocket_history(window, cx);
+                    });
+                });
+            }));
         }
     }
 
@@ -289,6 +325,8 @@ impl Workbench {
         let project = self.project?;
         let revision = self.websocket.query_revision + 1;
         self.websocket.dirty = false;
+        self.websocket.auto_refresh_task = None;
+        self.websocket.last_auto_query = Some(std::time::Instant::now());
         self.websocket.query_revision = revision;
         self.websocket.query_offset = offset;
         self.websocket.query_filter = filter.clone();
@@ -460,21 +498,35 @@ impl Workbench {
                         WebSocketHistoryFilter::default()
                     } =>
             {
-                for row in &mut rows {
-                    if let Some(previous) = self
-                        .websocket
-                        .table
-                        .read(cx)
-                        .delegate()
+                let prev_notes: HashMap<Uuid, (u64, String)> = {
+                    let delegate = self.websocket.table.read(cx).delegate();
+                    let mut map: HashMap<Uuid, (u64, String)> =
+                        HashMap::with_capacity(delegate.rows.len() + 1);
+                    for prev in delegate
                         .rows
                         .iter()
                         .chain(self.websocket.selected_summary.iter())
-                        .find(|previous| {
-                            previous.id == row.id && previous.notes_revision > row.notes_revision
-                        })
                     {
-                        row.notes_revision = previous.notes_revision;
-                        row.notes_preview = previous.notes_preview.clone();
+                        if prev.notes_revision > 0 {
+                            map.entry(prev.id)
+                                .and_modify(|existing| {
+                                    if prev.notes_revision > existing.0 {
+                                        *existing = (prev.notes_revision, prev.notes_preview.clone());
+                                    }
+                                })
+                                .or_insert_with(|| (prev.notes_revision, prev.notes_preview.clone()));
+                        }
+                    }
+                    map
+                };
+                if !prev_notes.is_empty() {
+                    for row in &mut rows {
+                        if let Some((prev_rev, prev_preview)) = prev_notes.get(&row.id)
+                            && *prev_rev > row.notes_revision
+                        {
+                            row.notes_revision = *prev_rev;
+                            row.notes_preview = prev_preview.clone();
+                        }
                     }
                 }
                 self.has_traffic |= total > 0;
@@ -729,7 +781,7 @@ impl Workbench {
                 self.on_websocket_notes_event(event, window, cx);
                 if let Some((changed_id, note_text)) = synced_note {
                     let st = &self.websocket.multi_selection;
-                    let other_ids: Vec<Uuid> = if st.selected_ids.len() > 1
+                    let other_ids: HashSet<Uuid> = if st.selected_ids.len() > 1
                         && st.selected_ids.contains(&changed_id)
                     {
                         st.selected_ids
@@ -738,7 +790,7 @@ impl Workbench {
                             .filter(|id| *id != changed_id)
                             .collect()
                     } else {
-                        Vec::new()
+                        HashSet::new()
                     };
                     if !other_ids.is_empty() {
                         let need_sync: Vec<Uuid> = self
@@ -1050,6 +1102,8 @@ impl Workbench {
             .iter()
             .map(|r| (r.id, r.notes_revision))
             .collect();
+        let preview: String = text.chars().take(256).collect();
+        let mut updated_revs: HashMap<Uuid, u64> = HashMap::with_capacity(ids.len());
         for &id in ids {
             let expected_notes_revision = self
                 .websocket
@@ -1070,14 +1124,29 @@ impl Workbench {
                 },
                 cx,
             );
-            self.update_websocket_notes_summary(
-                id,
-                &mio_core::WebSocketNotes {
-                    revision: expected_notes_revision.saturating_add(1),
-                    text: text.clone(),
-                },
-                cx,
-            );
+            let next_rev = expected_notes_revision.saturating_add(1);
+            updated_revs
+                .entry(id)
+                .and_modify(|rev| *rev = (*rev).max(next_rev))
+                .or_insert(next_rev);
+        }
+        self.websocket.table.update(cx, |table, cx| {
+            for row in &mut table.delegate_mut().rows {
+                if let Some(&rev) = updated_revs.get(&row.id)
+                    && row.notes_revision <= rev
+                {
+                    row.notes_revision = rev;
+                    row.notes_preview = preview.clone();
+                }
+            }
+            table.refresh(cx);
+        });
+        if let Some(summary) = self.websocket.selected_summary.as_mut()
+            && let Some(&rev) = updated_revs.get(&summary.id)
+            && summary.notes_revision <= rev
+        {
+            summary.notes_revision = rev;
+            summary.notes_preview = preview;
         }
         self.error = None;
         self.status = if text.is_empty() {

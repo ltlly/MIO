@@ -286,20 +286,30 @@ fn decode_html_entity(entity: &str) -> Option<char> {
 }
 
 fn html_decode(input: &str) -> String {
+    // Bounded entity scan guarantees O(N) time even on inputs with many unmatched `&`.
+    const MAX_ENTITY_BYTES: usize = 32;
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
-            let candidate = &after_amp[..semi];
-            if !candidate.contains('&')
-                && let Some(decoded) = decode_html_entity(candidate)
-            {
-                out.push(decoded);
-                rest = &after_amp[semi + 1..];
-                continue;
+        let limit = after_amp.len().min(MAX_ENTITY_BYTES);
+        let mut semi = None;
+        for (idx, &b) in after_amp.as_bytes()[..limit].iter().enumerate() {
+            if b == b';' {
+                semi = Some(idx);
+                break;
             }
+            if b == b'&' {
+                break;
+            }
+        }
+        if let Some(semi) = semi
+            && let Some(decoded) = decode_html_entity(&after_amp[..semi])
+        {
+            out.push(decoded);
+            rest = &after_amp[semi + 1..];
+            continue;
         }
         out.push('&');
         rest = after_amp;
@@ -777,25 +787,37 @@ pub(crate) fn parse_rendered_http_response(raw: &[u8]) -> RenderedHttpResponse {
             .clone()
             .unwrap_or_else(|| String::from_utf8_lossy(body_slice).into_owned());
         extract_html_render_summary(&html_text)
-    } else if mime_essence == "application/json"
-        || mime_essence.ends_with("+json")
-        || serde_json::from_slice::<serde_json::Value>(body_slice).is_ok()
-    {
-        if let Some(ref text) = decoded_body_text {
-            let pretty = serde_json::from_str::<serde_json::Value>(text.trim())
-                .ok()
-                .and_then(|val| serde_json::to_string_pretty(&val).ok())
-                .unwrap_or_else(|| text.trim().to_owned());
-            RenderedBodySummary::Json {
-                pretty,
-                byte_len: body_slice.len(),
+    } else if let Some(json_summary) = {
+        let is_json_mime = mime_essence == "application/json" || mime_essence.ends_with("+json");
+        let parsed_val = if is_json_mime {
+            decoded_body_text
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text.trim()).ok())
+        } else if decoded_body_text.is_some() {
+            serde_json::from_slice::<serde_json::Value>(body_slice).ok()
+        } else {
+            None
+        };
+        if is_json_mime || parsed_val.is_some() {
+            if let Some(text) = &decoded_body_text {
+                let pretty = parsed_val
+                    .and_then(|val| serde_json::to_string_pretty(&val).ok())
+                    .unwrap_or_else(|| text.trim().to_owned());
+                Some(RenderedBodySummary::Json {
+                    pretty,
+                    byte_len: body_slice.len(),
+                })
+            } else {
+                Some(RenderedBodySummary::Binary {
+                    byte_len: body_slice.len(),
+                    hex_preview: hex_encode(&body_slice[..body_slice.len().min(256)]),
+                })
             }
         } else {
-            RenderedBodySummary::Binary {
-                byte_len: body_slice.len(),
-                hex_preview: hex_encode(&body_slice[..body_slice.len().min(256)]),
-            }
+            None
         }
+    } {
+        json_summary
     } else if (mime_essence == "application/xml"
         || mime_essence == "text/xml"
         || (mime_essence.ends_with("+xml")

@@ -101,24 +101,36 @@ impl Workbench {
     }
 
     pub(in crate::workbench) fn merge_audit_findings(&mut self, incoming: Vec<AuditFinding>) {
+        if incoming.is_empty() {
+            return;
+        }
+        let existing = &mut self.audit_dashboard.snapshot.findings;
+        let mut existing_idx: HashMap<Uuid, usize> = HashMap::with_capacity(existing.len());
+        for (idx, f) in existing.iter().enumerate() {
+            existing_idx.entry(f.id).or_insert(idx);
+        }
+        let mut prepended: Vec<AuditFinding> = Vec::new();
+        let mut prepended_idx: HashMap<Uuid, usize> = HashMap::new();
         for finding in incoming {
-            if let Some(existing) = self
-                .audit_dashboard
-                .snapshot
-                .findings
-                .iter_mut()
-                .find(|f| f.id == finding.id)
-            {
-                *existing = finding;
+            if let Some(&idx) = existing_idx.get(&finding.id) {
+                existing[idx] = finding;
+            } else if let Some(&idx) = prepended_idx.get(&finding.id) {
+                prepended[idx] = finding;
             } else {
-                self.audit_dashboard.snapshot.findings.insert(0, finding);
+                let idx = prepended.len();
+                prepended_idx.insert(finding.id, idx);
+                prepended.push(finding);
             }
         }
-        if self.audit_dashboard.snapshot.findings.len() > mio_core::MAX_AUDIT_FINDINGS {
-            self.audit_dashboard
-                .snapshot
-                .findings
-                .truncate(mio_core::MAX_AUDIT_FINDINGS);
+        if !prepended.is_empty() {
+            // Preserve insert(0, finding) newest-last-at-front order in O(F + K).
+            prepended.reverse();
+            let old = std::mem::take(existing);
+            prepended.extend(old);
+            *existing = prepended;
+        }
+        if existing.len() > mio_core::MAX_AUDIT_FINDINGS {
+            existing.truncate(mio_core::MAX_AUDIT_FINDINGS);
         }
     }
 

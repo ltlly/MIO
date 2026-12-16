@@ -21,18 +21,43 @@ impl Workbench {
             .filter(|tab| !tab.closed)
             .count();
         let total_open_tabs = self.workspace.tabs.len() + open_ws_count;
+        let group_by_id: HashMap<Uuid, &TabGroup> = self
+            .workspace
+            .groups
+            .iter()
+            .map(|group| (group.id, group))
+            .collect();
+        let mut group_tabs: HashMap<Uuid, Vec<&WorkTab>> = HashMap::new();
+        for tab in &self.workspace.tabs {
+            if let Some(gid) = tab.group {
+                group_tabs.entry(gid).or_default().push(tab);
+            }
+        }
+        let mut group_ws_tabs: HashMap<Uuid, Vec<&mio_core::WebSocketRepeaterTab>> =
+            HashMap::new();
+        for ws_tab in &self.workspace.websocket_tabs {
+            if !ws_tab.closed
+                && let Some(gid) = ws_tab.group
+            {
+                group_ws_tabs.entry(gid).or_default().push(ws_tab);
+            }
+        }
         let mut items = Vec::new();
         let mut seen_groups = HashSet::new();
         for tab in ordered_tabs(&self.workspace.tabs) {
             if let Some(group_id) = tab.group {
                 if seen_groups.insert(group_id)
-                    && let Some(group) = self
-                        .workspace
-                        .groups
-                        .iter()
-                        .find(|group| group.id == group_id)
+                    && let Some(&group) = group_by_id.get(&group_id)
                 {
-                    self.render_repeater_group(group, window, cx, &mut items);
+                    let members = group_tabs
+                        .get(&group_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let ws_members = group_ws_tabs
+                        .get(&group_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    self.render_repeater_group(group, members, ws_members, window, cx, &mut items);
                 }
             } else {
                 items.push(self.render_work_tab(tab, window, cx));
@@ -44,7 +69,15 @@ impl Workbench {
             .iter()
             .filter(|group| !seen_groups.contains(&group.id))
         {
-            self.render_repeater_group(group, window, cx, &mut items);
+            let members = group_tabs
+                .get(&group.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let ws_members = group_ws_tabs
+                .get(&group.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            self.render_repeater_group(group, members, ws_members, window, cx, &mut items);
         }
         for ws_tab in self
             .workspace
@@ -406,40 +439,21 @@ impl Workbench {
     fn render_repeater_group(
         &self,
         group: &TabGroup,
+        members: &[&WorkTab],
+        ws_members: &[&mio_core::WebSocketRepeaterTab],
         window: &mut Window,
         cx: &mut Context<Self>,
         items: &mut Vec<AnyElement>,
     ) {
         let id = group.id;
-        let count = self
-            .workspace
-            .tabs
-            .iter()
-            .filter(|tab| tab.group == Some(id))
-            .count()
-            + self
-                .workspace
-                .websocket_tabs
-                .iter()
-                .filter(|tab| !tab.closed && tab.group == Some(id))
-                .count();
+        let count = members.len() + ws_members.len();
         if self.workspace.orientation == Orientation::Vertical {
             items.push(self.render_vertical_group_header(group, count, cx));
             if !group.collapsed {
-                for tab in self
-                    .workspace
-                    .tabs
-                    .iter()
-                    .filter(|tab| tab.group == Some(id))
-                {
+                for &tab in members {
                     items.push(self.render_work_tab(tab, window, cx));
                 }
-                for ws_tab in self
-                    .workspace
-                    .websocket_tabs
-                    .iter()
-                    .filter(|tab| !tab.closed && tab.group == Some(id))
-                {
+                for &ws_tab in ws_members {
                     items.push(self.render_websocket_work_tab(ws_tab, window, cx));
                 }
             }
@@ -518,20 +532,10 @@ impl Workbench {
                 .into_any_element(),
         );
         if !group.collapsed {
-            for tab in self
-                .workspace
-                .tabs
-                .iter()
-                .filter(|tab| tab.group == Some(id))
-            {
+            for &tab in members {
                 items.push(self.render_work_tab(tab, window, cx));
             }
-            for ws_tab in self
-                .workspace
-                .websocket_tabs
-                .iter()
-                .filter(|tab| !tab.closed && tab.group == Some(id))
-            {
+            for &ws_tab in ws_members {
                 items.push(self.render_websocket_work_tab(ws_tab, window, cx));
             }
         }

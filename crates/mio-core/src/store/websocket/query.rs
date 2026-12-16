@@ -364,7 +364,9 @@ pub(super) fn search_page(
                 );
                 bytes
             };
-            let original_bytes = if let Some(orig_stmt) = original_statement.as_mut() {
+            let original_bytes = if summary.edited
+                && let Some(orig_stmt) = original_statement.as_mut()
+            {
                 let mut orig_rows = orig_stmt.query(params![id.to_string(), 1_i64])?;
                 if let Some(orig_row) = orig_rows.next()?
                     && orig_row.get::<_, Option<String>>(0)?.is_some()

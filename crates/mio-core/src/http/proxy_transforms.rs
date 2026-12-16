@@ -389,110 +389,190 @@ fn rewrite_html_form_controls(
     max_output: usize,
     check: &impl Fn() -> Result<()>,
 ) -> Result<Option<String>> {
-    let mut current = html.to_owned();
+    let mut current: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(html);
+    let mut changed = false;
     if settings.remove_all_javascript {
         let (regex, rule) = script_tag_rule();
         if let Some(next) = match_replace::replace_text_with_rule(
-            &current,
+            current.as_ref(),
             rule,
             Some(regex),
             max_output,
             check,
         )? {
-            current = next;
+            changed = true;
+            current = std::borrow::Cow::Owned(next);
         }
     }
     if settings.remove_object_tags {
         for (regex, rule) in [object_tag_rule(), embed_tag_rule()] {
             if let Some(next) = match_replace::replace_text_with_rule(
-                &current,
+                current.as_ref(),
                 rule,
                 Some(regex),
                 max_output,
                 check,
             )? {
-                current = next;
+                changed = true;
+                current = std::borrow::Cow::Owned(next);
             }
         }
     }
     let bytes = current.as_bytes();
     let mut out = String::new();
     let mut copied = 0usize;
-    let mut changed = current != html;
-    let mut idx = 0usize;
-    let mut next_check_at = 0usize;
-    while idx < bytes.len() {
-        if idx >= next_check_at {
-            check()?;
-            next_check_at = idx.saturating_add(4096);
+    let mut dead_tag_states: Vec<u8> = Vec::new();
+    if let Some(last_gt) = bytes.iter().rposition(|&b| b == b'>') {
+        let mut idx = 0usize;
+        let mut next_check_at = 0usize;
+        while idx < last_gt {
+            if idx >= next_check_at {
+                check()?;
+                next_check_at = idx.saturating_add(4096);
+            }
+            if bytes[idx] != b'<' {
+                idx += 1;
+                continue;
+            }
+            let Some((tag_end, tag_name)) =
+                scan_opening_tag(bytes, idx, last_gt, &mut dead_tag_states, check)?
+            else {
+                idx += 1;
+                continue;
+            };
+            let is_control = matches!(
+                tag_name.as_str(),
+                "input" | "button" | "select" | "textarea" | "fieldset" | "option" | "optgroup"
+            ) || settings.remove_javascript_form_validation
+                || settings.remove_all_javascript;
+            if is_control
+                && let Some(rewritten) =
+                    rewrite_single_tag(&current[idx..tag_end], &tag_name, settings, check)?
+            {
+                match_replace::append_replacement(
+                    &mut out,
+                    &current[copied..idx],
+                    max_output,
+                    check,
+                )?;
+                match_replace::append_replacement(&mut out, &rewritten, max_output, check)?;
+                copied = tag_end;
+                changed = true;
+            }
+            idx = tag_end;
         }
-        if bytes[idx] != b'<' {
-            idx += 1;
-            continue;
-        }
-        let Some((tag_end, tag_name)) = scan_opening_tag(bytes, idx) else {
-            idx += 1;
-            continue;
-        };
-        let is_control = matches!(
-            tag_name.as_str(),
-            "input" | "button" | "select" | "textarea" | "fieldset" | "option" | "optgroup"
-        ) || settings.remove_javascript_form_validation
-            || settings.remove_all_javascript;
-        if is_control
-            && let Some(rewritten) =
-                rewrite_single_tag(&current[idx..tag_end], &tag_name, settings, check)?
-        {
-            match_replace::append_replacement(&mut out, &current[copied..idx], max_output, check)?;
-            match_replace::append_replacement(&mut out, &rewritten, max_output, check)?;
-            copied = tag_end;
-            changed = true;
-        }
-        idx = tag_end;
     }
-    match_replace::append_replacement(&mut out, &current[copied..], max_output, check)?;
+    if copied > 0 {
+        match_replace::append_replacement(&mut out, &current[copied..], max_output, check)?;
+    }
+    let after_tags: &str = if copied > 0 {
+        out.as_str()
+    } else {
+        current.as_ref()
+    };
     if settings.convert_https_links_to_http {
         let (regex, rule) = https_scheme_rule();
-        if let Some(next) =
-            match_replace::replace_text_with_rule(&out, rule, Some(regex), max_output, check)?
-        {
+        if let Some(next) = match_replace::replace_text_with_rule(
+            after_tags,
+            rule,
+            Some(regex),
+            max_output,
+            check,
+        )? {
             out = next;
+            copied = 1;
             changed = true;
         }
     }
     if !changed {
         return Ok(None);
     }
-    Ok((out != html).then_some(out))
+    let final_str = if copied > 0 { out } else { current.into_owned() };
+    Ok((final_str != html).then_some(final_str))
 }
 
-fn scan_opening_tag(bytes: &[u8], start: usize) -> Option<(usize, String)> {
+#[inline]
+fn tag_dfa_state_bit(quote: Option<u8>) -> u8 {
+    match quote {
+        None => 1,
+        Some(b'"') => 2,
+        Some(_) => 4,
+    }
+}
+
+#[inline]
+fn tag_dfa_step(b: u8, quote: &mut Option<u8>) -> bool {
+    if let Some(q) = *quote {
+        if b == q {
+            *quote = None;
+        }
+        false
+    } else if b == b'"' || b == b'\'' {
+        *quote = Some(b);
+        false
+    } else {
+        b == b'>'
+    }
+}
+
+/// Scans an HTML opening tag starting at `<` in amortized O(1) across failed scans via
+/// 3-state DFA dead-cell memoization, preserving exact semantics for unclosed quotes/tags.
+fn scan_opening_tag(
+    bytes: &[u8],
+    start: usize,
+    last_gt: usize,
+    dead_states: &mut Vec<u8>,
+    check: &impl Fn() -> Result<()>,
+) -> Result<Option<(usize, String)>> {
     let mut i = start + 1;
     if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() {
-        return None;
+        return Ok(None);
     }
     let name_start = i;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
         i += 1;
     }
-    let name = std::str::from_utf8(&bytes[name_start..i])
-        .ok()?
-        .to_ascii_lowercase();
+    let body_start = i;
+    let limit = (last_gt + 1).min(bytes.len());
     let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'>' {
-            return Some((i + 1, name));
+    let mut steps = 0usize;
+    let mut hit_dead = false;
+    while i < limit {
+        if steps.is_multiple_of(4096) && steps > 0 {
+            check()?;
+        }
+        steps += 1;
+        if !dead_states.is_empty() && (dead_states[i] & tag_dfa_state_bit(quote)) != 0 {
+            hit_dead = true;
+            break;
+        }
+        if tag_dfa_step(bytes[i], &mut quote) {
+            let Ok(name_str) = std::str::from_utf8(&bytes[name_start..body_start]) else {
+                return Ok(None);
+            };
+            return Ok(Some((i + 1, name_str.to_ascii_lowercase())));
         }
         i += 1;
     }
-    None
+    // Failed scan: mark visited (pos, state) cells so no subsequent `<` re-walks this dead trajectory.
+    if hit_dead || steps > 64 {
+        if dead_states.is_empty() {
+            dead_states.resize(limit, 0);
+        }
+        let stop = i.min(dead_states.len());
+        let mut p = body_start;
+        let mut q: Option<u8> = None;
+        while p < stop {
+            let bit = tag_dfa_state_bit(q);
+            if (dead_states[p] & bit) != 0 {
+                break;
+            }
+            dead_states[p] |= bit;
+            let _ = tag_dfa_step(bytes[p], &mut q);
+            p += 1;
+        }
+    }
+    Ok(None)
 }
 
 struct ParsedAttr<'a> {
@@ -666,5 +746,54 @@ fn rewrite_single_tag(
         Ok(Some(format!("{open}{}", &tag[tag.len() - close_len..])))
     } else {
         Ok(Some(format!("{open} {}{close}", kept.join(" "))))
+    }
+}
+
+#[cfg(test)]
+mod complexity_tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_html_form_controls_stays_linear_on_unclosed_tags_and_quotes() {
+        let mut settings = ProxyResponseModificationSettings::default();
+        settings.unhide_hidden_form_fields = true;
+
+        // Valid `<input type="hidden">` followed by 40,000 unclosed `<b ` tags and a trailing
+        // `attr=">` (so `last_gt` is at EOF and every `<b ` enters the unclosed-quote dead DFA
+        // trajectory). Must rewrite the hidden input and finish in linear time rather than O(N^2).
+        let mut html = String::with_capacity(200_000);
+        html.push_str("<input type=\"hidden\" name=\"t\">");
+        for _ in 0..40_000 {
+            html.push_str("<b ");
+        }
+        html.push_str("attr=\">");
+
+        let start = Instant::now();
+        let rewritten = rewrite_html_form_controls(&html, settings, 1024 * 1024, &|| Ok(()))
+            .unwrap()
+            .expect("hidden input must still be rewritten");
+        assert!(rewritten.starts_with("<input type=\"text\" data-mio-unhidden=\"true\" name=\"t\">"));
+        assert!(rewritten.ends_with("attr=\">"));
+        assert!(
+            start.elapsed().as_secs() < 5,
+            "pathological unclosed HTML tag scan took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Unclosed quote in `<a attr="` followed by a real tag when quote parity never closes `<a`
+        // and no intermediate `<b` steals `>` (here `<a attr="><b attr='>` leaves `<input>` intact
+        // only when quotes prevent closing): verify `<a attr="x"><input type="hidden">` works.
+        let mixed = "<a attr=\"x\"><input type=\"hidden\" name=\"u\"><b attr=\">";
+        let mixed_out = rewrite_html_form_controls(mixed, settings, 1024 * 1024, &|| Ok(()))
+            .unwrap()
+            .expect("mixed hidden input must be rewritten");
+        assert!(mixed_out.contains("type=\"text\" data-mio-unhidden=\"true\""));
+        assert!(mixed_out.ends_with("<b attr=\">"));
+
+        // Input with zero `>` characters at all must short-circuit immediately.
+        let no_gt = "<a ".repeat(40_000);
+        let unchanged =
+            rewrite_html_form_controls(&no_gt, settings, 1024 * 1024, &|| Ok(())).unwrap();
+        assert!(unchanged.is_none());
     }
 }

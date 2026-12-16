@@ -16,6 +16,7 @@ use super::{
 #[derive(Debug, Clone)]
 pub struct SearchMatcher {
     text: Rope,
+    synced_revision: Option<u64>,
     pub query: Option<AhoCorasick>,
     regex: Option<Regex>,
     matched_ranges: Rc<Vec<Range<usize>>>,
@@ -250,7 +251,13 @@ impl<M: InputModeKind> InputBaseState<M> {
         let result = self
             .search_session
             .update_regex(query, case_insensitive, regex);
-        self.search_session.matcher.update(&self.text);
+        let rev = self
+            .ime_marked_range
+            .is_none()
+            .then_some(self.document_revision);
+        self.search_session
+            .matcher
+            .update_with_revision(&self.text, rev);
         if result.is_ok()
             && query_changed
             && let Some(anchor) = self.search_session.anchor_offset
@@ -296,6 +303,27 @@ impl<M: InputModeKind> InputBaseState<M> {
         // Match order does not describe viewport direction after a manual
         // scroll. Always allow search navigation to reveal the active match.
         self.scroll_to_with_padding(range.start, None, ScrollPadding::SurroundingLines, cx);
+        Some(range)
+    }
+
+    pub fn select_search_match_index(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.sync_search_matcher();
+        if self.search_session.matcher.is_empty() {
+            return None;
+        }
+        self.search_session.matcher.set_current_match_index(index);
+        let ix = self.search_session.matcher.current()?;
+        let range = self
+            .search_session
+            .matcher
+            .matched_ranges()
+            .get(ix)
+            .cloned()?;
+        self.scroll_to_with_padding(range.end, None, ScrollPadding::SurroundingLines, cx);
         Some(range)
     }
 
@@ -375,7 +403,13 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.search_session.matcher.clear_cached_text(false);
             return;
         }
-        self.search_session.matcher.update(&self.text);
+        let rev = self
+            .ime_marked_range
+            .is_none()
+            .then_some(self.document_revision);
+        self.search_session
+            .matcher
+            .update_with_revision(&self.text, rev);
     }
 
     /// An input that is not `searchable` leaves the shortcut to its
@@ -412,6 +446,7 @@ impl SearchMatcher {
     pub fn new() -> Self {
         Self {
             text: "".into(),
+            synced_revision: None,
             query: None,
             regex: None,
             matched_ranges: Rc::new(Vec::new()),
@@ -420,9 +455,14 @@ impl SearchMatcher {
         }
     }
 
+    pub(crate) fn invalidate_revision(&mut self) {
+        self.synced_revision = None;
+    }
+
     /// Release any retained document rope and match ranges when search is closed or cleared.
     pub(crate) fn clear_cached_text(&mut self, preserve_cursor: bool) {
         self.text = Rope::new();
+        self.synced_revision = None;
         if !self.matched_ranges.is_empty() {
             self.matched_ranges = Rc::new(Vec::new());
         }
@@ -436,7 +476,22 @@ impl SearchMatcher {
 
     /// Update the source text and recompute matches.
     pub fn update(&mut self, text: &Rope) {
+        self.update_with_revision(text, None);
+    }
+
+    pub(crate) fn update_with_revision(&mut self, text: &Rope, revision: Option<u64>) {
+        if let Some(rev) = revision
+            && self.synced_revision == Some(rev)
+            && self.text.len() == text.len()
+        {
+            if self.is_empty() {
+                self.current_match_ix = 0;
+            }
+            self.replacing = false;
+            return;
+        }
         if self.text.eq(text) {
+            self.synced_revision = revision;
             if self.is_empty() {
                 self.current_match_ix = 0;
             }
@@ -444,6 +499,7 @@ impl SearchMatcher {
             return;
         }
         self.text = text.clone();
+        self.synced_revision = revision;
         self.update_matches();
     }
 
@@ -530,12 +586,14 @@ impl SearchMatcher {
     }
 
     pub fn update_cursor_by_offset(&mut self, offset: usize) {
-        for (ix, range) in self.matched_ranges.iter().enumerate() {
-            self.current_match_ix = ix;
-            if range.contains(&offset) || range.end >= offset {
-                return;
-            }
+        if self.matched_ranges.is_empty() {
+            return;
         }
+        let ix = self
+            .matched_ranges
+            .partition_point(|range| range.end < offset)
+            .min(self.matched_ranges.len() - 1);
+        self.current_match_ix = ix;
     }
 
     /// Preserve the current logical match while a replacement mutates text.

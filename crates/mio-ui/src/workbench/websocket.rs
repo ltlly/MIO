@@ -43,6 +43,8 @@ pub(super) struct WebSocketHistory {
     pub(super) filter_outcome: Option<(u64, Result<(), String>)>,
     pub(super) selection_filter_pending: bool,
     pub(super) dirty: bool,
+    pub(super) last_auto_query: Option<std::time::Instant>,
+    pub(super) auto_refresh_task: Option<Task<()>>,
     pub(super) query_revision: u64,
     pub(super) query_offset: usize,
     pub(super) selection_revision: u64,
@@ -94,6 +96,8 @@ impl WebSocketHistory {
             filter_outcome: None,
             selection_filter_pending: false,
             dirty: true,
+            last_auto_query: None,
+            auto_refresh_task: None,
             query_revision: 0,
             query_offset: 0,
             selection_revision: 0,
@@ -128,6 +132,8 @@ impl WebSocketHistory {
         self.filter_outcome = None;
         self.selection_filter_pending = false;
         self.dirty = true;
+        self.last_auto_query = None;
+        self.auto_refresh_task = None;
         self.query_revision = 0;
         self.query_offset = 0;
         self.selection_revision = 0;

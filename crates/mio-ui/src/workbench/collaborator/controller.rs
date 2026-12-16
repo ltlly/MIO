@@ -138,14 +138,15 @@ impl Workbench {
             .pending_copy
             .take()
             .unwrap_or(CopyMode::Http);
+        let mut seen_tokens: HashSet<String> = self
+            .collaborator_pane
+            .status
+            .issued_tokens
+            .iter()
+            .map(|existing| existing.token.clone())
+            .collect();
         for payload in &payloads {
-            if !self
-                .collaborator_pane
-                .status
-                .issued_tokens
-                .iter()
-                .any(|existing| existing.token == payload.token)
-            {
+            if seen_tokens.insert(payload.token.clone()) {
                 self.collaborator_pane
                     .status
                     .issued_tokens

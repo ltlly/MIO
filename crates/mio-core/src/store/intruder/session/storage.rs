@@ -1,5 +1,16 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum SessionMutationScope<'a> {
+    RunOnly,
+    SingleResult {
+        ordinal: u64,
+        terminal: bool,
+        flow: Option<FlowId>,
+    },
+    ResultAnnotations(&'a [u64]),
+}
+
 impl store::IntruderRepo<&mut ProjectStore> {
     /// Reserves the request plus the maximum legal response before any socket is created.
     /// False means outstanding reservations may free enough space; the caller must wait for a completion.
@@ -111,7 +122,11 @@ impl store::IntruderRepo<&mut ProjectStore> {
         });
         let (_, run) = self.mutate_session(
             id,
-            Some((ordinal, terminal, flow)),
+            SessionMutationScope::SingleResult {
+                ordinal,
+                terminal,
+                flow,
+            },
             |data| {
                 let run = data.write_result_with_reason_phrase(
                     ordinal,
@@ -131,7 +146,7 @@ impl store::IntruderRepo<&mut ProjectStore> {
         id: Uuid,
         state: IntruderRunState,
     ) -> Result<IntruderRunSummary> {
-        let (_, run) = self.mutate_session(id, None, |data| {
+        let (_, run) = self.mutate_session(id, SessionMutationScope::RunOnly, |data| {
             let run = data.write_state(state)?;
             Ok(((), run))
         })?;
@@ -154,11 +169,16 @@ impl store::IntruderRepo<&mut ProjectStore> {
             notes.len() <= MAX_ERROR_BYTES,
             "Intruder 结果备注超过 64 KiB 字节限额"
         );
-        let (saved, _run) = self.mutate_session(id, None, |data| {
-            let saved = data.write_result_notes(ordinal, expected_notes_revision, notes, cancel)?;
-            let run = data.run.clone();
-            Ok((saved, run))
-        })?;
+        let (saved, _run) = self.mutate_session(
+            id,
+            SessionMutationScope::ResultAnnotations(&[ordinal]),
+            |data| {
+                let saved =
+                    data.write_result_notes(ordinal, expected_notes_revision, notes, cancel)?;
+                let run = data.run.clone();
+                Ok((saved, run))
+            },
+        )?;
         Ok(saved)
     }
 
@@ -173,19 +193,28 @@ impl store::IntruderRepo<&mut ProjectStore> {
             !cancel.is_cancelled(),
             "Intruder 结果高亮修改已取消；数据保留"
         );
-        let (saved, _run) = self.mutate_session(id, None, |data| {
-            let saved = data.write_result_highlights(entries, highlight, cancel)?;
-            let run = data.run.clone();
-            Ok((saved, run))
-        })?;
+        let mut ordinals: Vec<u64> = entries.iter().map(|&(ord, _)| ord).collect();
+        ordinals.sort_unstable();
+        ordinals.dedup();
+        let (saved, _run) = self.mutate_session(
+            id,
+            SessionMutationScope::ResultAnnotations(&ordinals),
+            |data| {
+                let saved = data.write_result_highlights(entries, highlight, cancel)?;
+                let run = data.run.clone();
+                Ok((saved, run))
+            },
+        )?;
         Ok(saved)
     }
 
     fn mutate_session<T>(
         &mut self,
         id: Uuid,
-        result: Option<(u64, bool, Option<FlowId>)>,
-        change: impl FnOnce(&mut super::super::session_data::SessionData) -> Result<(T, IntruderRunSummary)>,
+        scope: SessionMutationScope<'_>,
+        change: impl FnOnce(
+            &mut super::super::session_data::SessionData,
+        ) -> Result<(T, IntruderRunSummary)>,
     ) -> Result<(T, IntruderRunSummary)> {
         let dataset = self
             .0
@@ -193,7 +222,15 @@ impl store::IntruderRepo<&mut ProjectStore> {
             .runs
             .get_mut(&id)
             .context("Intruder Session 不存在")?;
-        require_session_mutation(dataset, result.map(|(ordinal, _, _)| ordinal))?;
+        let single_result = match scope {
+            SessionMutationScope::SingleResult {
+                ordinal,
+                terminal,
+                flow,
+            } => Some((ordinal, terminal, flow)),
+            SessionMutationScope::RunOnly | SessionMutationScope::ResultAnnotations(_) => None,
+        };
+        require_session_mutation(dataset, single_result.map(|(ordinal, _, _)| ordinal))?;
         let ticket = if dataset.disk_ticket.is_some() {
             let ticket = self.0.connection.unchecked_transaction()?;
             validate_ticket(&ticket, self.0.id, dataset)?;
@@ -208,10 +245,10 @@ impl store::IntruderRepo<&mut ProjectStore> {
                 .load(std::sync::atomic::Ordering::SeqCst),
             "Intruder RAM 只读保护已启用"
         );
-        let credit = result
+        let credit = single_result
             .and_then(|(ordinal, _, _)| dataset.reservations.get(&ordinal))
             .map_or(0, |reservation| reservation.bytes);
-        if let Some((ordinal, _, Some(flow))) = result {
+        if let Some((ordinal, _, Some(flow))) = single_result {
             let existing = dataset.data.result_summary(ordinal)?;
             ensure!(
                 dataset
@@ -228,57 +265,83 @@ impl store::IntruderRepo<&mut ProjectStore> {
                 "Intruder Session 请求缺少完整结果预留"
             );
         }
-        let before = dataset.data.mutable_bytes(result.map(|value| value.0))?;
+        let measure = |data: &super::super::session_data::SessionData| -> Result<u64> {
+            let mut bytes = data.run_mutable_bytes()?;
+            match scope {
+                SessionMutationScope::RunOnly => {}
+                SessionMutationScope::SingleResult { ordinal, .. } => {
+                    bytes = bytes
+                        .checked_add(data.result_mutable_bytes(ordinal)?)
+                        .context("Intruder RAM 字节计量溢出")?;
+                }
+                SessionMutationScope::ResultAnnotations(ordinals) => {
+                    for &ord in ordinals {
+                        bytes = bytes
+                            .checked_add(data.result_mutable_bytes(ord)?)
+                            .context("Intruder RAM 字节计量溢出")?;
+                    }
+                }
+            }
+            Ok(bytes)
+        };
+        let before = measure(&dataset.data)?;
         let available = self.0.intruder_sessions.quota.saturating_sub(
             self.0.intruder_sessions.logical_bytes + self.0.intruder_sessions.reserved_bytes,
         ) + credit
-            + if result.is_none() {
+            + if single_result.is_none() {
                 dataset.state_reserve
             } else {
                 0
             };
-        // Backup only the touched flow/result on single-result updates so normal writes stay O(1).
+        // Backup only the touched run/results/flow so every Session mutation stays O(1) or O(K).
         let backup_run = dataset.data.run.clone();
-        let backup_ordinal = result.map(|(ord, _, _)| ord);
-        let backup_result = backup_ordinal.and_then(|ord| dataset.data.results.get(&ord).cloned());
-        let backup_flow_id = result.and_then(|(_, _, f)| f);
+        let backup_results: Vec<(u64, Option<super::super::session_data::SessionResultRow>)> =
+            match scope {
+                SessionMutationScope::RunOnly => Vec::new(),
+                SessionMutationScope::SingleResult { ordinal, .. } => {
+                    vec![(ordinal, dataset.data.results.get(&ordinal).cloned())]
+                }
+                SessionMutationScope::ResultAnnotations(ordinals) => ordinals
+                    .iter()
+                    .map(|&ord| (ord, dataset.data.results.get(&ord).cloned()))
+                    .collect(),
+            };
+        let backup_flow_id = single_result.and_then(|(_, _, f)| f);
         let backup_flow = backup_flow_id.and_then(|fid| dataset.data.flows.get(&fid).cloned());
-        let full_backup = backup_ordinal.is_none().then(|| dataset.data.clone());
+        let restore_backup = |data: &mut super::super::session_data::SessionData| {
+            data.run = backup_run;
+            for (ord, prev) in backup_results {
+                match prev {
+                    Some(r) => {
+                        data.results.insert(ord, r);
+                    }
+                    None => {
+                        data.results.remove(&ord);
+                    }
+                }
+            }
+            if let Some(fid) = backup_flow_id {
+                match backup_flow {
+                    Some(f) => {
+                        data.flows.insert(fid, f);
+                    }
+                    None => {
+                        data.flows.remove(&fid);
+                    }
+                }
+            }
+        };
         let outcome = change(&mut dataset.data);
         let (saved, mut run, after) = match outcome {
             Ok((saved, run)) => {
-                let after = dataset.data.mutable_bytes(result.map(|value| value.0))?;
+                let after = measure(&dataset.data)?;
                 let growth = after.saturating_sub(before);
                 let ok = growth <= available
                     && (!run.state.is_terminal() || dataset.reservations.is_empty());
                 if ok {
                     (saved, run, after)
                 } else {
-                    if let Some(full) = full_backup {
-                        dataset.data = full;
-                    } else {
-                        dataset.data.run = backup_run;
-                        if let Some(ord) = backup_ordinal {
-                            match backup_result {
-                                Some(r) => {
-                                    dataset.data.results.insert(ord, r);
-                                }
-                                None => {
-                                    dataset.data.results.remove(&ord);
-                                }
-                            }
-                        }
-                        if let Some(fid) = backup_flow_id {
-                            match backup_flow {
-                                Some(f) => {
-                                    dataset.data.flows.insert(fid, f);
-                                }
-                                None => {
-                                    dataset.data.flows.remove(&fid);
-                                }
-                            }
-                        }
-                    }
+                    restore_backup(&mut dataset.data);
                     if growth > available {
                         bail!("Intruder Session 配额不足；原记录保留，未写入磁盘");
                     }
@@ -286,37 +349,13 @@ impl store::IntruderRepo<&mut ProjectStore> {
                 }
             }
             Err(err) => {
-                if let Some(full) = full_backup {
-                    dataset.data = full;
-                } else {
-                    dataset.data.run = backup_run;
-                    if let Some(ord) = backup_ordinal {
-                        match backup_result {
-                            Some(r) => {
-                                dataset.data.results.insert(ord, r);
-                            }
-                            None => {
-                                dataset.data.results.remove(&ord);
-                            }
-                        }
-                    }
-                    if let Some(fid) = backup_flow_id {
-                        match backup_flow {
-                            Some(f) => {
-                                dataset.data.flows.insert(fid, f);
-                            }
-                            None => {
-                                dataset.data.flows.remove(&fid);
-                            }
-                        }
-                    }
-                }
+                restore_backup(&mut dataset.data);
                 return Err(err);
             }
         };
         let growth = after.saturating_sub(before);
         let consumed_credit = credit.min(growth);
-        if let Some((ordinal, terminal, _)) = result {
+        if let Some((ordinal, terminal, _)) = single_result {
             if terminal {
                 if let Some(reservation) = dataset.reservations.remove(&ordinal) {
                     self.0.intruder_sessions.reserved_bytes -= reservation.bytes;
@@ -326,7 +365,7 @@ impl store::IntruderRepo<&mut ProjectStore> {
                 self.0.intruder_sessions.reserved_bytes -= consumed_credit;
             }
         }
-        let consumed_state = if result.is_none() {
+        let consumed_state = if single_result.is_none() {
             dataset.state_reserve.min(growth)
         } else {
             0
@@ -423,9 +462,11 @@ impl store::IntruderRepo<&mut ProjectStore> {
             );
         }
         let bytes = |data: &super::super::session_data::SessionData| -> Result<u64> {
-            let run_bytes = data.mutable_bytes(None)?;
+            let run_bytes = data.run_mutable_bytes()?;
             ordinals.keys().try_fold(run_bytes, |bytes, ordinal| {
-                Ok(bytes + data.mutable_bytes(Some(*ordinal))? - run_bytes)
+                bytes
+                    .checked_add(data.result_mutable_bytes(*ordinal)?)
+                    .context("Intruder RAM 字节计量溢出")
             })
         };
         let before = bytes(&dataset.data)?;

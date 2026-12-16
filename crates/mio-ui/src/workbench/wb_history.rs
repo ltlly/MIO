@@ -5,25 +5,29 @@ fn ensure_fallback_live_numbers(
     rows: &[HistoryRow],
     selected_rows: &[HistoryRow],
 ) {
+    let mut seen_unnumbered: HashSet<FlowId> = HashSet::new();
+    let mut unnumbered: Vec<&mio_core::FlowSummary> = Vec::new();
+    for row in rows.iter().chain(selected_rows) {
+        if let HistoryRow::Live(flow) = row
+            && !live_numbers.contains_key(&flow.id)
+            && seen_unnumbered.insert(flow.id)
+        {
+            unnumbered.push(flow);
+        }
+    }
+    if unnumbered.is_empty() {
+        return;
+    }
     let mut max_known = live_numbers.values().copied().max().unwrap_or(0);
     for row in rows.iter().chain(selected_rows) {
         if let HistoryRow::ExtProxy(archive) = row {
             max_known = max_known.max(archive.item.index.saturating_add(1));
         }
     }
-    let mut unnumbered: Vec<&mio_core::FlowSummary> = Vec::new();
-    for row in rows.iter().chain(selected_rows) {
-        if let HistoryRow::Live(flow) = row
-            && !live_numbers.contains_key(&flow.id)
-            && !unnumbered.iter().any(|existing| existing.id == flow.id)
-        {
-            unnumbered.push(flow);
-        }
-    }
     unnumbered.sort_by(|a, b| {
         a.started_unix_ms
             .cmp(&b.started_unix_ms)
-            .then_with(|| b.id.as_hyphenated().cmp(a.id.as_hyphenated()))
+            .then_with(|| b.id.as_bytes().cmp(a.id.as_bytes()))
     });
     for flow in unnumbered {
         max_known = max_known.saturating_add(1);

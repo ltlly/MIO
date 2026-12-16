@@ -4,7 +4,7 @@ use crate::lru::BoundedLruCache;
 
 use super::*;
 
-const SCOPE_REGEX_CACHE_LIMIT: usize = 256;
+const SCOPE_REGEX_CACHE_LIMIT: usize = 1024;
 
 fn scope_regex_cache() -> &'static Mutex<BoundedLruCache<String, Option<regex::Regex>>> {
     static CACHE: OnceLock<Mutex<BoundedLruCache<String, Option<regex::Regex>>>> = OnceLock::new();
@@ -40,11 +40,19 @@ impl ScopeRule {
         if !self.enabled {
             return false;
         }
+        let parsed = url::Url::parse(url).ok();
+        self.matches_parsed_url(url, parsed.as_ref())
+    }
+
+    fn matches_parsed_url(&self, url: &str, parsed: Option<&url::Url>) -> bool {
+        if !self.enabled {
+            return false;
+        }
         let pattern = self.prefix.trim();
         if pattern.is_empty() {
             return false;
         }
-        let Ok(parsed) = url::Url::parse(url) else {
+        let Some(parsed) = parsed else {
             return url.starts_with(pattern);
         };
         if pattern.contains("://") {
@@ -204,19 +212,36 @@ impl TargetScope {
 
     pub fn is_url_in_scope(&self, url: &str) -> bool {
         if self.advanced_mode {
+            if !self.advanced_include.iter().any(|r| r.enabled) {
+                return false;
+            }
+            let Ok(parsed) = url::Url::parse(url) else {
+                return false;
+            };
             return self
                 .advanced_include
                 .iter()
-                .any(|rule| rule.matches_url(url))
+                .any(|rule| rule.matches_parsed_url(&parsed))
                 && !self
                     .advanced_exclude
                     .iter()
-                    .any(|rule| rule.matches_url(url));
+                    .any(|rule| rule.matches_parsed_url(&parsed));
         }
-        if !self.include.iter().any(|rule| rule.matches_url(url)) {
+        if !self.include.iter().any(|r| r.enabled) {
             return false;
         }
-        !self.exclude.iter().any(|rule| rule.matches_url(url))
+        let parsed = url::Url::parse(url).ok();
+        if !self
+            .include
+            .iter()
+            .any(|rule| rule.matches_parsed_url(url, parsed.as_ref()))
+        {
+            return false;
+        }
+        !self
+            .exclude
+            .iter()
+            .any(|rule| rule.matches_parsed_url(url, parsed.as_ref()))
     }
 
     pub fn should_drop_url(&self, url: &str) -> bool {
@@ -224,10 +249,11 @@ impl TargetScope {
             return false;
         }
         if self.out_of_scope_use_custom {
+            let parsed = url::Url::parse(url).ok();
             !self
                 .out_of_scope_custom_rules
                 .iter()
-                .any(|rule| rule.matches_url(url))
+                .any(|rule| rule.matches_parsed_url(url, parsed.as_ref()))
         } else {
             !self.is_url_in_scope(url)
         }
@@ -311,6 +337,13 @@ impl AdvancedScopeRule {
         let Ok(parsed) = url::Url::parse(url) else {
             return false;
         };
+        self.matches_parsed_url(&parsed)
+    }
+
+    fn matches_parsed_url(&self, parsed: &url::Url) -> bool {
+        if !self.enabled {
+            return false;
+        }
         if !self.matches_protocol(parsed.scheme()) {
             return false;
         }

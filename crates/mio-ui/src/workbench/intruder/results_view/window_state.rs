@@ -27,6 +27,14 @@ pub(in crate::workbench::intruder) struct IntruderResultsWindow {
     pub(super) notes_initial: String,
     pub(super) notes_pending: Option<Uuid>,
     pub(super) notes_error: Option<String>,
+    pub(super) cached_echoed: std::cell::RefCell<
+        Option<(
+            u64,
+            std::sync::Arc<[u8]>,
+            Vec<IntruderPayloadPreview>,
+            Vec<String>,
+        )>,
+    >,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -209,6 +217,7 @@ impl IntruderResultsWindow {
             notes_initial: String::new(),
             notes_pending: None,
             notes_error: None,
+            cached_echoed: std::cell::RefCell::new(None),
             _subscriptions: vec![observation, selection],
         }
     }

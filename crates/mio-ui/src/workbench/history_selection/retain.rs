@@ -17,7 +17,25 @@ impl Workbench {
         }
         let delegate = self.history.read(cx).delegate();
         let selection_changed = selected != delegate.selected_ids;
-        if selected.iter().any(|id| delegate.row_by_id(*id).is_none()) {
+        let has_missing = if selected.len() <= 4 {
+            selected.iter().any(|id| delegate.row_by_id(*id).is_none())
+        } else {
+            let mut found = 0usize;
+            let mut seen = HashSet::with_capacity(selected.len());
+            for row in &delegate.rows {
+                let id = row.id();
+                if selected.contains(&id) && seen.insert(id) {
+                    found += 1;
+                }
+            }
+            for &id in &selected {
+                if !seen.contains(&id) && delegate.selected_rows.contains_key(&id) {
+                    found += 1;
+                }
+            }
+            found < selected.len()
+        };
+        if has_missing {
             self.restore_history_primary(context, cx);
             self.fail("所选 HTTP 历史摘要已不可用；原选择保持。", cx);
             return;
@@ -53,9 +71,11 @@ impl Workbench {
                 }
             }
             delegate.selected_order.retain(|id| selected.contains(id));
+            let mut in_order: HashSet<HistoryEntryId> =
+                delegate.selected_order.iter().copied().collect();
             for row in &delegate.rows {
                 let id = row.id();
-                if selected.contains(&id) && !delegate.selected_order.contains(&id) {
+                if selected.contains(&id) && in_order.insert(id) {
                     delegate.selected_order.push(id);
                 }
             }
@@ -220,12 +240,19 @@ impl Workbench {
             .difference(&removed)
             .copied()
             .collect();
-        if selected.len() > MAX_SELECTED_HISTORY
-            || selected.iter().any(|id| {
-                delegate.row_by_id(*id).is_none()
-                    && !rows.iter().chain(selected_rows).any(|row| row.id() == *id)
-            })
-        {
+        let available_ids: HashSet<HistoryEntryId> = if selected.len() > MAX_SELECTED_HISTORY {
+            HashSet::new()
+        } else {
+            delegate
+                .rows
+                .iter()
+                .map(HistoryRow::id)
+                .chain(delegate.selected_rows.keys().copied())
+                .chain(rows.iter().chain(selected_rows).map(HistoryRow::id))
+                .filter(|id| selected.contains(id))
+                .collect()
+        };
+        if selected.len() > MAX_SELECTED_HISTORY || available_ids.len() < selected.len() {
             return Err("HTTP 历史选择摘要不完整或超过上限；原列表保持。".into());
         }
         let clear_primary = self

@@ -101,12 +101,70 @@ struct SearchCacheKey {
     case_sensitive: bool,
 }
 
+const SEARCH_CACHE_COMPACT_THRESHOLD: usize = 1024;
+
 #[derive(Clone)]
 struct SearchMatchCache {
     key: SearchCacheKey,
-    /// Validated raw `match_live_row` results (before `negative_search`).
+    /// Shared immutable snapshot of validated raw `match_live_row` results (before `negative_search`).
     /// Errors are never stored.
-    matches: HashMap<Uuid, bool>,
+    base: Arc<HashMap<Uuid, bool>>,
+    /// Incremental overrides/tombstones (`None` = invalidated delta) so +1 delta refreshes stay O(1)
+    /// instead of cloning the full map.
+    overrides: HashMap<Uuid, Option<bool>>,
+}
+
+impl SearchMatchCache {
+    fn new(key: SearchCacheKey, map: HashMap<Uuid, bool>) -> Self {
+        Self {
+            key,
+            base: Arc::new(map),
+            overrides: HashMap::new(),
+        }
+    }
+
+    fn get(&self, id: &Uuid) -> Option<bool> {
+        if let Some(&ov) = self.overrides.get(id) {
+            return ov;
+        }
+        self.base.get(id).copied()
+    }
+
+    fn invalidate(&mut self, id: Uuid) {
+        if self.base.contains_key(&id) {
+            self.overrides.insert(id, None);
+        } else {
+            self.overrides.remove(&id);
+        }
+    }
+
+    fn insert(&mut self, id: Uuid, matched: bool) {
+        if self.overrides.is_empty()
+            && let Some(base_mut) = Arc::get_mut(&mut self.base)
+        {
+            base_mut.insert(id, matched);
+            return;
+        }
+        self.overrides.insert(id, Some(matched));
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.overrides.len() < SEARCH_CACHE_COMPACT_THRESHOLD {
+            return;
+        }
+        let mut merged = (*self.base).clone();
+        for (id, value) in self.overrides.drain() {
+            match value {
+                Some(m) => {
+                    merged.insert(id, m);
+                }
+                None => {
+                    merged.remove(&id);
+                }
+            }
+        }
+        self.base = Arc::new(merged);
+    }
 }
 
 struct LiveEntry {
@@ -179,9 +237,10 @@ fn clone_search_cache_without_deltas(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut cloned = guard.clone()?;
-    for id in deltas {
-        cloned.matches.remove(id);
+    for &id in deltas {
+        cloned.invalidate(id);
     }
+    cloned.maybe_compact();
     Some(cloned)
 }
 
@@ -1955,7 +2014,7 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
                     for (pos, &idx) in candidates.iter().enumerate() {
                         let entry = entries[idx].borrow();
                         if entry.pending_idx.is_none() && entry.in_db_flows {
-                            if let Some(&m) = cache.matches.get(&entry.id) {
+                            if let Some(m) = cache.get(&entry.id) {
                                 raw_matches[pos] = Some(m);
                             } else {
                                 db_uncached.push(pos);
@@ -2210,17 +2269,14 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
                                 map.insert(entries[candidates[pos]].borrow().id, m);
                             }
                         }
-                        *guard = Some(SearchMatchCache {
-                            key: search_key,
-                            matches: map,
-                        });
+                        *guard = Some(SearchMatchCache::new(search_key, map));
                     } else if let Some(cache) = guard.as_mut() {
-                        cache.matches.reserve(db_uncached.len());
                         for &pos in &db_uncached {
                             if let Some(m) = raw_matches[pos] {
-                                cache.matches.insert(entries[candidates[pos]].borrow().id, m);
+                                cache.insert(entries[candidates[pos]].borrow().id, m);
                             }
                         }
+                        cache.maybe_compact();
                     }
                 }
             }
@@ -2419,7 +2475,9 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
     let mut row_metadata = Vec::new();
     let mut metadata_ids = HashSet::new();
     let mut selected_ranks: Vec<(HistoryEntryId, usize)> = Vec::with_capacity(selected_set.len());
-    let mut selected_rows: Vec<HistoryRow> = Vec::with_capacity(selected_set.len());
+    let mut selected_rows: Vec<Option<HistoryRow>> = Vec::with_capacity(selected_set.len());
+    let mut selected_row_slots: HashMap<HistoryEntryId, usize> =
+        HashMap::with_capacity(selected_set.len());
 
     if !selected_set.is_empty() {
         for (rank, &idx) in matched_indices.iter().enumerate() {
@@ -2481,16 +2539,20 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
                 };
                 row_metadata.push((entry_id, meta));
             }
-            selected_rows.push(value);
+            let slot = selected_rows.len();
+            selected_row_slots.entry(entry_id).or_insert(slot);
+            selected_rows.push(Some(value));
         }
     }
 
+    let matched_selected_ids: HashSet<HistoryEntryId> =
+        selected_ranks.iter().map(|(id, _)| *id).collect();
     let mut selected_matches: Vec<(HistoryEntryId, bool)> = selected_ranks
         .iter()
         .map(|(id, _)| (*id, true))
         .collect();
     for id in &query.selected_ids {
-        if !selected_ranks.iter().any(|(matched, _)| matched == id) {
+        if !matched_selected_ids.contains(id) {
             selected_matches.push((*id, false));
         }
     }
@@ -2503,11 +2565,11 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
         let entry = entries[idx].borrow();
         let entry_id = HistoryEntryId::Live(entry.id);
         let cacheable = entry.pending_idx.is_none() && entry.in_db_flows;
-        let selected_index = selected_rows
-            .iter()
-            .position(|selected| selected.id() == entry_id);
-        let (value, next_bytes, cached_meta) = if let Some(index) = selected_index {
-            (selected_rows.remove(index), 0, None)
+        let selected_taken = selected_row_slots
+            .remove(&entry_id)
+            .and_then(|slot| selected_rows[slot].take());
+        let (value, next_bytes, cached_meta) = if let Some(selected_row) = selected_taken {
+            (selected_row, 0, None)
         } else if cacheable
             && let Some(mat) = entry.cached_materialized.get()
         {
@@ -2567,6 +2629,7 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
     ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
     drop(meta_loader);
     drop(summary_stmt);
+    let selected_rows: Vec<HistoryRow> = selected_rows.into_iter().flatten().collect();
     Ok(HttpHistoryResult {
         total,
         rows: page,

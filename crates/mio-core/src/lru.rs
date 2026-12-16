@@ -1,20 +1,79 @@
 use std::{borrow::Borrow, collections::HashMap, hash::Hash};
 
-/// Bounded single-item-evicting LRU cache backed by monotonic access ticks.
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded O(1) single-item-evicting LRU cache backed by an arena doubly-linked list.
 pub(crate) struct BoundedLruCache<K, V> {
     capacity: usize,
-    tick: u64,
-    entries: HashMap<K, (V, u64)>,
+    index: HashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free: Vec<usize>,
+    /// Most-recently-used node index.
+    head: Option<usize>,
+    /// Least-recently-used node index.
+    tail: Option<usize>,
 }
 
 impl<K, V> BoundedLruCache<K, V> {
     pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity > 0, "LRU cache capacity must be non-zero");
+        let initial = capacity.min(256);
         Self {
             capacity,
-            tick: 0,
-            entries: HashMap::with_capacity(capacity.min(256)),
+            index: HashMap::with_capacity(initial),
+            nodes: Vec::with_capacity(initial),
+            free: Vec::new(),
+            head: None,
+            tail: None,
         }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("live LRU node");
+            (node.prev, node.next)
+        };
+        if let Some(p) = prev {
+            self.nodes[p].as_mut().expect("live prev node").next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.nodes[n].as_mut().expect("live next node").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let node = self.nodes[idx].as_mut().expect("live LRU node");
+        node.prev = None;
+        node.next = None;
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let node = self.nodes[idx].as_mut().expect("live LRU node");
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            self.nodes[h].as_mut().expect("live head node").prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_front(idx);
     }
 
     pub(crate) fn get<Q>(&mut self, key: &Q) -> Option<V>
@@ -23,34 +82,45 @@ impl<K, V> BoundedLruCache<K, V> {
         Q: Hash + Eq + ?Sized,
         V: Clone,
     {
-        if let Some((value, last_used)) = self.entries.get_mut(key) {
-            self.tick = self.tick.wrapping_add(1);
-            *last_used = self.tick;
-            return Some(value.clone());
-        }
-        None
+        let &idx = self.index.get(key)?;
+        self.move_to_front(idx);
+        Some(self.nodes[idx].as_ref().expect("live LRU node").value.clone())
     }
 
     pub(crate) fn insert(&mut self, key: K, value: V)
     where
         K: Clone + Eq + Hash,
     {
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        if let Some(slot) = self.entries.get_mut(&key) {
-            *slot = (value, tick);
+        if let Some(&idx) = self.index.get(&key) {
+            self.nodes[idx].as_mut().expect("live LRU node").value = value;
+            self.move_to_front(idx);
             return;
         }
-        if self.entries.len() >= self.capacity
-            && let Some(evict_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
-                .map(|(k, _)| k.clone())
+        if self.index.len() >= self.capacity
+            && let Some(evict_idx) = self.tail
         {
-            self.entries.remove(&evict_key);
+            self.detach(evict_idx);
+            if let Some(evicted) = self.nodes[evict_idx].take() {
+                self.index.remove(&evicted.key);
+            }
+            self.free.push(evict_idx);
         }
-        self.entries.insert(key, (value, tick));
+        let node = LruNode {
+            key: key.clone(),
+            value,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.index.insert(key, idx);
+        self.push_front(idx);
     }
 
     #[cfg(test)]
@@ -59,11 +129,11 @@ impl<K, V> BoundedLruCache<K, V> {
         K: Borrow<Q> + Eq + Hash,
         Q: Hash + Eq + ?Sized,
     {
-        self.entries.contains_key(key)
+        self.index.contains_key(key)
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.index.len()
     }
 }

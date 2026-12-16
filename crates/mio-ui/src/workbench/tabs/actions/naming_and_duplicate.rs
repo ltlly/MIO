@@ -59,17 +59,28 @@ fn truncate_path(path: &str) -> String {
     format!("{head}…")
 }
 
-fn tab_number_used(tabs: &[WorkTab], closed: &[WorkTab], n: usize) -> bool {
-    let exact = n.to_string();
-    let prefix = format!("{n}: ");
-    tabs.iter()
-        .chain(closed)
-        .any(|tab| tab.title == exact || tab.title.starts_with(&prefix))
+fn parse_tab_number_prefix(title: &str) -> Option<usize> {
+    if let Ok(n) = title.parse::<usize>()
+        && n > 0
+        && !title.starts_with('+')
+        && title == n.to_string()
+    {
+        return Some(n);
+    }
+    let (prefix, _) = title.split_once(": ")?;
+    let n = prefix.parse::<usize>().ok()?;
+    (n > 0 && !prefix.starts_with('+') && prefix == n.to_string()).then_some(n)
 }
 
 fn next_unused_tab_number(tabs: &[WorkTab], closed: &[WorkTab]) -> usize {
+    let mut used: HashSet<usize> = HashSet::with_capacity(tabs.len() + closed.len());
+    for tab in tabs.iter().chain(closed) {
+        if let Some(n) = parse_tab_number_prefix(&tab.title) {
+            used.insert(n);
+        }
+    }
     let mut n = 1usize;
-    while tab_number_used(tabs, closed, n) {
+    while used.contains(&n) {
         n = n.saturating_add(1);
     }
     n

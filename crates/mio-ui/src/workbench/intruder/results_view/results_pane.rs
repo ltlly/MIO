@@ -282,11 +282,28 @@ impl IntruderResultsWindow {
                 .and_then(|run| retention_note(run.retention, view.persisted));
             let selected = view.selected;
             let filter_label = result_filter_label(&view.query.applied);
-            let echoed_inputs = match (selected, view.detail_response_raw.as_deref()) {
-                (Some(ordinal), Some(raw)) => view
+            let echoed_inputs = match (selected, view.detail_response_raw.as_ref()) {
+                (Some(ordinal), Some(raw_arc)) => view
                     .query
                     .view_row(ordinal)
-                    .map(|row| find_echoed_payload_labels(raw, &row.payloads))
+                    .map(|row| {
+                        let mut cache = self.cached_echoed.borrow_mut();
+                        if let Some((c_ord, c_raw, c_payloads, c_out)) = cache.as_ref()
+                            && *c_ord == ordinal
+                            && std::sync::Arc::ptr_eq(c_raw, raw_arc)
+                            && *c_payloads == row.payloads
+                        {
+                            return c_out.clone();
+                        }
+                        let computed = find_echoed_payload_labels(raw_arc, &row.payloads);
+                        *cache = Some((
+                            ordinal,
+                            std::sync::Arc::clone(raw_arc),
+                            row.payloads.clone(),
+                            computed.clone(),
+                        ));
+                        computed
+                    })
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };

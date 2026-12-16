@@ -54,15 +54,21 @@ impl Render for ResizeTabBar {
 }
 
 fn ordered_tabs(tabs: &[WorkTab]) -> Vec<&WorkTab> {
+    let mut grouped: HashMap<Uuid, Vec<&WorkTab>> = HashMap::new();
+    for tab in tabs {
+        if let Some(group) = tab.group {
+            grouped.entry(group).or_default().push(tab);
+        }
+    }
     let mut result = Vec::with_capacity(tabs.len());
-    let mut groups = HashSet::new();
     for tab in tabs {
         match tab.group {
-            Some(group) if groups.insert(group) => {
-                // Collapsed members retain their place for navigation and directional close.
-                result.extend(tabs.iter().filter(|tab| tab.group == Some(group)));
+            Some(group) => {
+                if let Some(members) = grouped.remove(&group) {
+                    // Collapsed members retain their place for navigation and directional close.
+                    result.extend(members);
+                }
             }
-            Some(_) => {}
             None => result.push(tab),
         }
     }

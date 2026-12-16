@@ -107,18 +107,33 @@ fn reassign_session(
             .load(std::sync::atomic::Ordering::SeqCst),
         "Intruder RAM 只读保护已启用"
     );
-    let before = dataset.data.mutable_bytes(None)?;
-    let mut staged = dataset.data.clone();
-    let run = staged.bind_resource_pool(staged.run.resource_pool_revision, to, cancel)?;
-    ensure!(
-        staged.mutable_bytes(None)? == before,
-        "Intruder Session 改绑改变逻辑字节数；未提交"
-    );
+    let before = dataset.data.run_mutable_bytes()?;
+    let backup_run = dataset.data.run.clone();
+    let expected = dataset.data.run.resource_pool_revision;
+    let run = match dataset.data.bind_resource_pool(expected, to, cancel) {
+        Ok(run) => run,
+        Err(err) => {
+            dataset.data.run = backup_run;
+            return Err(err);
+        }
+    };
+    let after = dataset.data.run_mutable_bytes()?;
+    if after != before {
+        dataset.data.run = backup_run;
+        bail!("Intruder Session 改绑改变逻辑字节数；未提交");
+    }
     if commit {
-        ensure!(!fail_commit, "injected Session pool delete commit failure");
-        ensure!(!cancel.is_cancelled(), "Intruder 资源池删除已取消");
-        dataset.data = staged;
+        if fail_commit {
+            dataset.data.run = backup_run;
+            bail!("injected Session pool delete commit failure");
+        }
+        if cancel.is_cancelled() {
+            dataset.data.run = backup_run;
+            bail!("Intruder 资源池删除已取消");
+        }
         dataset.run = run;
+    } else {
+        dataset.data.run = backup_run;
     }
     Ok(())
 }

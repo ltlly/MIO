@@ -271,6 +271,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let captured = self.capture_http_notes(window, cx).is_ok();
+        let mut summary_updates: Vec<((Uuid, Uuid), ExtHttpNotes)> =
+            Vec::with_capacity(receipts.len());
         for &(source, item, revision) in receipts {
             let id = (source, item);
             let stored = ExtHttpNotes {
@@ -297,38 +299,41 @@ impl Workbench {
                     });
                 }
             }
-            self.update_http_notes_summary(id, &stored, cx);
+            summary_updates.push((id, stored));
         }
+        self.update_http_notes_summaries_batch(&summary_updates, cx);
         self.history_dirty = true;
     }
 }
 
 pub(super) fn valid_states(ids: &[NoteId], states: &[NoteState]) -> bool {
-    ids.len() == states.len()
-        && ids.iter().all(|id| {
-            states
-                .iter()
-                .filter(|(source, item, revision, _)| {
-                    (*source, *item) == *id && *revision <= i64::MAX as u64
-                })
-                .count()
-                == 1
-        })
+    if ids.len() != states.len() {
+        return false;
+    }
+    let mut state_map: HashMap<NoteId, u64> = HashMap::with_capacity(states.len());
+    for (source, item, revision, _) in states {
+        if *revision > i64::MAX as u64 || state_map.insert((*source, *item), *revision).is_some() {
+            return false;
+        }
+    }
+    ids.iter().all(|id| state_map.contains_key(id))
 }
 
 fn valid_receipts(changes: &[(Uuid, Uuid, u64)], receipts: &[(Uuid, Uuid, u64)]) -> bool {
-    changes.len() == receipts.len()
-        && changes.iter().all(|(source, item, revision)| {
-            receipts
-                .iter()
-                .filter(|(actual_source, actual_item, actual_revision)| {
-                    (*source, *item) == (*actual_source, *actual_item)
-                        && (*actual_revision == *revision
-                            || Some(*actual_revision) == revision.checked_add(1))
-                })
-                .count()
-                == 1
-        })
+    if changes.len() != receipts.len() {
+        return false;
+    }
+    let mut receipt_map: HashMap<(Uuid, Uuid), u64> = HashMap::with_capacity(receipts.len());
+    for &(source, item, revision) in receipts {
+        if receipt_map.insert((source, item), revision).is_some() {
+            return false;
+        }
+    }
+    changes.iter().all(|(source, item, revision)| {
+        receipt_map
+            .get(&(*source, *item))
+            .is_some_and(|&actual| actual == *revision || Some(actual) == revision.checked_add(1))
+    })
 }
 
 pub(in crate::workbench::http_notes) fn effective_common(

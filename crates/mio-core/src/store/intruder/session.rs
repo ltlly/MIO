@@ -228,22 +228,31 @@ impl store::IntruderRepo<&mut ProjectStore> {
                 .load(std::sync::atomic::Ordering::SeqCst),
             "Intruder RAM 只读保护已启用"
         );
-        let before = dataset.data.mutable_bytes(None)?;
-        let mut staged = dataset.data.clone();
-        let mut run = staged.bind_resource_pool(expected, pool_id, cancel)?;
-        let after = staged.mutable_bytes(None)?;
+        let before = dataset.data.run_mutable_bytes()?;
+        let backup_run = dataset.data.run.clone();
+        let mut run = match dataset.data.bind_resource_pool(expected, pool_id, cancel) {
+            Ok(run) => run,
+            Err(err) => {
+                dataset.data.run = backup_run;
+                return Err(err);
+            }
+        };
+        let after = dataset.data.run_mutable_bytes()?;
         let growth = after.saturating_sub(before);
-        ensure!(
-            growth
-                <= self.0.intruder_sessions.quota.saturating_sub(
-                    self.0.intruder_sessions.logical_bytes
-                        + self.0.intruder_sessions.reserved_bytes
-                ),
-            "Intruder Session 配额不足；资源池绑定未改变"
-        );
-        ensure!(!cancel.is_cancelled(), "Intruder 资源池绑定已取消");
+        if growth
+            > self.0.intruder_sessions.quota.saturating_sub(
+                self.0.intruder_sessions.logical_bytes
+                    + self.0.intruder_sessions.reserved_bytes,
+            )
+        {
+            dataset.data.run = backup_run;
+            bail!("Intruder Session 配额不足；资源池绑定未改变");
+        }
+        if cancel.is_cancelled() {
+            dataset.data.run = backup_run;
+            bail!("Intruder 资源池绑定已取消");
+        }
         run.retention = IntruderRetention::Session;
-        dataset.data = staged;
         dataset.run = run.clone();
         dataset.logical_bytes += growth;
         self.0.intruder_sessions.logical_bytes += growth;
@@ -283,25 +292,38 @@ impl store::IntruderRepo<&mut ProjectStore> {
                 .load(std::sync::atomic::Ordering::SeqCst),
             "Intruder RAM 只读保护已启用"
         );
-        let before = dataset.data.mutable_bytes(None)?;
-        let mut staged = dataset.data.clone();
-        let (mut run, prepared) = staged.request_baseline(expected_revision, cancel, prepare)?;
-        let after = staged.mutable_bytes(None)?;
-        let growth = after
-            .checked_sub(before)
-            .context("Intruder 基准请求字节计量回退")?;
+        let before = dataset.data.run_mutable_bytes()?;
+        let backup_run = dataset.data.run.clone();
+        let (mut run, prepared) = match dataset
+            .data
+            .request_baseline(expected_revision, cancel, prepare)
+        {
+            Ok(res) => res,
+            Err(err) => {
+                dataset.data.run = backup_run;
+                return Err(err);
+            }
+        };
+        let after = dataset.data.run_mutable_bytes()?;
+        let Some(growth) = after.checked_sub(before) else {
+            dataset.data.run = backup_run;
+            bail!("Intruder 基准请求字节计量回退");
+        };
         let available = self.0.intruder_sessions.quota.saturating_sub(
             self.0.intruder_sessions.logical_bytes + self.0.intruder_sessions.reserved_bytes,
         );
-        ensure!(
-            growth
-                .checked_add(state_reserve)
-                .is_some_and(|needed| needed <= available),
-            "Intruder Session 状态余量不足；未追加基准请求"
-        );
-        ensure!(!cancel.is_cancelled(), "Intruder 基准请求已取消；未追加");
+        if !growth
+            .checked_add(state_reserve)
+            .is_some_and(|needed| needed <= available)
+        {
+            dataset.data.run = backup_run;
+            bail!("Intruder Session 状态余量不足；未追加基准请求");
+        }
+        if cancel.is_cancelled() {
+            dataset.data.run = backup_run;
+            bail!("Intruder 基准请求已取消；未追加");
+        }
         run.retention = IntruderRetention::Session;
-        dataset.data = staged;
         if dataset.disk_ticket.is_some() {
             dataset.reactivated_baseline = run.baseline.map(|baseline| baseline.ordinal);
         }

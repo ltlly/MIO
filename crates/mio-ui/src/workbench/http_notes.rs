@@ -302,31 +302,32 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let mut receipt_map: HashMap<(Uuid, Uuid), u64> = HashMap::with_capacity(receipts.len());
+        let mut receipt_dup = false;
+        for &(source_id, item_id, revision) in receipts {
+            if receipt_map.insert((source_id, item_id), revision).is_some() {
+                receipt_dup = true;
+                break;
+            }
+        }
         if submitted.len() != receipts.len()
+            || receipt_dup
             || submitted.iter().any(|change| {
-                receipts
-                    .iter()
-                    .filter(|(source_id, item_id, revision)| {
-                        *source_id == change.source_id
-                            && *item_id == change.item_id
-                            && *revision >= change.expected_notes_revision
-                            && *revision <= change.expected_notes_revision.saturating_add(1)
+                receipt_map
+                    .get(&(change.source_id, change.item_id))
+                    .is_none_or(|&revision| {
+                        revision < change.expected_notes_revision
+                            || revision > change.expected_notes_revision.saturating_add(1)
                     })
-                    .count()
-                    != 1
             })
         {
             return Err("项目保存的备注回执不匹配；本地草稿仍保留。".into());
         }
+        let mut summary_updates: Vec<((Uuid, Uuid), ExtHttpNotes)> =
+            Vec::with_capacity(submitted.len());
         for change in submitted {
-            let revision = receipts
-                .iter()
-                .find(|(source_id, item_id, _)| {
-                    *source_id == change.source_id && *item_id == change.item_id
-                })
-                .unwrap()
-                .2;
             let id = (change.source_id, change.item_id);
+            let revision = receipt_map[&id];
             let stored = ExtHttpNotes {
                 revision,
                 text: change.text.clone(),
@@ -342,8 +343,9 @@ impl Workbench {
                 self.http_notes.stored = Some(stored.clone());
                 self.http_notes.error = None;
             }
-            self.update_http_notes_summary(id, &stored, cx);
+            summary_updates.push((id, stored));
         }
+        self.update_http_notes_summaries_batch(&summary_updates, cx);
         let _ = self.capture_http_notes(window, cx);
         self.history_dirty = true;
         cx.notify();
@@ -356,37 +358,66 @@ impl Workbench {
         stored: &ExtHttpNotes,
         cx: &mut Context<Self>,
     ) {
-        let preview: String = stored.text.chars().take(256).collect();
-        if let Some(HistoryRow::ExtProxy(row)) = self.imported_history.row.as_mut()
-            && (row.item.source_id, row.item.id) == id
-            && row.notes_revision <= stored.revision
-        {
-            row.notes_revision = stored.revision;
-            row.notes_preview = preview.clone();
-            row.notes_error = None;
+        self.update_http_notes_summaries_batch(&[(id, stored.clone())], cx);
+    }
+
+    pub(in crate::workbench::http_notes) fn update_http_notes_summaries_batch(
+        &mut self,
+        updates: &[((Uuid, Uuid), ExtHttpNotes)],
+        cx: &mut Context<Self>,
+    ) {
+        if updates.is_empty() {
+            return;
         }
-        self.history.update(cx, |table, cx| {
-            let delegate = table.delegate_mut();
-            if id.0.is_nil()
-                && delegate
-                    .live_notes
-                    .borrow()
-                    .get(&id.1)
-                    .is_none_or(|(revision, _)| *revision <= stored.revision)
-            {
-                delegate
-                    .live_notes
-                    .borrow_mut()
-                    .insert(id.1, (stored.revision, preview.clone()));
-            }
-            for row in delegate.cached_rows_mut() {
-                if let HistoryRow::ExtProxy(row) = row
-                    && (row.item.source_id, row.item.id) == id
+        let mut ext_updates: HashMap<(Uuid, Uuid), (u64, String)> = HashMap::new();
+        let mut live_updates: Vec<(Uuid, u64, String)> = Vec::new();
+        for (id, stored) in updates {
+            let preview: String = stored.text.chars().take(256).collect();
+            if id.0.is_nil() {
+                live_updates.push((id.1, stored.revision, preview));
+            } else {
+                if let Some(HistoryRow::ExtProxy(row)) = self.imported_history.row.as_mut()
+                    && (row.item.source_id, row.item.id) == *id
                     && row.notes_revision <= stored.revision
                 {
                     row.notes_revision = stored.revision;
                     row.notes_preview = preview.clone();
                     row.notes_error = None;
+                }
+                ext_updates
+                    .entry(*id)
+                    .and_modify(|existing| {
+                        if existing.0 <= stored.revision {
+                            *existing = (stored.revision, preview.clone());
+                        }
+                    })
+                    .or_insert((stored.revision, preview));
+            }
+        }
+        self.history.update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            if !live_updates.is_empty() {
+                let mut live_notes = delegate.live_notes.borrow_mut();
+                for (flow_id, revision, preview) in live_updates {
+                    if live_notes
+                        .get(&flow_id)
+                        .is_none_or(|(prev, _)| *prev <= revision)
+                    {
+                        live_notes.insert(flow_id, (revision, preview));
+                    }
+                }
+            }
+            if !ext_updates.is_empty() {
+                for row in delegate.cached_rows_mut() {
+                    if let HistoryRow::ExtProxy(row) = row
+                        && let Some((revision, preview)) =
+                            ext_updates.get(&(row.item.source_id, row.item.id))
+                        && row.notes_revision <= *revision
+                    {
+                        row.notes_revision = *revision;
+                        row.notes_preview = preview.clone();
+                        row.notes_error = None;
+                    }
                 }
             }
             table.refresh(cx);
@@ -430,6 +461,29 @@ impl Workbench {
                 }
             }
         }
+        if !rows.iter().any(|r| matches!(r, HistoryRow::ExtProxy(_))) {
+            return;
+        }
+        let prev_ext: HashMap<(Uuid, Uuid), (u64, String, Option<String>)> = {
+            let delegate = self.history.read(cx).delegate();
+            let mut map = HashMap::new();
+            for prev in delegate
+                .rows
+                .iter()
+                .chain(delegate.selected_rows.values())
+            {
+                if let HistoryRow::ExtProxy(prev) = prev {
+                    map.entry((prev.item.source_id, prev.item.id)).or_insert_with(|| {
+                        (
+                            prev.notes_revision,
+                            prev.notes_preview.clone(),
+                            prev.notes_error.clone(),
+                        )
+                    });
+                }
+            }
+            map
+        };
         for row in rows {
             let HistoryRow::ExtProxy(row) = row else {
                 continue;
@@ -452,19 +506,12 @@ impl Workbench {
                 row.notes_preview = stored.text.chars().take(256).collect();
                 row.notes_error = None;
             }
-            if let Some(HistoryRow::ExtProxy(previous)) = self
-                .history
-                .read(cx)
-                .delegate()
-                .row_by_id(HistoryEntryId::External {
-                    source_id: id.0,
-                    item_id: id.1,
-                })
-                && row.notes_revision < previous.notes_revision
+            if let Some((prev_rev, prev_preview, prev_err)) = prev_ext.get(&id)
+                && row.notes_revision < *prev_rev
             {
-                row.notes_revision = previous.notes_revision;
-                row.notes_preview = previous.notes_preview.clone();
-                row.notes_error = previous.notes_error.clone();
+                row.notes_revision = *prev_rev;
+                row.notes_preview = prev_preview.clone();
+                row.notes_error = prev_err.clone();
             }
         }
     }

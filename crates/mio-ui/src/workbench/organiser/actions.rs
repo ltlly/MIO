@@ -122,9 +122,12 @@ impl Workbench {
         }
 
         let selected_id = self.organiser.selected_id;
-        self.organiser
-            .selected_ids
-            .retain(|id| rows.iter().any(|entry| entry.id == *id));
+        if !self.organiser.selected_ids.is_empty() {
+            let row_ids: HashSet<_> = rows.iter().map(|entry| entry.id).collect();
+            self.organiser
+                .selected_ids
+                .retain(|id| row_ids.contains(id));
+        }
         if let Some(id) = selected_id {
             if self.organiser.selected_ids.is_empty() {
                 self.organiser.selected_ids.insert(id);

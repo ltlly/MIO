@@ -169,17 +169,20 @@ impl Workbench {
                     delegate.live_highlight_errors.borrow_mut().remove(item);
                 }
             }
-            for row in delegate.cached_rows_mut() {
-                if let HistoryRow::ExtProxy(row) = row
-                    && let Some((_, stored)) = selected
-                        .iter()
-                        .find(|(id, _)| *id == (row.item.source_id, row.item.id))
-                {
-                    row.highlight = Some(ExtHttpHighlight {
-                        revision: stored.revision,
-                        color,
-                    });
-                    row.highlight_error = None;
+            let selected_ext: HashMap<(Uuid, Uuid), u64> = selected
+                .iter()
+                .filter(|((source, _), _)| !source.is_nil())
+                .map(|(id, stored)| (*id, stored.revision))
+                .collect();
+            if !selected_ext.is_empty() {
+                for row in delegate.cached_rows_mut() {
+                    if let HistoryRow::ExtProxy(row) = row
+                        && let Some(&revision) =
+                            selected_ext.get(&(row.item.source_id, row.item.id))
+                    {
+                        row.highlight = Some(ExtHttpHighlight { revision, color });
+                        row.highlight_error = None;
+                    }
                 }
             }
             table.refresh(cx);
@@ -423,20 +426,26 @@ fn valid_receipts(
     changes: &[ExtHttpHighlightChange],
     stored: &[(Uuid, Uuid, ExtHttpHighlight)],
 ) -> bool {
-    changes.len() == stored.len()
-        && changes.iter().all(|change| {
-            stored
-                .iter()
-                .filter(|(source, item, value)| {
-                    (*source, *item) == (change.source_id, change.item_id)
-                        && value.color == change.color
-                        && (value.revision == change.expected_highlight_revision
-                            || Some(value.revision)
-                                == change.expected_highlight_revision.checked_add(1))
-                })
-                .count()
-                == 1
-        })
+    if changes.len() != stored.len() {
+        return false;
+    }
+    let mut stored_map: HashMap<(Uuid, Uuid), &ExtHttpHighlight> =
+        HashMap::with_capacity(stored.len());
+    for (source, item, value) in stored {
+        if stored_map.insert((*source, *item), value).is_some() {
+            return false;
+        }
+    }
+    changes.iter().all(|change| {
+        stored_map
+            .get(&(change.source_id, change.item_id))
+            .is_some_and(|value| {
+                value.color == change.color
+                    && (value.revision == change.expected_highlight_revision
+                        || Some(value.revision)
+                            == change.expected_highlight_revision.checked_add(1))
+            })
+    })
 }
 
 #[cfg(test)]

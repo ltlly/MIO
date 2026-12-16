@@ -500,7 +500,7 @@ impl SessionData {
         Ok(total)
     }
 
-    pub(super) fn mutable_bytes(&self, ordinal: Option<u64>) -> Result<u64> {
+    pub(super) fn run_mutable_bytes(&self) -> Result<u64> {
         let mut bytes = 0u64;
         bytes = checked_add_bytes(bytes, self.run.title.len())?;
         bytes = checked_add_bytes(bytes, run_error_len(&self.run.state))?;
@@ -510,45 +510,47 @@ impl SessionData {
         if self.run.baseline.is_some() {
             bytes += 8;
         }
-        for res in self.results.values() {
-            bytes = checked_add_bytes(bytes, res.notes.as_ref().map_or(0, Vec::len))?;
-            bytes += 8 + if res.highlight.is_some() { 8 } else { 0 } + 8;
-        }
-        let Some(ordinal) = ordinal else {
-            return Ok(bytes);
+        Ok(bytes)
+    }
+
+    pub(super) fn result_mutable_bytes(&self, ordinal: u64) -> Result<u64> {
+        let Some(res) = self.results.get(&ordinal) else {
+            return Ok(0);
         };
-        if let Some(res) = self.results.get(&ordinal) {
-            let mut r_bytes = ROW_ACCOUNTING_BYTES + 36 + 8;
-            if res.flow.is_some() {
-                r_bytes += 36;
-            }
-            if let Some(err) = &res.error {
-                r_bytes = checked_add_bytes(r_bytes, err.len())?;
-            }
+        let mut bytes = 0u64;
+        bytes = checked_add_bytes(bytes, res.notes.as_ref().map_or(0, Vec::len))?;
+        bytes = bytes
+            .checked_add(8 + if res.highlight.is_some() { 8 } else { 0 } + 8)
+            .context("Intruder RAM 字节计量溢出")?;
+        let mut r_bytes = ROW_ACCOUNTING_BYTES + 36 + 8;
+        if res.flow.is_some() {
+            r_bytes += 36;
+        }
+        if let Some(err) = &res.error {
+            r_bytes = checked_add_bytes(r_bytes, err.len())?;
+        }
+        bytes = bytes
+            .checked_add(r_bytes)
+            .context("Intruder RAM 字节计量溢出")?;
+        if let Some(flow_id) = res.flow
+            && let Some(flow) = self.flows.get(&flow_id)
+        {
+            let mut f_bytes = ROW_ACCOUNTING_BYTES + 36 + 8 + 8;
+            f_bytes = checked_add_bytes(f_bytes, flow.summary.url.len())?;
+            f_bytes = checked_add_bytes(f_bytes, flow.summary.method.len())?;
+            f_bytes = checked_add_bytes(f_bytes, store::state_code(&flow.summary.state).len())?;
+            f_bytes = checked_add_bytes(f_bytes, flow.summary_json.len())?;
             bytes = bytes
-                .checked_add(r_bytes)
+                .checked_add(f_bytes)
                 .context("Intruder RAM 字节计量溢出")?;
-            if let Some(flow_id) = res.flow
-                && let Some(flow) = self.flows.get(&flow_id)
-            {
-                let mut f_bytes = ROW_ACCOUNTING_BYTES + 36 + 8 + 8;
-                f_bytes = checked_add_bytes(f_bytes, flow.summary.url.len())?;
-                f_bytes = checked_add_bytes(f_bytes, flow.summary.method.len())?;
-                f_bytes =
-                    checked_add_bytes(f_bytes, store::state_code(&flow.summary.state).len())?;
-                f_bytes = checked_add_bytes(f_bytes, flow.summary_json.len())?;
+            for (head, body) in flow.messages.values() {
+                let m_bytes = checked_add_bytes(
+                    checked_add_bytes(ROW_ACCOUNTING_BYTES + 36 + 8, head.len())?,
+                    body.len(),
+                )?;
                 bytes = bytes
-                    .checked_add(f_bytes)
+                    .checked_add(m_bytes)
                     .context("Intruder RAM 字节计量溢出")?;
-                for (head, body) in flow.messages.values() {
-                    let m_bytes = checked_add_bytes(
-                        checked_add_bytes(ROW_ACCOUNTING_BYTES + 36 + 8, head.len())?,
-                        body.len(),
-                    )?;
-                    bytes = bytes
-                        .checked_add(m_bytes)
-                        .context("Intruder RAM 字节计量溢出")?;
-                }
             }
         }
         Ok(bytes)

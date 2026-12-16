@@ -140,18 +140,24 @@ impl Workbench {
                     delegate.live_highlight_errors.borrow_mut().remove(item);
                 }
             }
-            for row in delegate.cached_rows_mut() {
-                if let HistoryRow::ExtProxy(row) = row
-                    && let Some((_, _, stored)) = receipts.iter().find(|(source, item, _)| {
-                        (*source, *item) == (row.item.source_id, row.item.id)
-                    })
-                    && row
-                        .highlight
-                        .as_ref()
-                        .is_none_or(|previous| previous.revision <= stored.revision)
-                {
-                    row.highlight = Some(stored.clone());
-                    row.highlight_error = None;
+            let receipt_ext: HashMap<(Uuid, Uuid), &ExtHttpHighlight> = receipts
+                .iter()
+                .filter(|(source, _, _)| !source.is_nil())
+                .map(|(source, item, stored)| ((*source, *item), stored))
+                .collect();
+            if !receipt_ext.is_empty() {
+                for row in delegate.cached_rows_mut() {
+                    if let HistoryRow::ExtProxy(row) = row
+                        && let Some(&stored) =
+                            receipt_ext.get(&(row.item.source_id, row.item.id))
+                        && row
+                            .highlight
+                            .as_ref()
+                            .is_none_or(|previous| previous.revision <= stored.revision)
+                    {
+                        row.highlight = Some(stored.clone());
+                        row.highlight_error = None;
+                    }
                 }
             }
             table.refresh(cx);
@@ -225,6 +231,24 @@ impl Workbench {
                 }
             }
         }
+        if !rows.iter().any(|r| matches!(r, HistoryRow::ExtProxy(_))) {
+            return;
+        }
+        let prev_ext: HashMap<(Uuid, Uuid), (Option<ExtHttpHighlight>, Option<String>)> = {
+            let delegate = self.history.read(cx).delegate();
+            let mut map = HashMap::new();
+            for prev in delegate
+                .rows
+                .iter()
+                .chain(delegate.selected_rows.values())
+            {
+                if let HistoryRow::ExtProxy(prev) = prev {
+                    map.entry((prev.item.source_id, prev.item.id))
+                        .or_insert_with(|| (prev.highlight.clone(), prev.highlight_error.clone()));
+                }
+            }
+            map
+        };
         for row in rows {
             let HistoryRow::ExtProxy(row) = row else {
                 continue;
@@ -236,22 +260,14 @@ impl Workbench {
                     color: draft.color,
                 });
                 row.highlight_error = draft.error.clone();
-            } else if let Some(HistoryRow::ExtProxy(previous)) = self
-                .history
-                .read(cx)
-                .delegate()
-                .row_by_id(HistoryEntryId::External {
-                    source_id: id.0,
-                    item_id: id.1,
-                })
-                && let Some(stored) = &previous.highlight
+            } else if let Some((Some(stored), prev_err)) = prev_ext.get(&id)
                 && row
                     .highlight
                     .as_ref()
                     .is_some_and(|next| next.revision < stored.revision)
             {
                 row.highlight = Some(stored.clone());
-                row.highlight_error = previous.highlight_error.clone();
+                row.highlight_error = prev_err.clone();
             }
         }
     }

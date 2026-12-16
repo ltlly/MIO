@@ -138,12 +138,57 @@ impl<S: std::ops::Deref<Target = ProjectStore>> store::IntruderRepo<S> {
             .context("Intruder Session 不存在")?;
         let transaction = self.0.connection.unchecked_transaction()?;
         validate_ticket(&transaction, self.0.id, dataset)?;
-        let result = query(&|row| {
-            if let IntruderResultOutcome::Flow(summary) = &row.outcome {
-                self.validate_session_disk_flow(dataset, summary.id, false)?;
+        let any_disk_flows: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM flows)",
+            [],
+            |row| row.get(0),
+        )?;
+        let result = if !any_disk_flows {
+            query(&|_| Ok(()))?
+        } else {
+            let flow_count: i64 =
+                transaction.query_row("SELECT count(*) FROM flows", [], |row| row.get(0))?;
+            if dataset.data.flows.len() > 256
+                && usize::try_from(flow_count)
+                    .is_ok_and(|c| c <= dataset.data.flows.len().saturating_mul(4))
+            {
+                let mut disk_ids = std::collections::HashSet::with_capacity(flow_count as usize);
+                let mut stmt = transaction.prepare("SELECT id FROM flows")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    if let Ok(raw) = row.get_ref(0)?.as_str()
+                        && let Ok(id) = Uuid::parse_str(raw)
+                    {
+                        disk_ids.insert(id);
+                    }
+                }
+                drop(rows);
+                drop(stmt);
+                query(&|row| {
+                    if let IntruderResultOutcome::Flow(summary) = &row.outcome
+                        && disk_ids.contains(&summary.id)
+                    {
+                        self.validate_session_disk_flow(dataset, summary.id, false)?;
+                    }
+                    Ok(())
+                })?
+            } else {
+                let mut has_stmt =
+                    transaction.prepare("SELECT EXISTS(SELECT 1 FROM flows WHERE id=?1)")?;
+                let has_stmt = std::cell::RefCell::new(&mut has_stmt);
+                query(&|row| {
+                    if let IntruderResultOutcome::Flow(summary) = &row.outcome {
+                        let exists: bool = has_stmt
+                            .borrow_mut()
+                            .query_row([summary.id.to_string()], |r| r.get(0))?;
+                        if exists {
+                            self.validate_session_disk_flow(dataset, summary.id, false)?;
+                        }
+                    }
+                    Ok(())
+                })?
             }
-            Ok(())
-        })?;
+        };
         transaction.commit()?;
         Ok(result)
     }
