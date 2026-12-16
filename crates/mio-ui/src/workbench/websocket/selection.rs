@@ -420,6 +420,27 @@ impl Workbench {
                 self.websocket.dirty = true;
                 self.has_traffic = true;
             }
+            Event::WebSocketHistoryDeleted {
+                project,
+                deleted_ids,
+                result,
+                ..
+            } if self.project == Some(project) => match result {
+                Ok(_) => {
+                    if !deleted_ids.is_empty() {
+                        self.websocket.table.update(cx, |table, _| {
+                            let delegate = table.delegate_mut();
+                            for id in &deleted_ids {
+                                delegate.deleted_ids.remove(id);
+                            }
+                        });
+                    }
+                }
+                Err(error) => {
+                    self.websocket.dirty = true;
+                    self.fail(error, cx);
+                }
+            },
             Event::WebSocketHistoryPage {
                 project,
                 query_revision,
@@ -1073,7 +1094,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.transition.is_some() || self.project.is_none() || ids.is_empty() {
+        let Some(project) = self.project else {
+            return;
+        };
+        if self.transition.is_some() || ids.is_empty() {
             return;
         }
         if ids.len() == 1 {
@@ -1093,6 +1117,18 @@ impl Workbench {
         } else {
             self.websocket.clear_multi_selection();
         }
+        if self.backend_available() {
+            for chunk in ids.chunks(10_000) {
+                let _ = self.enqueue(
+                    Command::DeleteWebSocketHistory {
+                        project,
+                        operation_id: Uuid::new_v4(),
+                        message_ids: chunk.to_vec(),
+                    },
+                    cx,
+                );
+            }
+        }
         let mut removed_count = 0usize;
         self.websocket.table.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
@@ -1108,7 +1144,10 @@ impl Workbench {
             table.refresh(cx);
         });
         self.error = None;
-        self.status = format!("已批量删除 {} 条选中的 WebSocket 历史条目。", removed_count.max(ids.len()));
+        self.status = format!(
+            "已批量删除 {} 条选中的 WebSocket 历史条目。",
+            removed_count.max(ids.len())
+        );
         cx.notify();
     }
 }

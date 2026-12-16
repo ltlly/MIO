@@ -191,6 +191,8 @@ impl Workbench {
         self.query_revision = revision;
         self.history_loading = true;
         self.history_dirty = false;
+        self.auto_history_refresh_task = None;
+        self.last_auto_history_query = Some(std::time::Instant::now());
         self.history.update(cx, |state, cx| {
             state.delegate_mut().loading = true;
             cx.notify();

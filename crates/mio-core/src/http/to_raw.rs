@@ -1,12 +1,11 @@
 use super::*;
 
-fn write_message(
-    mut raw: Vec<u8>,
+fn write_headers_into(
+    raw: &mut Vec<u8>,
     fields: &[Header],
-    body: &[u8],
     trailers: &[Header],
     frame_chunked_without_trailers: bool,
-) -> Vec<u8> {
+) -> bool {
     let chunked = !trailers.is_empty() || (frame_chunked_without_trailers && is_chunked(fields));
     for field in fields {
         if chunked
@@ -24,9 +23,19 @@ fn write_message(
         raw.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
     }
     raw.extend_from_slice(b"\r\n");
+    chunked
+}
+
+pub(crate) fn append_body_into(
+    raw: &mut Vec<u8>,
+    body: &[u8],
+    trailers: &[Header],
+    chunked: bool,
+) {
     if chunked {
         if !body.is_empty() {
-            raw.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+            use std::io::Write as _;
+            let _ = write!(raw, "{:x}\r\n", body.len());
             raw.extend_from_slice(body);
             raw.extend_from_slice(b"\r\n");
         }
@@ -41,7 +50,58 @@ fn write_message(
     } else {
         raw.extend_from_slice(body);
     }
-    raw
+}
+
+pub(crate) fn write_request_head_into(
+    method: &str,
+    url: &str,
+    version: HttpVersion,
+    headers: &[Header],
+    trailers: &[Header],
+    raw: &mut Vec<u8>,
+) -> bool {
+    raw.clear();
+    let target = Url::parse(url)
+        .ok()
+        .and_then(|_| absolute_request_target(url));
+    let target_str = target.as_deref().unwrap_or(url);
+    raw.extend_from_slice(method.as_bytes());
+    raw.push(b' ');
+    raw.extend_from_slice(target_str.as_bytes());
+    raw.push(b' ');
+    raw.extend_from_slice(version.as_str().as_bytes());
+    raw.extend_from_slice(b"\r\n");
+    if version == HttpVersion::Http2
+        && !headers
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("host"))
+        && let Some(host) = host_header_for_http2(url)
+    {
+        raw.extend_from_slice(host.name.as_bytes());
+        raw.extend_from_slice(b": ");
+        raw.extend_from_slice(&host.value);
+        raw.extend_from_slice(b"\r\n");
+    }
+    write_headers_into(raw, headers, trailers, true)
+}
+
+pub(crate) fn write_response_head_into(
+    version: HttpVersion,
+    status: u16,
+    reason_phrase: Option<&[u8]>,
+    headers: &[Header],
+    trailers: &[Header],
+    raw: &mut Vec<u8>,
+) -> bool {
+    use std::io::Write as _;
+    raw.clear();
+    let _ = write!(raw, "{} {}", version.as_str(), status);
+    if let Some(reason) = reason_phrase.filter(|r| !r.is_empty()) {
+        raw.push(b' ');
+        raw.extend_from_slice(reason);
+    }
+    raw.extend_from_slice(b"\r\n");
+    write_headers_into(raw, headers, trailers, false)
 }
 
 fn host_header_for_http2(url: &str) -> Option<Header> {
@@ -61,50 +121,29 @@ fn host_header_for_http2(url: &str) -> Option<Header> {
 }
 
 pub fn request_to_raw(request: &HttpRequest) -> Vec<u8> {
-    let target = Url::parse(&request.url)
-        .ok()
-        .and_then(|_| absolute_request_target(&request.url))
-        .unwrap_or_else(|| request.url.clone());
-    let mut start_line = format!(
-        "{} {} {}\r\n",
-        request.method,
-        target,
-        request.version.as_str()
-    )
-    .into_bytes();
-    if request.version == HttpVersion::Http2
-        && !request
-            .headers
-            .iter()
-            .any(|field| field.name.eq_ignore_ascii_case("host"))
-        && let Some(host) = host_header_for_http2(&request.url)
-    {
-        start_line.extend_from_slice(host.name.as_bytes());
-        start_line.extend_from_slice(b": ");
-        start_line.extend_from_slice(&host.value);
-        start_line.extend_from_slice(b"\r\n");
-    }
-    write_message(
-        start_line,
+    let mut raw = Vec::with_capacity(request.body.len() + 256);
+    let chunked = write_request_head_into(
+        &request.method,
+        &request.url,
+        request.version,
         &request.headers,
-        &request.body,
         &request.trailers,
-        true,
-    )
+        &mut raw,
+    );
+    append_body_into(&mut raw, &request.body, &request.trailers, chunked);
+    raw
 }
 
 pub fn response_to_raw(response: &HttpResponse) -> Vec<u8> {
-    let mut start_line = format!("{} {}", response.version.as_str(), response.status).into_bytes();
-    if let Some(reason) = response.reason_phrase.as_deref().filter(|r| !r.is_empty()) {
-        start_line.push(b' ');
-        start_line.extend_from_slice(reason);
-    }
-    start_line.extend_from_slice(b"\r\n");
-    write_message(
-        start_line,
+    let mut raw = Vec::with_capacity(response.body.len() + 256);
+    let chunked = write_response_head_into(
+        response.version,
+        response.status,
+        response.reason_phrase.as_deref(),
         &response.headers,
-        &response.body,
         &response.trailers,
-        false,
-    )
+        &mut raw,
+    );
+    append_body_into(&mut raw, &response.body, &response.trailers, chunked);
+    raw
 }

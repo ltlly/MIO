@@ -482,8 +482,9 @@ fn write_capture_inner(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let fast_new_import = imported_meta.is_some() && previous.is_none();
-    let before = if fast_new_import {
+    let is_new = previous.is_none();
+    let fast_new_import = imported_meta.is_some() && is_new;
+    let before = if is_new {
         None
     } else {
         read_response_head(tx, &id, 1)?
@@ -668,6 +669,8 @@ fn write_capture_inner(
     let proxy_capture_number = if is_proxy {
         if let Some(meta) = imported_meta {
             Some(meta.capture_number)
+        } else if is_new {
+            Some(allocate_proxy_capture_number(tx)? )
         } else {
             match existing_proxy_capture_number(tx, record.summary.id, stored_meta.as_ref())? {
                 Some(num) => Some(num),
@@ -677,14 +680,19 @@ fn write_capture_inner(
     } else {
         None
     };
-    let prev_req_head: Option<OwnedRequestHead> = if is_proxy && !fast_new_import {
-        if let Some((bytes, _)) = read_message(tx, &id, 2)? {
-            Some(serde_json::from_slice(&bytes)?)
-        } else if let Some((bytes, _)) = read_message(tx, &id, 0)? {
-            Some(serde_json::from_slice(&bytes)?)
-        } else {
-            None
-        }
+    let prev_req_head: Option<OwnedRequestHead> = if is_proxy && !is_new {
+        let raw_head: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END
+                 FROM messages WHERE flow=?1 AND side IN (2, 0) ORDER BY side DESC LIMIT 1",
+                params![&id, MAX_MESSAGE_HEAD_BYTES],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        raw_head
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
     } else {
         None
     };
@@ -722,20 +730,55 @@ fn write_capture_inner(
             .or_else(|| stored_meta.as_ref().map(|s| s.metadata.time_known));
         request_head.capture_number = proxy_capture_number;
     }
-    let same_request = !fast_new_import
-        && read_message(tx, &id, 0)?.map(request_from_parts).transpose()?.as_ref() == Some(&record.request);
-    let write_request = if same_request || fast_new_import {
-        put_current_message
+    let req_head_bytes = serde_json::to_vec(&request_head)?;
+    if is_new {
+        put_current_message(tx, &id, 0, &req_head_bytes, &record.request.body)?;
     } else {
-        put_message
-    };
-    write_request(
-        tx,
-        &id,
-        0,
-        &serde_json::to_vec(&request_head)?,
-        &record.request.body,
-    )?;
+        let existing_req_raw: Option<(Vec<u8>, Vec<u8>, u8)> = tx
+            .query_row(
+                "SELECT CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END, body, body_codec
+                 FROM messages WHERE flow=?1 AND side=0",
+                params![&id, MAX_MESSAGE_HEAD_BYTES],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (same_request, head_identical) = match existing_req_raw {
+            Some((existing_head_bytes, existing_stored_body, existing_codec)) => {
+                let head_eq = existing_head_bytes == req_head_bytes;
+                let req_eq = if existing_codec == BODY_CODEC_RAW
+                    && existing_stored_body.is_empty()
+                    && record.request.body.is_empty()
+                {
+                    head_eq
+                        || request_from_parts((existing_head_bytes, Vec::new()))?
+                            == record.request
+                } else {
+                    let body = decode_message_body(
+                        existing_codec,
+                        &existing_stored_body,
+                        crate::http::MAX_BODY,
+                    )?;
+                    if head_eq {
+                        body == record.request.body
+                    } else {
+                        request_from_parts((existing_head_bytes, body))? == record.request
+                    }
+                };
+                (req_eq, head_eq)
+            }
+            None => (false, false),
+        };
+        if !(same_request && head_identical) {
+            let write_request = if same_request {
+                put_current_message
+            } else {
+                put_message
+            };
+            write_request(tx, &id, 0, &req_head_bytes, &record.request.body)?;
+        }
+    }
+    let mut written_resp_head_bytes: Option<Vec<u8>> = None;
+    let mut wrote_orig_response = false;
     if let Some(response) = &record.response {
         let (mime, title_analysis) = if is_proxy { response_history_values(response, &record.request.method) } else { (String::new(), Ok(String::new())) };
         let (title, title_error) = match title_analysis {
@@ -757,13 +800,16 @@ fn write_capture_inner(
                 head.title_error = title_error.as_deref();
                 head.response_received_ms = recv_ms;
             }
-            put_current_message(tx, &id, 1, &serde_json::to_vec(&head)?, &response.body)?;
+            let resp_head_bytes = serde_json::to_vec(&head)?;
+            put_current_message(tx, &id, 1, &resp_head_bytes, &response.body)?;
+            written_resp_head_bytes = Some(resp_head_bytes);
             let had_original: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE flow=?1 AND side=3)",
                 [&id],
                 |row| row.get(0),
             )?;
             if stream.head_was_edited(response) || had_original {
+                wrote_orig_response = true;
                 head.status = stream.original_status;
                 head.version = stream.original_version;
                 head.headers = &stream.original_headers;
@@ -804,21 +850,30 @@ fn write_capture_inner(
                 head.title_error = title_error.as_deref();
                 head.response_received_ms = recv_ms;
             }
-            let same_response = !fast_new_import && {
-                let mut current_response = response.clone();
-                if current_response.reason_phrase.is_none() {
-                    current_response.reason_phrase = effective_reason_phrase.map(<[u8]>::to_vec);
-                }
-                read_message(tx, &id, 1)?.map(response_from_parts).transpose()?.as_ref() == Some(&current_response)
-            };
-            let write_response = if same_response || fast_new_import {
+            let resp_head_bytes = serde_json::to_vec(&head)?;
+            let same_response = !is_new
+                && before.is_some()
+                && {
+                    let mut current_response = response.clone();
+                    if current_response.reason_phrase.is_none() {
+                        current_response.reason_phrase =
+                            effective_reason_phrase.map(<[u8]>::to_vec);
+                    }
+                    read_message(tx, &id, 1)?
+                        .map(response_from_parts)
+                        .transpose()?
+                        .as_ref()
+                        == Some(&current_response)
+                };
+            let write_response = if is_new || before.is_none() || same_response {
                 put_current_message
             } else {
                 put_message
             };
-            write_response(tx, &id, 1, &serde_json::to_vec(&head)?, &response.body)?;
+            write_response(tx, &id, 1, &resp_head_bytes, &response.body)?;
+            written_resp_head_bytes = Some(resp_head_bytes);
         }
-    } else {
+    } else if !is_new && before.is_some() {
         provenance::materialize_before_message_change(tx, &id, 1, None)?;
         tx.execute(
             "INSERT OR IGNORE INTO messages(flow, side, head, body, body_codec) SELECT flow, 3, head, body, body_codec FROM messages WHERE flow=?1 AND side=1",
@@ -827,12 +882,37 @@ fn write_capture_inner(
         tx.execute("DELETE FROM messages WHERE flow=?1 AND side=1", [&id])?;
     }
     if is_proxy {
-        let mut metadata = ext_archive::http_query::live_row_metadata_with_stored(
-            tx,
-            &record.summary,
-            listener_port,
-            stored_meta.as_ref(),
-        )?;
+        let effective_port = previous.and_then(|(_, p)| p).or(listener_port);
+        let has_orig = wrote_orig_response
+            || (!is_new
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE flow=?1 AND side IN (2, 3))",
+                    [&id],
+                    |row| row.get::<_, bool>(0),
+                )?);
+        let mut metadata = if !has_orig {
+            let req_cur: OwnedRequestHead = serde_json::from_slice(&req_head_bytes)?;
+            let resp_cur: Option<OwnedResponseHead> = written_resp_head_bytes
+                .as_deref()
+                .map(serde_json::from_slice)
+                .transpose()?;
+            ext_archive::http_query::live_row_metadata_from_parts(
+                &record.summary,
+                effective_port,
+                stored_meta.as_ref(),
+                Some(req_cur),
+                None,
+                resp_cur,
+                None,
+            )?
+        } else {
+            ext_archive::http_query::live_row_metadata_with_stored(
+                tx,
+                &record.summary,
+                listener_port,
+                stored_meta.as_ref(),
+            )?
+        };
         if metadata.capture_number.is_none() {
             metadata.capture_number = proxy_capture_number;
         }

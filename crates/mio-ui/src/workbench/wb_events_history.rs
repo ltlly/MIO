@@ -91,6 +91,7 @@ impl Workbench {
             | Event::ExtRepeaterOpened { .. }
             | Event::ExtMessages { .. }) => self.on_ext_event(event, window, cx),
             event @ (Event::WebSocketHistoryChanged { .. }
+            | Event::WebSocketHistoryDeleted { .. }
             | Event::WebSocketHistoryPage { .. }
             | Event::WebSocketHistoryError { .. }
             | Event::WebSocketDetail { .. }
@@ -228,11 +229,7 @@ impl Workbench {
                 total,
                 rows,
             } if self.project == Some(project) && query_revision == self.query_revision => {
-                for row in &rows {
-                    if let Some(summary) = row.live() {
-                        self.record_logger_flow(summary);
-                    }
-                }
+                self.record_logger_flows_batch(&rows);
                 let pending = self.http_filter.pending_query();
                 let applied = self.apply_http_history_page(offset, total, rows, None, window, cx);
                 if let Some(query) = pending.filter(|query| {
@@ -395,19 +392,15 @@ impl Workbench {
                             if !result.live_numbers.is_empty() || !result.row_metadata.is_empty() {
                                 self.history.update(cx, |table, _| {
                                     let delegate = table.delegate_mut();
-                                    for (flow_id, number) in &result.live_numbers {
-                                        delegate.live_numbers.insert(*flow_id, *number);
+                                    for (flow_id, number) in result.live_numbers {
+                                        delegate.live_numbers.insert(flow_id, number);
                                     }
-                                    for (entry_id, meta) in &result.row_metadata {
-                                        delegate.row_metadata.insert(*entry_id, meta.clone());
+                                    for (entry_id, meta) in result.row_metadata {
+                                        delegate.row_metadata.insert(entry_id, meta);
                                     }
                                 });
                             }
-                            for row in &result.rows {
-                                if let Some(summary) = row.live() {
-                                    self.record_logger_flow(summary);
-                                }
-                            }
+                            self.record_logger_flows_batch(&result.rows);
                             self.apply_http_history_page(
                                 query.offset,
                                 result.total,
@@ -423,12 +416,15 @@ impl Workbench {
                     }
                     Err(error) => Err(error),
                 };
+                let applied_ok = applied.is_ok();
                 self.complete_http_filter_query(&query, applied, cx);
-                let sort = self.http_filter.sort;
-                self.history.update(cx, |table, cx| {
-                    table.delegate_mut().apply_sort(sort);
-                    table.refresh(cx);
-                });
+                if !applied_ok {
+                    let sort = self.http_filter.sort;
+                    self.history.update(cx, |table, cx| {
+                        table.delegate_mut().apply_sort(sort);
+                        table.refresh(cx);
+                    });
+                }
             }
             _ => {}
         }

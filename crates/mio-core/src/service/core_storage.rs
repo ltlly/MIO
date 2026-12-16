@@ -31,54 +31,40 @@ impl State {
         }
     }
 
-    pub(super) fn flush_provenance_for(&mut self, flow_id: FlowId, terminal: bool) {
+    pub(super) fn flush_provenance_for(&mut self, record: &FlowRecord, terminal: bool) {
+        let flow_id = record.summary.id;
         let Some(mut prov) = self.storage.provenance.get(flow_id) else {
             return;
         };
+        let (has_orig_req, has_orig_resp) = self
+            .store
+            .flows()
+            .original_sides_present(flow_id)
+            .unwrap_or((false, false));
         if !terminal {
-            let has_persisted_edit = self
-                .store
-                .flows()
-                .original(flow_id)
-                .ok()
-                .is_some_and(|o| o.request.is_some() || o.response.is_some());
-            if has_persisted_edit {
+            if has_orig_req || has_orig_resp {
                 let _ = self.store.flows_mut().put_provenance(flow_id, &prov);
             }
             return;
         }
-        if let Ok(Some(record)) = self.store.flows().read_optional(flow_id) {
-            if prov
+        if !has_orig_req
+            && prov
                 .request_steps
                 .first()
                 .is_some_and(|first| first.request == record.request)
-                && self
-                    .store
-                    .flows()
-                    .original(flow_id)
-                    .ok()
-                    .and_then(|o| o.request)
-                    .is_none()
-            {
-                prov.request_steps.clear();
-            }
-            if let Some(resp) = &record.response
-                && prov
-                    .response_steps
-                    .first()
-                    .is_some_and(|first| &first.response == resp)
-                && self
-                    .store
-                    .flows()
-                    .original(flow_id)
-                    .ok()
-                    .and_then(|o| o.response)
-                    .is_none()
-            {
-                prov.response_steps.clear();
-            }
+        {
+            prov.request_steps.clear();
         }
-        if self.store.flows_mut().put_provenance(flow_id, &prov).is_ok() && terminal {
+        if !has_orig_resp
+            && let Some(resp) = &record.response
+            && prov
+                .response_steps
+                .first()
+                .is_some_and(|first| &first.response == resp)
+        {
+            prov.response_steps.clear();
+        }
+        if self.store.flows_mut().put_provenance(flow_id, &prov).is_ok() {
             self.storage.provenance.remove(flow_id);
         } else {
             self.storage.provenance.set(flow_id, prov);
@@ -159,7 +145,7 @@ impl State {
             self.storage.recovery.push_back(record.clone().into());
             self.storage_failed(error);
         } else {
-            self.flush_provenance_for(record.summary.id, true);
+            self.flush_provenance_for(record, true);
         }
         result
     }
@@ -207,7 +193,7 @@ impl State {
                 record.summary.state,
                 FlowState::Pending | FlowState::Intercepted
             );
-            self.flush_provenance_for(record.summary.id, terminal);
+            self.flush_provenance_for(record, terminal);
         }
         result
     }
@@ -227,6 +213,7 @@ impl State {
         self.intruder.cancel_all();
         self.ws_repeater.cancel_all();
         self.sequencer.cancel_all();
+        self.audit.clear_pending_passive();
         self.audit.cancel_all();
         self.collaborator.cancel_all();
     }

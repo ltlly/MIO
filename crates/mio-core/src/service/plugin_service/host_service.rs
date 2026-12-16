@@ -517,6 +517,7 @@ impl State {
                 let mut emitted_state = None;
                 let result: Result<ServiceResult> = (|| {
                     self.require_saved()?;
+                    self.flush_pending_passive_audit();
                     let mut state = self.store.audit().read_state()?;
                     let resp = flow_id
                         .and_then(|id| self.read_flow(id).ok())

@@ -133,17 +133,19 @@ impl State {
         {
             return;
         }
-        let persisted = self.store.flows().read_optional(record.summary.id).ok().flatten();
-        if persisted
-            .as_ref()
-            .is_none_or(|stored| stored.summary.revision < record.summary.revision)
-        {
+        let persisted_rev = self
+            .store
+            .flows()
+            .flow_revision(record.summary.id)
+            .ok()
+            .flatten();
+        if persisted_rev.is_none_or(|rev| rev < record.summary.revision) {
             return;
         }
         let Some(response) = record.response.as_ref() else {
             return;
         };
-        let Ok(audit_state) = self.store.audit().read_state() else {
+        let Ok((audit_state, _)) = self.store.audit().read_state_cached() else {
             return;
         };
         let scope = self
@@ -260,6 +262,7 @@ impl State {
         {
             return;
         }
+        self.flush_pending_passive_audit();
         let Ok(mut state) = self.store.audit().read_state() else {
             return;
         };

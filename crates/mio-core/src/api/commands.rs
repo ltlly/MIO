@@ -279,6 +279,15 @@ pub enum Command {
         limit: usize,
         selected_message_id: Option<Uuid>,
     },
+    DeleteWebSocketHistory {
+        project: ProjectKey,
+        operation_id: Uuid,
+        message_ids: Vec<Uuid>,
+    },
+    ClearWebSocketHistory {
+        project: ProjectKey,
+        operation_id: Uuid,
+    },
     ReadWebSocket {
         project: ProjectKey,
         selection_revision: u64,

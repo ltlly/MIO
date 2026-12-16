@@ -246,8 +246,7 @@ impl Workbench {
                         && !view.history_loading
                         && view.is_http_history_visible(cx)
                     {
-                        let offset = view.history.read(cx).delegate().offset;
-                        view.query_history(offset, window, cx);
+                        view.maybe_auto_refresh_history(window, cx);
                     }
                 });
             });

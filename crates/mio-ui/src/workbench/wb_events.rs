@@ -46,6 +46,7 @@ impl Workbench {
             | Event::ExtRepeaterOpened { .. }
             | Event::ExtMessages { .. }
             | Event::WebSocketHistoryChanged { .. }
+            | Event::WebSocketHistoryDeleted { .. }
             | Event::WebSocketHistoryPage { .. }
             | Event::WebSocketHistoryError { .. }
             | Event::WebSocketDetail { .. }
@@ -254,6 +255,8 @@ impl Workbench {
                 self.clear_history_detail(window, cx);
                 self.history_loading = false;
                 self.history_dirty = true;
+                self.auto_history_refresh_task = None;
+                self.last_auto_history_query = None;
                 self.websocket.reset(window, cx);
                 self.has_traffic = false;
                 self.query_revision += 1;

@@ -1054,3 +1054,175 @@ fn filter_script_pending_recovery_uses_first_request_and_first_response_and_reje
             .contains("缺少原始请求")
     );
 }
+
+#[test]
+fn cached_live_index_parallel_search_delta_invalidation_and_global_boundary_snippets() {
+    use std::io::Write;
+
+    let mut store = ProjectStore::create(None).unwrap();
+    let path = store.query_path();
+    let cancel = CancellationToken::new();
+
+    // Create 60 flows (> parallel batch threshold) with mixed text, gzip, unknown-CT, and parameterized bodies.
+    let mut records = Vec::new();
+    for idx in 0..60usize {
+        let url = if idx % 3 == 0 {
+            format!("http://example.invalid/item/{idx}?p={idx}")
+        } else {
+            format!("http://example.invalid/item/{idx}")
+        };
+        let mut row = live(&url, Some(200), 100 + idx as i64, TrafficSource::Proxy);
+        if idx == 5 {
+            // Gzip-compressed body containing needle
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(b"compressed-secret-needle-xyz").unwrap();
+            let gz = enc.finish().unwrap();
+            row.response.as_mut().unwrap().headers = vec![
+                crate::Header {
+                    name: "Content-Type".into(),
+                    value: b"text/plain".to_vec(),
+                },
+                crate::Header {
+                    name: "Content-Encoding".into(),
+                    value: b"gzip".to_vec(),
+                },
+            ];
+            row.response.as_mut().unwrap().body = gz;
+            row.summary.response_bytes = row.response.as_ref().unwrap().body.len() as u64;
+        } else if idx % 4 == 0 {
+            // Match right at byte 0 of body to test header/body boundary snippet accuracy
+            row.response.as_mut().unwrap().headers = vec![crate::Header {
+                name: "X-Edge".into(),
+                value: b"head-marker".to_vec(),
+            }];
+            row.response.as_mut().unwrap().body =
+                format!("secret-needle-xyz-body-{idx}").into_bytes();
+            row.summary.response_bytes = row.response.as_ref().unwrap().body.len() as u64;
+        } else {
+            // No Content-Type header (exercises CachedMime::NeedsBodyCheck + OnceLock cache)
+            row.response.as_mut().unwrap().headers.clear();
+            row.response.as_mut().unwrap().body = format!("plain-body-{idx}").into_bytes();
+            row.summary.response_bytes = row.response.as_ref().unwrap().body.len() as u64;
+        }
+        store.put(&row).unwrap();
+        records.push(row);
+    }
+
+    let mut q = query(&store);
+    q.limit = 500;
+    q.filter.search_term = "secret-needle-xyz".into();
+    q.filter.mime_types = [true, true, true, false, true, false, true, true];
+
+    // 1. Cold parallel search + cache build matches uncached query identically.
+    let v1 = store.snapshot_history_version().unwrap();
+    let (res1, idx1) =
+        super::super::http_history_snapshot_cached(&path, &q, &[], None, &cancel).unwrap();
+    let idx1 = idx1.expect("live-only query must return cached index");
+    let uncached1 = store.query_http_history(&q, &cancel).unwrap();
+    assert_eq!(res1.total, 16); // 15 multiples of 4 + idx 5 (gzip)
+    assert_eq!(res1.total, uncached1.total);
+    assert_eq!(
+        res1.rows.iter().map(HistoryRow::id).collect::<Vec<_>>(),
+        uncached1.rows.iter().map(HistoryRow::id).collect::<Vec<_>>()
+    );
+
+    // 2. Toggle negative_search reuses cached raw search results accurately.
+    let mut q_neg = q.clone();
+    q_neg.filter.negative_search = true;
+    let (res_neg, _) = super::super::http_history_snapshot_cached(
+        &path,
+        &q_neg,
+        &[],
+        Some((idx1.clone(), Vec::new())),
+        &cancel,
+    )
+    .unwrap();
+    let uncached_neg = store.query_http_history(&q_neg, &cancel).unwrap();
+    assert_eq!(res_neg.total, uncached_neg.total);
+    assert_eq!(res_neg.total, 60 - 16);
+
+    // 3. Add a new matching flow AND mutate an existing non-matching flow into a match;
+    // incremental delta invalidation must update both search cache and materialized row cache.
+    let mut new_hit = live(
+        "http://example.invalid/new-hit",
+        Some(201),
+        900,
+        TrafficSource::Proxy,
+    );
+    new_hit.response.as_mut().unwrap().body = b"fresh secret-needle-xyz".to_vec();
+    new_hit.summary.response_bytes = new_hit.response.as_ref().unwrap().body.len() as u64;
+    store.put(&new_hit).unwrap();
+
+    let mut mutated = records[1].clone();
+    mutated.summary.revision += 1;
+    mutated.response.as_mut().unwrap().body = b"now contains secret-needle-xyz".to_vec();
+    mutated.summary.response_bytes = mutated.response.as_ref().unwrap().body.len() as u64;
+    store.put(&mutated).unwrap();
+
+    let v2 = store.snapshot_history_version().unwrap();
+    let deltas = store.proxy_history_deltas_since(v1, v2).unwrap();
+    assert!(deltas.contains(&new_hit.summary.id));
+    assert!(deltas.contains(&mutated.summary.id));
+
+    let (res2, idx2) = super::super::http_history_snapshot_cached(
+        &path,
+        &q,
+        &[],
+        Some((idx1, deltas)),
+        &cancel,
+    )
+    .unwrap();
+    let _idx2 = idx2.expect("delta query must return updated index");
+    let uncached2 = store.query_http_history(&q, &cancel).unwrap();
+    assert_eq!(res2.total, 18);
+    assert_eq!(res2.total, uncached2.total);
+    assert_eq!(
+        res2.rows.iter().map(HistoryRow::id).collect::<Vec<_>>(),
+        uncached2.rows.iter().map(HistoryRow::id).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        res2.row_metadata_for(HistoryEntryId::Live(new_hit.summary.id))
+            .unwrap()
+            .response_length,
+        uncached2
+            .row_metadata_for(HistoryEntryId::Live(new_hit.summary.id))
+            .unwrap()
+            .response_length
+    );
+
+    // 4. Parallel GlobalSearch returns exact total and preserves head/body boundary snippet.
+    let gs = super::super::search::global_search_snapshot(
+        &path,
+        &crate::GlobalSearchQuery {
+            project: crate::ProjectKey {
+                id: store.id,
+                generation: 1,
+            },
+            query_revision: 1,
+            term: "secret-needle-xyz".into(),
+            regex: false,
+            case_sensitive: false,
+            in_scope_only: false,
+            limit: 100,
+            workspace: store.workspace().unwrap(),
+        },
+        &[],
+        &[],
+        &cancel,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(gs.total, 18);
+    assert_eq!(gs.hits.len(), 18);
+    let edge_hit = gs
+        .hits
+        .iter()
+        .find(|h| h.url == "http://example.invalid/item/0?p=0")
+        .expect("edge flow must be found");
+    assert_eq!(edge_hit.matched_in, "响应");
+    assert!(
+        edge_hit.snippet.contains("head-marker") && edge_hit.snippet.contains("secret-needle-xyz"),
+        "boundary snippet must include preceding header bytes: {}",
+        edge_hit.snippet
+    );
+}

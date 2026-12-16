@@ -135,6 +135,33 @@ impl<S: std::ops::Deref<Target = ProjectStore>> FlowsRepo<S> {
         Ok(exists)
     }
 
+    pub(crate) fn flow_revision(&self, id: FlowId) -> Result<Option<u64>> {
+        self.0
+            .connection
+            .query_row(
+                "SELECT revision FROM flows WHERE id=?1",
+                [id.to_string()],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn original_sides_present(&self, id: FlowId) -> Result<(bool, bool)> {
+        let key = id.to_string();
+        let has_req: bool = self.0.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE flow=?1 AND side=2)",
+            [&key],
+            |row| row.get(0),
+        )?;
+        let has_resp: bool = self.0.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE flow=?1 AND side=3)",
+            [&key],
+            |row| row.get(0),
+        )?;
+        Ok((has_req, has_resp))
+    }
+
     fn load_numbered_ai_flows(
         &self,
         recovery_map: &std::collections::HashMap<FlowId, FlowSummary>,

@@ -249,9 +249,28 @@ pub(in crate::store) struct ValidatedIntruderRunKey {
     pub baseline: Option<(u64, bool)>,
 }
 
+pub(in crate::store) struct AuditStateCacheEntry {
+    pub(in crate::store) data_version: i64,
+    pub(in crate::store) schema_version: i64,
+    pub(in crate::store) total_changes: i64,
+    pub(in crate::store) state: Arc<crate::AuditStateSnapshot>,
+    pub(in crate::store) finding_keys: Arc<HashSet<audit::FindingKey>>,
+}
+
+pub(in crate::store) struct SiteMapEntriesSummaryCache {
+    pub(in crate::store) data_version: i64,
+    pub(in crate::store) schema_version: i64,
+    pub(in crate::store) total_changes: i64,
+    pub(in crate::store) count: usize,
+    pub(in crate::store) total_detail_bytes: usize,
+    pub(in crate::store) owners: Arc<HashSet<String>>,
+}
+
 #[derive(Default)]
 pub(in crate::store) struct StoreCache {
     pub(in crate::store) workspace: Option<WorkspaceCacheEntry>,
+    pub(in crate::store) audit: Option<AuditStateCacheEntry>,
+    pub(in crate::store) site_map_entries_summary: Option<SiteMapEntriesSummaryCache>,
     pub(in crate::store) validated_schema: Option<(i64, i64)>,
     pub(in crate::store) history_deltas: HistoryDeltaTracker,
     pub(in crate::store) validated_intruder_runs:
@@ -290,13 +309,38 @@ pub(in crate::store) fn ensure_schema_validated_in_tx(
 
 impl ProjectStore {
     pub(in crate::store) fn advance_workspace_cache_changes(&self, before_tc: i64) -> Result<()> {
+        self.advance_unrelated_caches(before_tc, true, true, true)
+    }
+
+    pub(in crate::store) fn advance_unrelated_caches(
+        &self,
+        before_tc: i64,
+        keep_workspace: bool,
+        keep_audit: bool,
+        keep_site_map_summary: bool,
+    ) -> Result<()> {
         let after_tc = query_total_changes(&self.connection)?;
         if after_tc != before_tc
             && let Ok(mut g) = self.cache.lock()
-            && let Some(entry) = g.workspace.as_mut()
-            && entry.total_changes == before_tc
         {
-            entry.total_changes = after_tc;
+            if keep_workspace
+                && let Some(entry) = g.workspace.as_mut()
+                && entry.total_changes == before_tc
+            {
+                entry.total_changes = after_tc;
+            }
+            if keep_audit
+                && let Some(entry) = g.audit.as_mut()
+                && entry.total_changes == before_tc
+            {
+                entry.total_changes = after_tc;
+            }
+            if keep_site_map_summary
+                && let Some(entry) = g.site_map_entries_summary.as_mut()
+                && entry.total_changes == before_tc
+            {
+                entry.total_changes = after_tc;
+            }
         }
         Ok(())
     }

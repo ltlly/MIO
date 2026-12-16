@@ -2,6 +2,7 @@ use super::*;
 
 impl State {
     pub(super) async fn run(mut self, mut commands: mpsc::Receiver<Command>) -> Result<()> {
+        self.audit.enable_batched_passive_writes();
         self.project_opened().await?;
         let mut scheduler_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(15),
@@ -20,6 +21,7 @@ impl State {
             let intruder_commands_ready = self.intruder.can_accept_commands();
             let commands_ready = self.ext_archive.can_accept_commands() && intruder_commands_ready;
             let can_emit_repeater_progress = self.repeater.notifications.is_empty();
+            let passive_audit_deadline = self.audit.pending_passive_deadline();
             let incoming = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => Incoming::Stop,
@@ -44,6 +46,13 @@ impl State {
                 Some(event) = self.sequencer.next_signal(), if intruder_commands_ready => Incoming::Sequencer(event),
                 event = self.collaborator.next_signal(), if intruder_commands_ready => Incoming::Collaborator(event),
                 Some(signal) = self.audit.next_signal(), if intruder_commands_ready => Incoming::Audit(signal),
+                _ = async {
+                    if let Some(deadline) = passive_audit_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if passive_audit_deadline.is_some() && intruder_commands_ready => Incoming::PassiveAuditFlushTick,
                 _ = scheduler_tick.tick(), if commands_ready => Incoming::SchedulerTick,
                 _ = cross_window_sync_tick.tick(), if !self.preferences.is_isolated() && commands_ready => Incoming::CrossWindowSyncTick,
             };
@@ -129,7 +138,11 @@ impl State {
                         Box::pin(self.handle_client_tls_failure(project, host, port)).await;
                     }
                 }
+                Incoming::PassiveAuditFlushTick => {
+                    self.flush_pending_passive_audit();
+                }
                 Incoming::SchedulerTick => {
+                    self.flush_pending_passive_audit();
                     Box::pin(self.run_scheduled_tasks_tick()).await;
                     if !self.queries.has_workers() && self.unsaved_count() == 0 {
                         let _ = self.store.checkpoint_passive_if_needed();
@@ -137,6 +150,7 @@ impl State {
                     }
                 }
                 Incoming::CrossWindowSyncTick => {
+                    self.flush_pending_passive_audit();
                     self.sync_shared_state_from_disk().await;
                 }
             }
@@ -170,6 +184,7 @@ impl State {
         let repeater_shutdown = self.finish_repeater_shutdown().await;
         let ws_repeater_shutdown = self.ws_repeater.shutdown().await;
         let sequencer_shutdown = self.sequencer.shutdown().await;
+        self.flush_pending_passive_audit();
         let audit_shutdown = self.audit.shutdown().await;
         let collaborator_shutdown = self.collaborator.shutdown().await;
         let intruder_shutdown = self.finish_intruder_shutdown().await;

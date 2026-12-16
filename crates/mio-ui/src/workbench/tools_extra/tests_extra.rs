@@ -507,3 +507,48 @@ fn logger_status_classes_in_scope_and_script_expression_filtering_work(cx: &mut 
         assert!(lines[1].contains("http://127.0.0.1:9001/api/login"));
     });
 }
+
+#[gpui_kit::test]
+fn record_logger_flows_batch_dedups_updates_revisions_and_caps_entries(cx: &mut TestAppContext) {
+    let f = fixture(cx, Vec::new(), 16);
+    let mut r1 = crate::workbench::tests::record("http://127.0.0.1:9010/a", "a");
+    r1.summary.revision = 1;
+    let mut r1_v2 = r1.clone();
+    r1_v2.summary.revision = 2;
+    r1_v2.summary.status = Some(201);
+    let r2 = crate::workbench::tests::record("http://127.0.0.1:9010/b", "b");
+    let r3 = crate::workbench::tests::record("http://127.0.0.1:9010/c", "c");
+
+    let rows = vec![
+        mio_core::HistoryRow::Live(r1.summary.clone()),
+        mio_core::HistoryRow::Live(r2.summary.clone()),
+        mio_core::HistoryRow::Live(r1_v2.summary.clone()),
+        mio_core::HistoryRow::Live(r3.summary.clone()),
+    ];
+
+    cx.update_window(f.window, |_, _, cx| {
+        f.view.update(cx, |view, _| {
+            view.extra_tools.logger_max_entries = 2;
+            view.extra_tools
+                .logger_filters
+                .param_counts
+                .insert(r1.summary.id, 3);
+            view.record_logger_flows_batch(&rows);
+        });
+    })
+    .unwrap();
+
+    cx.read(|cx| {
+        let view = f.view.read(cx);
+        let ids: Vec<_> = view.extra_tools.logger_entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![r2.summary.id, r3.summary.id]);
+        assert!(
+            !view
+                .extra_tools
+                .logger_filters
+                .param_counts
+                .contains_key(&r1.summary.id),
+            "evicted entry param_counts must be cleaned up"
+        );
+    });
+}

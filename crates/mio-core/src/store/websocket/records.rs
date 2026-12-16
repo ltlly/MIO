@@ -193,6 +193,77 @@ impl crate::store::WebSocketRepo<&mut ProjectStore> {
         self.0.record_non_proxy_history_changes(before_tc)?;
         Ok(())
     }
+
+    pub fn delete_live_messages(&mut self, message_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        ensure!(
+            !message_ids.is_empty() && message_ids.len() <= 10_000,
+            "单次删除 WebSocket 历史记录数量须在 1..=10000 之间"
+        );
+        let mut unique_ids = Vec::with_capacity(message_ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(message_ids.len());
+        for &id in message_ids {
+            ensure!(!id.is_nil(), "WebSocket 历史记录 ID 不能为空");
+            if seen.insert(id) {
+                unique_ids.push(id);
+            }
+        }
+        let before_tc = crate::store::query_total_changes(&self.0.connection)?;
+        let tx = self
+            .0
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::store::schema_guard::validate(&tx)?;
+        let mut deleted_ids = Vec::new();
+        let mut touched_flows = std::collections::HashSet::new();
+        {
+            let mut find_flow =
+                tx.prepare("SELECT flow FROM main.websocket_messages WHERE id = ?1")?;
+            let mut del_msg =
+                tx.prepare("DELETE FROM main.websocket_messages WHERE id = ?1")?;
+            for &id in &unique_ids {
+                let key = id.to_string();
+                if let Some(flow) = find_flow
+                    .query_row([&key], |row| row.get::<_, String>(0))
+                    .optional()?
+                {
+                    let changed = del_msg.execute([&key])?;
+                    if changed > 0 {
+                        deleted_ids.push(id);
+                        touched_flows.insert(flow);
+                    }
+                }
+            }
+        }
+        if !touched_flows.is_empty() {
+            let mut cleanup_conn = tx.prepare(
+                "DELETE FROM main.websocket_connections
+                 WHERE flow = ?1
+                   AND NOT EXISTS(SELECT 1 FROM main.websocket_messages WHERE flow = ?1)",
+            )?;
+            for flow in &touched_flows {
+                cleanup_conn.execute([flow])?;
+            }
+        }
+        tx.commit()?;
+        self.0.advance_workspace_cache_changes(before_tc)?;
+        self.0.record_non_proxy_history_changes(before_tc)?;
+        Ok(deleted_ids)
+    }
+
+    pub fn clear_live_history(&mut self) -> Result<usize> {
+        let before_tc = crate::store::query_total_changes(&self.0.connection)?;
+        let tx = self
+            .0
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::store::schema_guard::validate(&tx)?;
+        let deleted = tx.execute("DELETE FROM main.websocket_messages", [])?;
+        tx.execute("DELETE FROM main.websocket_connections", [])?;
+        tx.commit()?;
+        self.0.advance_workspace_cache_changes(before_tc)?;
+        self.0.record_non_proxy_history_changes(before_tc)?;
+        Ok(deleted)
+    }
 }
 
 impl ProjectStore {

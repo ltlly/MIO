@@ -9,6 +9,18 @@ impl AuditService {
         !self.active.is_empty() || !self.jobs.is_empty() || !self.pending_signals.is_empty()
     }
 
+    pub(in crate::service) fn enable_batched_passive_writes(&mut self) {
+        self.batch_passive_writes = true;
+    }
+
+    pub(in crate::service) fn pending_passive_deadline(&self) -> Option<TokioInstant> {
+        self.pending_passive.as_ref().map(|p| p.flush_at)
+    }
+
+    pub(in crate::service) fn clear_pending_passive(&mut self) {
+        self.pending_passive = None;
+    }
+
     pub(in crate::service) fn cancel_all(&mut self) {
         for job in self.active.values() {
             job.cancel.cancel();
@@ -89,6 +101,9 @@ impl AuditService {
         }
         self.oast_probes.retain(|probe| probe.project != project);
         self.pending_signals.retain(|sig| sig.project != project);
+        if self.pending_passive.as_ref().is_some_and(|p| p.project == project) {
+            self.pending_passive = None;
+        }
         self.drain_channel(Some(project));
     }
 
@@ -109,6 +124,7 @@ impl AuditService {
         while self.signal_rx.try_recv().is_ok() {}
         self.pending_signals.clear();
         self.oast_probes.clear();
+        self.pending_passive = None;
         result
     }
 

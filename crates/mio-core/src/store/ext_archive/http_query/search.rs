@@ -13,6 +13,276 @@ use crate::store::plugin_storage::LiveHttpAnnotation;
 
 const MAX_MESSAGE_BYTES: u64 = MAX_BODY as u64 + 128 * 1024;
 const MAX_CACHED_ARCHIVE_CHUNKS: usize = 4;
+const SEARCH_BATCH_FLOWS: usize = 256;
+const SEARCH_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const SEARCH_PARALLEL_MIN_FLOWS: usize = 32;
+
+pub(super) struct SearchScratch {
+    pub(super) decoder: crate::store::body_codec::ReusableBodyDecoder,
+    pub(super) raw_buf: Vec<u8>,
+    pub(super) body_buf: Vec<u8>,
+}
+
+impl SearchScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            decoder: crate::store::body_codec::ReusableBodyDecoder::new(),
+            raw_buf: Vec::with_capacity(4096),
+            body_buf: Vec::with_capacity(16384),
+        }
+    }
+}
+
+pub(super) type RawSideSlot = Option<(Vec<u8>, Vec<u8>, u8)>;
+
+#[derive(Default)]
+pub(super) struct RawLiveSides {
+    pub(super) sides: [RawSideSlot; 4],
+}
+
+impl RawLiveSides {
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.sides
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .map(|(h, b, _)| h.len() + b.len())
+            .sum()
+    }
+}
+
+pub(super) fn can_split_head_and_body(regex: bool, term: &str) -> bool {
+    !regex && !term.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n')
+}
+
+fn search_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(1)
+}
+
+fn format_global_snippet(bytes: &[u8], start: usize, end: usize) -> String {
+    let s = start.saturating_sub(48);
+    let e = end.saturating_add(96).min(bytes.len());
+    String::from_utf8_lossy(&bytes[s..e])
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(180)
+        .collect()
+}
+
+fn find_in_split_message(
+    matcher: &regex::bytes::Regex,
+    head_buf: &mut Vec<u8>,
+    body_buf: &[u8],
+    trailers: &[Header],
+    chunked: bool,
+    split_head_body: bool,
+) -> Option<String> {
+    if split_head_body && !chunked {
+        if let Some(found) = matcher.find(head_buf) {
+            let (start, end) = (found.start(), found.end());
+            if end.saturating_add(96) > head_buf.len() && !body_buf.is_empty() {
+                let extra = end
+                    .saturating_add(96)
+                    .saturating_sub(head_buf.len())
+                    .min(body_buf.len());
+                head_buf.extend_from_slice(&body_buf[..extra]);
+            }
+            return Some(format_global_snippet(head_buf, start, end));
+        }
+        if let Some(found) = matcher.find(body_buf) {
+            if found.start() < 48 && !head_buf.is_empty() {
+                let need_head = (48 - found.start()).min(head_buf.len());
+                let head_start = head_buf.len() - need_head;
+                let body_end = found.end().saturating_add(96).min(body_buf.len());
+                let mut window = Vec::with_capacity(need_head + body_end);
+                window.extend_from_slice(&head_buf[head_start..]);
+                window.extend_from_slice(&body_buf[..body_end]);
+                return Some(format_global_snippet(
+                    &window,
+                    need_head + found.start(),
+                    need_head + found.end(),
+                ));
+            }
+            return Some(format_global_snippet(body_buf, found.start(), found.end()));
+        }
+        None
+    } else {
+        crate::http::append_body_into(head_buf, body_buf, trailers, chunked);
+        matcher
+            .find(head_buf)
+            .map(|found| format_global_snippet(head_buf, found.start(), found.end()))
+    }
+}
+
+fn eval_global_live_flow(
+    summary: &FlowSummary,
+    notes: &str,
+    mut sides: RawLiveSides,
+    matcher: &regex::bytes::Regex,
+    split_head_body: bool,
+    scratch: &mut SearchScratch,
+) -> Result<Option<(&'static str, String)>> {
+    let Some((req_head, req_stored, req_codec)) = sides.sides[0].take() else {
+        return Ok(None);
+    };
+    if let Some(found) = matcher.find(summary.url.as_bytes()) {
+        return Ok(Some((
+            "URL",
+            format_global_snippet(summary.url.as_bytes(), found.start(), found.end()),
+        )));
+    }
+    scratch
+        .decoder
+        .decode_full_into(req_codec, &req_stored, MAX_BODY, &mut scratch.body_buf)?;
+    let req_head_parsed: crate::store::OwnedRequestHead = serde_json::from_slice(&req_head)?;
+    let req_chunked = crate::http::write_request_head_into(
+        &req_head_parsed.method,
+        &req_head_parsed.url,
+        req_head_parsed.version,
+        &req_head_parsed.headers,
+        &req_head_parsed.trailers,
+        &mut scratch.raw_buf,
+    );
+    if let Some(snippet) = find_in_split_message(
+        matcher,
+        &mut scratch.raw_buf,
+        &scratch.body_buf,
+        &req_head_parsed.trailers,
+        req_chunked,
+        split_head_body,
+    ) {
+        return Ok(Some(("请求", snippet)));
+    }
+    if let Some((resp_head, resp_stored, resp_codec)) = sides.sides[1].take() {
+        scratch
+            .decoder
+            .decode_full_into(resp_codec, &resp_stored, MAX_BODY, &mut scratch.body_buf)?;
+        let resp_head_parsed: crate::store::OwnedResponseHead = serde_json::from_slice(&resp_head)?;
+        if let Some(stream) = &resp_head_parsed.stream {
+            stream.validate()?;
+        }
+        let resp_chunked = crate::http::write_response_head_into(
+            resp_head_parsed.version,
+            resp_head_parsed.status,
+            resp_head_parsed.reason_phrase.as_deref(),
+            &resp_head_parsed.headers,
+            &resp_head_parsed.trailers,
+            &mut scratch.raw_buf,
+        );
+        if let Some(snippet) = find_in_split_message(
+            matcher,
+            &mut scratch.raw_buf,
+            &scratch.body_buf,
+            &resp_head_parsed.trailers,
+            resp_chunked,
+            split_head_body,
+        ) {
+            return Ok(Some(("响应", snippet)));
+        }
+        if resp_head_parsed
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+            && let Some(decoded) = crate::http::decompress_http_body_by_headers(
+                &resp_head_parsed.headers,
+                &scratch.body_buf,
+                MAX_BODY,
+                true,
+            )
+            && let Some(found) = matcher.find(&decoded)
+        {
+            return Ok(Some((
+                "响应（解压）",
+                format_global_snippet(&decoded, found.start(), found.end()),
+            )));
+        }
+    }
+    if let Some((orig_req_head, orig_req_stored, orig_req_codec)) = sides.sides[2].take() {
+        scratch.decoder.decode_full_into(
+            orig_req_codec,
+            &orig_req_stored,
+            MAX_BODY,
+            &mut scratch.body_buf,
+        )?;
+        let head_parsed: crate::store::OwnedRequestHead = serde_json::from_slice(&orig_req_head)?;
+        let chunked = crate::http::write_request_head_into(
+            &head_parsed.method,
+            &head_parsed.url,
+            head_parsed.version,
+            &head_parsed.headers,
+            &head_parsed.trailers,
+            &mut scratch.raw_buf,
+        );
+        if let Some(snippet) = find_in_split_message(
+            matcher,
+            &mut scratch.raw_buf,
+            &scratch.body_buf,
+            &head_parsed.trailers,
+            chunked,
+            split_head_body,
+        ) {
+            return Ok(Some(("原始请求", snippet)));
+        }
+    }
+    if let Some((orig_resp_head, orig_resp_stored, orig_resp_codec)) = sides.sides[3].take() {
+        scratch.decoder.decode_full_into(
+            orig_resp_codec,
+            &orig_resp_stored,
+            MAX_BODY,
+            &mut scratch.body_buf,
+        )?;
+        let head_parsed: crate::store::OwnedResponseHead =
+            serde_json::from_slice(&orig_resp_head)?;
+        if let Some(stream) = &head_parsed.stream {
+            stream.validate()?;
+        }
+        let chunked = crate::http::write_response_head_into(
+            head_parsed.version,
+            head_parsed.status,
+            head_parsed.reason_phrase.as_deref(),
+            &head_parsed.headers,
+            &head_parsed.trailers,
+            &mut scratch.raw_buf,
+        );
+        if let Some(snippet) = find_in_split_message(
+            matcher,
+            &mut scratch.raw_buf,
+            &scratch.body_buf,
+            &head_parsed.trailers,
+            chunked,
+            split_head_body,
+        ) {
+            return Ok(Some(("原始响应", snippet)));
+        }
+        if head_parsed
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+            && let Some(decoded) = crate::http::decompress_http_body_by_headers(
+                &head_parsed.headers,
+                &scratch.body_buf,
+                MAX_BODY,
+                true,
+            )
+            && let Some(found) = matcher.find(&decoded)
+        {
+            return Ok(Some((
+                "原始响应（解压）",
+                format_global_snippet(&decoded, found.start(), found.end()),
+            )));
+        }
+    }
+    if !notes.is_empty()
+        && let Some(found) = matcher.find(notes.as_bytes())
+    {
+        return Ok(Some((
+            "备注",
+            format_global_snippet(notes.as_bytes(), found.start(), found.end()),
+        )));
+    }
+    Ok(None)
+}
 
 struct GlobalSearchCollector<'a> {
     query: &'a crate::GlobalSearchQuery,
@@ -170,139 +440,180 @@ pub(crate) fn global_search_snapshot(
 
                 let mut seen_req = vec![false; live_flows.len()];
                 let hit_budget = query.limit.saturating_sub(collector.result.hits.len());
-                let mut top_hits: BinaryHeap<RankedHit> = BinaryHeap::with_capacity(hit_budget.min(1024));
-                let mut decoder = crate::store::body_codec::ReusableBodyDecoder::new();
+                let mut top_hits: BinaryHeap<RankedHit> =
+                    BinaryHeap::with_capacity(hit_budget.min(1024));
+                let split_head_body = can_split_head_and_body(query.regex, &query.term);
+                let workers = search_worker_threads();
 
-                type RawSideSlot = Option<(Vec<u8>, Vec<u8>, u8)>;
                 let mut cur_flow = String::new();
                 let mut cur_rank: Option<usize> = None;
-                let mut sides: [RawSideSlot; 4] = [None, None, None, None];
+                let mut sides = RawLiveSides::default();
+                let mut batch: Vec<(usize, RawLiveSides)> =
+                    Vec::with_capacity(SEARCH_BATCH_FLOWS.min(live_flows.len()));
+                let mut batch_bytes = 0usize;
+                let mut single_scratch = SearchScratch::new();
 
-                let flush_live = |rank: usize,
-                                  sides: &mut [RawSideSlot; 4],
-                                  seen_req: &mut [bool],
-                                  decoder: &mut crate::store::body_codec::ReusableBodyDecoder,
+                let record_hit = |rank: usize,
+                                  label: &'static str,
+                                  snippet: String,
                                   top_hits: &mut BinaryHeap<RankedHit>,
-                                  total: &mut usize| -> Result<()> {
-                    let Some((req_head, req_stored, req_codec)) = sides[0].take() else {
-                        return Ok(());
-                    };
-                    seen_req[rank] = true;
-                    let summary = &live_flows[rank];
-                    if query.in_scope_only && !scope.is_url_in_scope(&summary.url) {
-                        sides[1] = None;
-                        sides[2] = None;
-                        sides[3] = None;
-                        return Ok(());
-                    }
-                    let notes = annotations.get(&summary.id).map_or("", |entry| entry.notes.as_str());
-                    let mut found_match: Option<(&'static str, String)> = None;
-                    let mut try_field = |label: &'static str, bytes: &[u8]| -> bool {
-                        if let Some(found) = collector.matcher.find(bytes) {
-                            let start = found.start().saturating_sub(48);
-                            let end = found.end().saturating_add(96).min(bytes.len());
-                            let snippet = String::from_utf8_lossy(&bytes[start..end])
-                                .chars()
-                                .map(|c| if c.is_control() { ' ' } else { c })
-                                .take(180)
-                                .collect();
-                            found_match = Some((label, snippet));
-                            true
+                                  total: &mut usize|
+                 -> Result<()> {
+                    *total = total.checked_add(1).context("全局搜索计数溢出")?;
+                    if hit_budget > 0
+                        && (top_hits.len() < hit_budget
+                            || top_hits.peek().is_some_and(|worst| rank < worst.0))
+                    {
+                        let summary = &live_flows[rank];
+                        let notes = annotations
+                            .get(&summary.id)
+                            .map_or("", |entry| entry.notes.as_str());
+                        let target = if summary.source == TrafficSource::Proxy {
+                            crate::GlobalSearchTarget::ProxyHttp(HistoryEntryId::Live(summary.id))
                         } else {
-                            false
+                            crate::GlobalSearchTarget::LoggerFlow(summary.id)
+                        };
+                        let tool = if summary.source == TrafficSource::Proxy {
+                            "Proxy · HTTP"
+                        } else {
+                            "Logger · HTTP"
+                        };
+                        let mut hit = global_hit(
+                            target,
+                            tool,
+                            summary.id.to_string(),
+                            summary.method.clone(),
+                            summary.url.clone(),
+                            summary.status,
+                            notes,
+                        );
+                        hit.history_row = Some(HistoryRow::Live(summary.clone()));
+                        hit.matched_in = label.into();
+                        hit.snippet = snippet;
+                        if top_hits.len() == hit_budget {
+                            top_hits.pop();
                         }
-                    };
-                    if !try_field("URL", summary.url.as_bytes()) {
-                        let req_body = decoder.decode_to_vec(req_codec, &req_stored, MAX_BODY)?;
-                        let req = super::super::super::request_from_parts((req_head, req_body))?;
-                        let req_raw = crate::request_to_raw(&req);
-                        if !try_field("请求", &req_raw) {
-                            let mut matched = false;
-                            if let Some((resp_head, resp_stored, resp_codec)) = sides[1].take() {
-                                let resp_body = decoder.decode_to_vec(resp_codec, &resp_stored, MAX_BODY)?;
-                                let resp = super::super::super::response_from_parts((resp_head, resp_body))?;
-                                let resp_raw = crate::response_to_raw(&resp);
-                                if try_field("响应", &resp_raw) {
-                                    matched = true;
-                                } else if let Some(decoded) = crate::http::decompress_http_body_by_headers(
-                                    &resp.headers,
-                                    &resp.body,
-                                    MAX_BODY,
-                                    true,
-                                ) && try_field("响应（解压）", &decoded)
-                                {
-                                    matched = true;
-                                }
-                            }
-                            if !matched
-                                && let Some((orig_req_head, orig_req_stored, orig_req_codec)) = sides[2].take()
-                            {
-                                let orig_req_body = decoder.decode_to_vec(orig_req_codec, &orig_req_stored, MAX_BODY)?;
-                                let orig_req = super::super::super::request_from_parts((orig_req_head, orig_req_body))?;
-                                let orig_req_raw = crate::request_to_raw(&orig_req);
-                                matched = try_field("原始请求", &orig_req_raw);
-                            }
-                            if !matched
-                                && let Some((orig_resp_head, orig_resp_stored, orig_resp_codec)) = sides[3].take()
-                            {
-                                let orig_resp_body = decoder.decode_to_vec(orig_resp_codec, &orig_resp_stored, MAX_BODY)?;
-                                let (orig_resp, _) = super::super::super::response_with_stream((orig_resp_head, orig_resp_body))?;
-                                let orig_resp_raw = crate::response_to_raw(&orig_resp);
-                                if try_field("原始响应", &orig_resp_raw) {
-                                    matched = true;
-                                } else if let Some(decoded) = crate::http::decompress_http_body_by_headers(
-                                    &orig_resp.headers,
-                                    &orig_resp.body,
-                                    MAX_BODY,
-                                    true,
-                                ) && try_field("原始响应（解压）", &decoded)
-                                {
-                                    matched = true;
-                                }
-                            }
-                            if !matched {
-                                let _ = try_field("备注", notes.as_bytes());
-                            }
-                        }
+                        top_hits.push(RankedHit(rank, hit));
                     }
-                    sides[1] = None;
-                    sides[2] = None;
-                    sides[3] = None;
-                    if let Some((label, snippet)) = found_match {
-                        *total = total.checked_add(1).context("全局搜索计数溢出")?;
-                        if hit_budget > 0
-                            && (top_hits.len() < hit_budget
-                                || top_hits.peek().is_some_and(|worst| rank < worst.0))
-                        {
-                            let target = if summary.source == TrafficSource::Proxy {
-                                crate::GlobalSearchTarget::ProxyHttp(HistoryEntryId::Live(summary.id))
-                            } else {
-                                crate::GlobalSearchTarget::LoggerFlow(summary.id)
-                            };
-                            let tool = if summary.source == TrafficSource::Proxy {
-                                "Proxy · HTTP"
-                            } else {
-                                "Logger · HTTP"
-                            };
-                            let mut hit = global_hit(
-                                target,
-                                tool,
-                                summary.id.to_string(),
-                                summary.method.clone(),
-                                summary.url.clone(),
-                                summary.status,
-                                notes,
-                            );
-                            hit.history_row = Some(HistoryRow::Live(summary.clone()));
-                            hit.matched_in = label.into();
-                            hit.snippet = snippet;
-                            if top_hits.len() == hit_budget {
-                                top_hits.pop();
+                    Ok(())
+                };
+
+                let flush_batch = |batch: &mut Vec<(usize, RawLiveSides)>,
+                                   batch_bytes: &mut usize,
+                                   single_scratch: &mut SearchScratch,
+                                   top_hits: &mut BinaryHeap<RankedHit>,
+                                   total: &mut usize|
+                 -> Result<()> {
+                    if batch.is_empty() {
+                        return Ok(());
+                    }
+                    ensure!(!is_cancelled(), "全局搜索已取消");
+                    let items = std::mem::take(batch);
+                    *batch_bytes = 0;
+                    if workers > 1 && items.len() >= SEARCH_PARALLEL_MIN_FLOWS {
+                        let matcher_ref = &collector.matcher;
+                        let live_flows_ref = &live_flows;
+                        let annotations_ref = &annotations;
+                        let chunk_size = items.len().div_ceil(workers);
+                        let mut chunks: Vec<Vec<(usize, RawLiveSides)>> =
+                            Vec::with_capacity(workers);
+                        let mut iter = items.into_iter();
+                        loop {
+                            let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                            if chunk.is_empty() {
+                                break;
                             }
-                            top_hits.push(RankedHit(rank, hit));
+                            chunks.push(chunk);
+                        }
+                        let worker_results: Vec<Result<Vec<(usize, &'static str, String)>>> =
+                            std::thread::scope(|s| {
+                                let handles: Vec<_> = chunks
+                                    .into_iter()
+                                    .map(|chunk| {
+                                        s.spawn(move || {
+                                            let mut scratch = SearchScratch::new();
+                                            let mut matches = Vec::new();
+                                            for (i, (rank, item_sides)) in
+                                                chunk.into_iter().enumerate()
+                                            {
+                                                if i.is_multiple_of(16) && is_cancelled() {
+                                                    anyhow::bail!("全局搜索已取消");
+                                                }
+                                                let summary = &live_flows_ref[rank];
+                                                let notes = annotations_ref
+                                                    .get(&summary.id)
+                                                    .map_or("", |e| e.notes.as_str());
+                                                if let Some((label, snippet)) =
+                                                    eval_global_live_flow(
+                                                        summary,
+                                                        notes,
+                                                        item_sides,
+                                                        matcher_ref,
+                                                        split_head_body,
+                                                        &mut scratch,
+                                                    )?
+                                                {
+                                                    matches.push((rank, label, snippet));
+                                                }
+                                            }
+                                            Ok(matches)
+                                        })
+                                    })
+                                    .collect();
+                                handles
+                                    .into_iter()
+                                    .map(|h| {
+                                        h.join().expect("global search worker thread panicked")
+                                    })
+                                    .collect()
+                            });
+                        for res in worker_results {
+                            for (rank, label, snippet) in res? {
+                                record_hit(rank, label, snippet, top_hits, total)?;
+                            }
+                        }
+                    } else {
+                        for (i, (rank, item_sides)) in items.into_iter().enumerate() {
+                            if i.is_multiple_of(16) {
+                                ensure!(!is_cancelled(), "全局搜索已取消");
+                            }
+                            let summary = &live_flows[rank];
+                            let notes = annotations
+                                .get(&summary.id)
+                                .map_or("", |e| e.notes.as_str());
+                            if let Some((label, snippet)) = eval_global_live_flow(
+                                summary,
+                                notes,
+                                item_sides,
+                                &collector.matcher,
+                                split_head_body,
+                                single_scratch,
+                            )? {
+                                record_hit(rank, label, snippet, top_hits, total)?;
+                            }
                         }
                     }
                     Ok(())
+                };
+
+                let enqueue_flow = |rank: usize,
+                                    sides: &mut RawLiveSides,
+                                    seen_req: &mut [bool],
+                                    batch: &mut Vec<(usize, RawLiveSides)>,
+                                    batch_bytes: &mut usize| {
+                    if sides.sides[0].is_none() {
+                        *sides = RawLiveSides::default();
+                        return;
+                    }
+                    seen_req[rank] = true;
+                    let summary = &live_flows[rank];
+                    if query.in_scope_only && !scope.is_url_in_scope(&summary.url) {
+                        *sides = RawLiveSides::default();
+                        return;
+                    }
+                    let taken = std::mem::take(sides);
+                    *batch_bytes += taken.approx_bytes();
+                    batch.push((rank, taken));
                 };
 
                 let mut msg_stmt = transaction.prepare(
@@ -325,14 +636,24 @@ pub(crate) fn global_search_snapshot(
                     let flow = row.get_ref(0)?.as_str()?;
                     if flow != cur_flow {
                         if let Some(rank) = cur_rank.take() {
-                            flush_live(
+                            enqueue_flow(
                                 rank,
                                 &mut sides,
                                 &mut seen_req,
-                                &mut decoder,
-                                &mut top_hits,
-                                &mut collector.result.total,
-                            )?;
+                                &mut batch,
+                                &mut batch_bytes,
+                            );
+                            if batch.len() >= SEARCH_BATCH_FLOWS
+                                || batch_bytes >= SEARCH_BATCH_BYTES
+                            {
+                                flush_batch(
+                                    &mut batch,
+                                    &mut batch_bytes,
+                                    &mut single_scratch,
+                                    &mut top_hits,
+                                    &mut collector.result.total,
+                                )?;
+                            }
                         }
                         cur_flow.clear();
                         cur_flow.push_str(flow);
@@ -347,7 +668,8 @@ pub(crate) fn global_search_snapshot(
                     }
                     let side_idx = side as usize;
                     let summary = &live_flows[rank];
-                    if side_idx == 0 || !query.in_scope_only || scope.is_url_in_scope(&summary.url) {
+                    if side_idx == 0 || !query.in_scope_only || scope.is_url_in_scope(&summary.url)
+                    {
                         let head: Vec<u8> = row
                             .get::<_, Option<Vec<u8>>>(2)?
                             .context("搜索流量消息头损坏或超限")?;
@@ -355,19 +677,25 @@ pub(crate) fn global_search_snapshot(
                             .get::<_, Option<Vec<u8>>>(3)?
                             .context("搜索流量消息正文损坏或超过 16 MiB 限额")?;
                         let codec: u8 = row.get(4)?;
-                        sides[side_idx] = Some((head, body, codec));
+                        sides.sides[side_idx] = Some((head, body, codec));
                     }
                 }
                 if let Some(rank) = cur_rank.take() {
-                    flush_live(
+                    enqueue_flow(
                         rank,
                         &mut sides,
                         &mut seen_req,
-                        &mut decoder,
-                        &mut top_hits,
-                        &mut collector.result.total,
-                    )?;
+                        &mut batch,
+                        &mut batch_bytes,
+                    );
                 }
+                flush_batch(
+                    &mut batch,
+                    &mut batch_bytes,
+                    &mut single_scratch,
+                    &mut top_hits,
+                    &mut collector.result.total,
+                )?;
                 ensure!(seen_req.iter().all(|&seen| seen), "搜索流量消息缺失");
                 let mut ordered: Vec<RankedHit> = top_hits.into_vec();
                 ordered.sort_unstable_by_key(|item| item.0);
@@ -1034,6 +1362,194 @@ pub(super) fn match_live_row(
         }
         return Ok(false);
     }
+    let mut raw_buf = Vec::with_capacity(4096);
+    let mut body_buf = Vec::with_capacity(16384);
+    match_live_row_db_with_bufs(
+        statement,
+        id,
+        matcher,
+        false,
+        decoder,
+        &mut raw_buf,
+        &mut body_buf,
+        cancel,
+    )
+}
+
+pub(super) fn match_live_row_fast(
+    statement: &mut rusqlite::Statement<'_>,
+    id: Uuid,
+    pending: Option<&HttpHistoryPending>,
+    matcher: &regex::bytes::Regex,
+    split_head_body: bool,
+    scratch: &mut SearchScratch,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    if let Some(pending) = pending
+        && (pending.first_request.is_some() || pending.request.is_some())
+    {
+        return match_live_row(statement, id, Some(pending), matcher, &mut scratch.decoder, cancel);
+    }
+    match_live_row_db_with_bufs(
+        statement,
+        id,
+        matcher,
+        split_head_body,
+        &mut scratch.decoder,
+        &mut scratch.raw_buf,
+        &mut scratch.body_buf,
+        cancel,
+    )
+}
+
+fn match_single_side(
+    side: u8,
+    head: &[u8],
+    stored_body: &[u8],
+    codec: u8,
+    matcher: &regex::bytes::Regex,
+    split_head_body: bool,
+    decoder: &mut crate::store::body_codec::ReusableBodyDecoder,
+    raw_buf: &mut Vec<u8>,
+    body_buf: &mut Vec<u8>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    decoder
+        .decode_full_into(codec, stored_body, MAX_BODY, body_buf)
+        .context("HTTP 历史消息正文损坏或超过 16 MiB 限额")?;
+    match side {
+        0 | 2 => {
+            let parsed: crate::store::OwnedRequestHead = serde_json::from_slice(head)?;
+            let chunked = crate::http::write_request_head_into(
+                &parsed.method,
+                &parsed.url,
+                parsed.version,
+                &parsed.headers,
+                &parsed.trailers,
+                raw_buf,
+            );
+            if split_head_body && !chunked {
+                Ok(match_bytes(raw_buf, matcher, cancel)?
+                    || match_bytes(body_buf, matcher, cancel)?)
+            } else {
+                crate::http::append_body_into(raw_buf, body_buf, &parsed.trailers, chunked);
+                match_bytes(raw_buf, matcher, cancel)
+            }
+        }
+        1 | 3 => {
+            let parsed: crate::store::OwnedResponseHead = serde_json::from_slice(head)?;
+            if let Some(stream) = &parsed.stream {
+                stream.validate()?;
+            }
+            let chunked = crate::http::write_response_head_into(
+                parsed.version,
+                parsed.status,
+                parsed.reason_phrase.as_deref(),
+                &parsed.headers,
+                &parsed.trailers,
+                raw_buf,
+            );
+            let matched = if split_head_body && !chunked {
+                match_bytes(raw_buf, matcher, cancel)? || match_bytes(body_buf, matcher, cancel)?
+            } else {
+                crate::http::append_body_into(raw_buf, body_buf, &parsed.trailers, chunked);
+                match_bytes(raw_buf, matcher, cancel)?
+            };
+            if matched {
+                return Ok(true);
+            }
+            if parsed
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+                && let Some(decoded) = crate::http::decompress_http_body_by_headers(
+                    &parsed.headers,
+                    body_buf,
+                    MAX_BODY,
+                    true,
+                )
+                && match_bytes(&decoded, matcher, cancel)?
+            {
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub(super) type CheckedSideSlot = Option<(Option<Vec<u8>>, Option<Vec<u8>>, u8)>;
+
+#[derive(Default)]
+pub(super) struct LiveSearchSides {
+    pub(super) sides: [CheckedSideSlot; 4],
+}
+
+impl LiveSearchSides {
+    pub(super) fn approx_bytes(&self) -> usize {
+        self.sides
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .map(|(h, b, _)| {
+                h.as_ref().map_or(0, Vec::len) + b.as_ref().map_or(0, Vec::len)
+            })
+            .sum()
+    }
+}
+
+pub(super) fn match_live_sides(
+    sides: &LiveSearchSides,
+    matcher: &regex::bytes::Regex,
+    split_head_body: bool,
+    scratch: &mut SearchScratch,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let mut has_request = false;
+    for (side_idx, slot) in sides.sides.iter().enumerate() {
+        let Some((head, stored_body, codec)) = slot else {
+            continue;
+        };
+        ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
+        let head = head
+            .as_deref()
+            .context("HTTP 历史消息头损坏或超过 4 MiB 限额")?;
+        let stored_body = stored_body
+            .as_deref()
+            .context("HTTP 历史消息正文损坏或超过 16 MiB 限额")?;
+        let side = side_idx as u8;
+        if side == 0 {
+            has_request = true;
+        }
+        if match_single_side(
+            side,
+            head,
+            stored_body,
+            *codec,
+            matcher,
+            split_head_body,
+            &mut scratch.decoder,
+            &mut scratch.raw_buf,
+            &mut scratch.body_buf,
+            cancel,
+        )? {
+            return Ok(true);
+        }
+    }
+    ensure!(has_request, "HTTP 历史请求消息缺失");
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_live_row_db_with_bufs(
+    statement: &mut rusqlite::Statement<'_>,
+    id: Uuid,
+    matcher: &regex::bytes::Regex,
+    split_head_body: bool,
+    decoder: &mut crate::store::body_codec::ReusableBodyDecoder,
+    raw_buf: &mut Vec<u8>,
+    body_buf: &mut Vec<u8>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
     let flow_id = id.to_string();
     let mut rows = statement.query(params![
         &flow_id,
@@ -1049,35 +1565,21 @@ pub(super) fn match_live_row(
         let codec: u8 = row.get(3)?;
         let head = head.context("HTTP 历史消息头损坏或超过 4 MiB 限额")?;
         let stored_body = stored_body.context("HTTP 历史消息正文损坏或超过 16 MiB 限额")?;
-        let body = decoder.decode_to_vec(codec, &stored_body, MAX_BODY)
-            .context("HTTP 历史消息正文损坏或超过 16 MiB 限额")?;
-        let raw = match side {
-            0 | 2 => {
-                if side == 0 {
-                    has_request = true;
-                }
-                let request = super::super::super::request_from_parts((head, body))?;
-                crate::request_to_raw(&request)
-            }
-            1 | 3 => {
-                let response = super::super::super::response_from_parts((head, body))?;
-                if match_bytes(&crate::response_to_raw(&response), matcher, cancel)? {
-                    return Ok(true);
-                }
-                if let Some(decoded) = crate::http::decompress_http_body_by_headers(
-                    &response.headers,
-                    &response.body,
-                    MAX_BODY,
-                    true,
-                ) && match_bytes(&decoded, matcher, cancel)?
-                {
-                    return Ok(true);
-                }
-                continue;
-            }
-            _ => unreachable!(),
-        };
-        if match_bytes(&raw, matcher, cancel)? {
+        if side == 0 {
+            has_request = true;
+        }
+        if match_single_side(
+            side,
+            &head,
+            &stored_body,
+            codec,
+            matcher,
+            split_head_body,
+            decoder,
+            raw_buf,
+            body_buf,
+            cancel,
+        )? {
             return Ok(true);
         }
     }

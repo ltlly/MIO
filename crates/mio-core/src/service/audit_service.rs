@@ -37,6 +37,16 @@ const ACTIVE_CONCURRENCY: usize = 4;
 const MAX_CONCURRENT_SCANS: usize = 8;
 const MAX_OAST_PROBES: usize = 256;
 const STOP_DEADLINE: Duration = Duration::from_secs(3);
+const PASSIVE_AUDIT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const PASSIVE_AUDIT_FLUSH_BATCH: usize = 128;
+
+pub(super) struct PendingPassiveAudit {
+    pub(super) project: ProjectKey,
+    pub(super) state: AuditStateSnapshot,
+    pub(super) finding_keys: std::collections::HashSet<crate::store::audit::FindingKey>,
+    pub(super) pending_findings: usize,
+    pub(super) flush_at: TokioInstant,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct OastProbeRecord {
@@ -108,6 +118,8 @@ pub(super) struct AuditService {
     signal_rx: mpsc::Receiver<AuditSignal>,
     pending_signals: VecDeque<AuditSignal>,
     oast_probes: Vec<OastProbeRecord>,
+    batch_passive_writes: bool,
+    pending_passive: Option<PendingPassiveAudit>,
 }
 
 impl Default for AuditService {
@@ -120,6 +132,8 @@ impl Default for AuditService {
             signal_rx,
             pending_signals: VecDeque::new(),
             oast_probes: Vec::new(),
+            batch_passive_writes: false,
+            pending_passive: None,
         }
     }
 }

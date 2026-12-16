@@ -171,6 +171,7 @@ impl State {
         if matched.is_empty() {
             return;
         }
+        self.flush_pending_passive_audit();
         let Ok(mut state) = self.store.audit().read_state() else {
             return;
         };

@@ -307,7 +307,7 @@ pub(in crate::store) fn live_row_metadata_with_stored(
     )
 }
 
-fn live_row_metadata_from_parts(
+pub(in crate::store) fn live_row_metadata_from_parts(
     summary: &FlowSummary,
     listener_port: Option<u16>,
     stored_meta: Option<&crate::store::messages::StoredHttpHistoryMetadata>,

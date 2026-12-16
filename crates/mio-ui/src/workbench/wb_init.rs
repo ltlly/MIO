@@ -92,8 +92,7 @@ impl Workbench {
                                     || !view.has_traffic
                                     || view.is_http_history_visible(cx))
                             {
-                                let offset = view.history.read(cx).delegate().offset;
-                                view.query_history(offset, window, cx);
+                                view.maybe_auto_refresh_history(window, cx);
                             }
                             view.refresh_websocket_history(window, cx);
                             view.refresh_intruder_results(window, cx);
@@ -163,6 +162,8 @@ impl Workbench {
                         }
                         view.history_loading = false;
                         view.history_dirty = false;
+                        view.auto_history_refresh_task = None;
+                        view.last_auto_history_query = None;
                         view.history.update(cx, |table, cx| {
                             table.delegate_mut().loading = false;
                             table.refresh(cx);
@@ -285,6 +286,8 @@ impl Workbench {
             query_revision: 0,
             history_loading: false,
             history_dirty: false,
+            last_auto_history_query: None,
+            auto_history_refresh_task: None,
             pending_history_delete: None,
             has_traffic: false,
             selection_revision: 0,

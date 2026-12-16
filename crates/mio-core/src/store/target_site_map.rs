@@ -107,6 +107,53 @@ fn validate_detail(detail: &SiteMapEntryDetail) -> Result<()> {
     Ok(())
 }
 
+fn load_or_get_site_map_summary_in_tx(
+    cache: &std::sync::Mutex<crate::store::StoreCache>,
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(usize, usize, std::sync::Arc<std::collections::HashSet<String>>)> {
+    let dv: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
+    let sv: i64 = tx.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+    let tc = crate::store::query_total_changes(tx)?;
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.site_map_entries_summary.as_ref()
+        && entry.data_version == dv
+        && entry.schema_version == sv
+        && entry.total_changes == tc
+    {
+        return Ok((
+            entry.count,
+            entry.total_detail_bytes,
+            std::sync::Arc::clone(&entry.owners),
+        ));
+    }
+    let mut stmt = tx.prepare("SELECT owner, length(detail) FROM main.site_map_entries")?;
+    let mut rows = stmt.query([])?;
+    let mut count = 0usize;
+    let mut total_detail_bytes = 0usize;
+    let mut owners = std::collections::HashSet::new();
+    while let Some(row) = rows.next()? {
+        let owner: String = row.get(0)?;
+        let len: usize = row.get::<_, i64>(1)?.max(0) as usize;
+        count += 1;
+        total_detail_bytes = total_detail_bytes.saturating_add(len);
+        owners.insert(owner);
+    }
+    drop(rows);
+    drop(stmt);
+    let owners = std::sync::Arc::new(owners);
+    if let Ok(mut guard) = cache.lock() {
+        guard.site_map_entries_summary = Some(crate::store::SiteMapEntriesSummaryCache {
+            data_version: dv,
+            schema_version: sv,
+            total_changes: tc,
+            count,
+            total_detail_bytes,
+            owners: std::sync::Arc::clone(&owners),
+        });
+    }
+    Ok((count, total_detail_bytes, owners))
+}
+
 impl crate::store::SiteMapRepo<&mut crate::store::ProjectStore> {
     pub(crate) fn add_entry(
         &mut self,
@@ -147,29 +194,203 @@ impl crate::store::SiteMapRepo<&mut crate::store::ProjectStore> {
         };
         let row_encoded = serde_json::to_vec(&row)?;
         ensure!(row_encoded.len() <= MAX_SITE_MAP_SUMMARY_BYTES, "站点地图摘要超过 1 MiB");
+        let mut updated_summary: Option<(usize, usize, Option<String>)> = None;
         if !unchanged {
-            let (count, bytes): (usize, usize) = transaction.query_row(
-                "SELECT count(*),coalesce(sum(length(detail)),0) FROM main.site_map_entries WHERE owner!=?1", [owner],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            ensure!(count < MAX_SITE_MAP_NODES && bytes.checked_add(encoded.len()).is_some_and(|bytes| bytes <= MAX_TOTAL_ENTRY_BYTES),
+            let (total_count, total_bytes, owners_arc) =
+                load_or_get_site_map_summary_in_tx(&self.0.cache, &transaction)?;
+            let is_new_owner = !owners_arc.contains(owner);
+            drop(owners_arc);
+            let prev_len = previous.as_ref().map_or(0, |(_, _, bytes)| bytes.len());
+            let other_count = if previous.is_some() {
+                total_count.saturating_sub(1)
+            } else {
+                total_count
+            };
+            let other_bytes = total_bytes.saturating_sub(prev_len);
+            ensure!(other_count < MAX_SITE_MAP_NODES && other_bytes.checked_add(encoded.len()).is_some_and(|bytes| bytes <= MAX_TOTAL_ENTRY_BYTES),
                 "站点地图显式条目超过 4096 项或 512 MiB");
             transaction.execute("INSERT INTO main.site_map_entries(id,owner,revision,row,detail) VALUES(?1,?2,?3,?4,?5)
                 ON CONFLICT(owner) DO UPDATE SET revision=excluded.revision,row=excluded.row,detail=excluded.detail",
                 params![entry_id.to_string(), owner, revision, row_encoded, encoded])?;
+            let new_count = other_count + 1;
+            let new_bytes = other_bytes + encoded.len();
+            updated_summary = Some((new_count, new_bytes, is_new_owner.then(|| owner.to_owned())));
         }
         ensure!(!cancel.is_cancelled(), "站点地图添加已取消");
         transaction.commit()?;
-        if !unchanged {
-            self.0.advance_workspace_cache_changes(before_tc)?;
+        if let Some((count, total_detail_bytes, new_owner)) = updated_summary {
+            self.0.advance_unrelated_caches(before_tc, true, true, false)?;
+            let after_dv: i64 = self.0.connection.pragma_query_value(None, "data_version", |row| row.get(0))?;
+            let after_sv: i64 = self.0.connection.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+            let after_tc = crate::store::query_total_changes(&self.0.connection)?;
+            if let Ok(mut guard) = self.0.cache.lock()
+                && let Some(summary) = guard.site_map_entries_summary.as_mut()
+            {
+                summary.data_version = after_dv;
+                summary.schema_version = after_sv;
+                summary.total_changes = after_tc;
+                summary.count = count;
+                summary.total_detail_bytes = total_detail_bytes;
+                if let Some(owner) = new_owner {
+                    std::sync::Arc::make_mut(&mut summary.owners).insert(owner);
+                }
+            }
             self.0.record_non_proxy_history_changes(before_tc)?;
         }
         let node_key = tree::parse_site_map_url(&detail.record.request.url).context("站点地图 URL 无效")?.full_key;
         Ok(SiteMapEntryReceipt { entry_id, revision, node_key, row })
     }
+
+    pub(crate) fn add_passive_crawl_entries_batch(
+        &mut self,
+        workspace_revision: u64,
+        candidates: Vec<(String, crate::HistoryRow, SiteMapEntryDetail)>,
+        cancel: &CancellationToken,
+    ) -> Result<usize> {
+        if candidates.is_empty() || cancel.is_cancelled() {
+            return Ok(0);
+        }
+        let dv: i64 = self.0.connection.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let sv: i64 = self.0.connection.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+        let tc = crate::store::query_total_changes(&self.0.connection)?;
+        let filtered: Vec<_> = {
+            if let Ok(guard) = self.0.cache.lock()
+                && let Some(summary) = guard.site_map_entries_summary.as_ref()
+                && summary.data_version == dv
+                && summary.schema_version == sv
+                && summary.total_changes == tc
+            {
+                if summary.count >= MAX_SITE_MAP_NODES {
+                    return Ok(0);
+                }
+                let mut seen_batch = std::collections::HashSet::with_capacity(candidates.len());
+                candidates
+                    .into_iter()
+                    .filter(|(owner, _, _)| {
+                        !owner.is_empty()
+                            && owner.len() <= 4096
+                            && !summary.owners.contains(owner.as_str())
+                            && seen_batch.insert(owner.clone())
+                    })
+                    .collect()
+            } else {
+                candidates
+            }
+        };
+        if filtered.is_empty() {
+            return Ok(0);
+        }
+        let transaction = self.0.connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::store::ensure_schema_validated_in_tx(&self.0.cache, &transaction)?;
+        if crate::store::metadata::project_id(&transaction)? != self.0.id
+            || crate::store::save::workspace_arc_in_tx(&self.0.cache, &transaction)?.revision
+                != workspace_revision
+        {
+            return Ok(0);
+        }
+        let before_tc = crate::store::query_total_changes(&transaction)?;
+        let (mut count, mut total_detail_bytes, owners_arc) =
+            load_or_get_site_map_summary_in_tx(&self.0.cache, &transaction)?;
+        if count >= MAX_SITE_MAP_NODES {
+            return Ok(0);
+        }
+        let mut insert_stmt = transaction.prepare(
+            "INSERT OR IGNORE INTO main.site_map_entries(id,owner,revision,row,detail) VALUES(?1,?2,1,?3,?4)",
+        )?;
+        let mut added = 0usize;
+        let mut added_owners: Vec<String> = Vec::new();
+        for (owner, mut row, mut detail) in filtered {
+            if cancel.is_cancelled() || count >= MAX_SITE_MAP_NODES {
+                break;
+            }
+            if owner.is_empty()
+                || owner.len() > 4096
+                || owners_arc.contains(owner.as_str())
+                || added_owners.iter().any(|existing| existing == &owner)
+            {
+                continue;
+            }
+            if validate_detail(&detail).is_err() {
+                continue;
+            }
+            let entry_id = crate::Uuid::new_v4();
+            detail.record.summary.id = entry_id;
+            detail.row_id = crate::HistoryEntryId::Live(entry_id);
+            if let crate::HistoryRow::Live(summary) = &mut row {
+                summary.id = entry_id;
+            }
+            if row.id() != detail.row_id {
+                continue;
+            }
+            let Ok(encoded) = serde_json::to_vec(&detail) else {
+                continue;
+            };
+            if encoded.len() > MAX_ENTRY_BYTES
+                || total_detail_bytes
+                    .checked_add(encoded.len())
+                    .is_none_or(|total| total > MAX_TOTAL_ENTRY_BYTES)
+            {
+                continue;
+            }
+            let Ok(row_encoded) = serde_json::to_vec(&row) else {
+                continue;
+            };
+            if row_encoded.len() > MAX_SITE_MAP_SUMMARY_BYTES {
+                continue;
+            }
+            let inserted = insert_stmt.execute(params![
+                entry_id.to_string(),
+                &owner,
+                row_encoded,
+                encoded
+            ])?;
+            if inserted > 0 {
+                count += 1;
+                total_detail_bytes += encoded.len();
+                added_owners.push(owner);
+                added += 1;
+            }
+        }
+        drop(owners_arc);
+        drop(insert_stmt);
+        transaction.commit()?;
+        if added > 0 {
+            self.0.advance_unrelated_caches(before_tc, true, true, false)?;
+            let after_dv: i64 = self.0.connection.pragma_query_value(None, "data_version", |row| row.get(0))?;
+            let after_sv: i64 = self.0.connection.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+            let after_tc = crate::store::query_total_changes(&self.0.connection)?;
+            if let Ok(mut guard) = self.0.cache.lock()
+                && let Some(summary) = guard.site_map_entries_summary.as_mut()
+            {
+                summary.data_version = after_dv;
+                summary.schema_version = after_sv;
+                summary.total_changes = after_tc;
+                summary.count = count;
+                summary.total_detail_bytes = total_detail_bytes;
+                std::sync::Arc::make_mut(&mut summary.owners).extend(added_owners);
+            }
+            self.0.record_non_proxy_history_changes(before_tc)?;
+        }
+        Ok(added)
+    }
 }
 
 impl<S: std::ops::Deref<Target = crate::store::ProjectStore>> crate::store::SiteMapRepo<S> {
+    pub(crate) fn is_full_cached(&self) -> Result<bool> {
+        let dv: i64 = self.0.connection.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let sv: i64 = self.0.connection.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+        let tc = crate::store::query_total_changes(&self.0.connection)?;
+        if let Ok(guard) = self.0.cache.lock()
+            && let Some(summary) = guard.site_map_entries_summary.as_ref()
+            && summary.data_version == dv
+            && summary.schema_version == sv
+            && summary.total_changes == tc
+        {
+            return Ok(summary.count >= MAX_SITE_MAP_NODES);
+        }
+        Ok(false)
+    }
+
     pub fn read_entry(&self, entry_id: crate::Uuid, revision: u64) -> Result<SiteMapEntryDetail> {
         ensure!(!entry_id.is_nil() && revision > 0, "站点地图读取身份无效");
         let bytes: Vec<u8> = self.0.connection.query_row(

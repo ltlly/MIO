@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, Transaction, params, types::ValueRef};
@@ -32,6 +32,9 @@ const MSG_BATCH_FLOWS: usize = 4096;
 const MSG_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MSG_PARALLEL_MIN_FLOWS: usize = 256;
 const MSG_PARALLEL_MIN_BYTES: usize = 256 * 1024;
+const LIVE_SEARCH_BATCH_FLOWS: usize = 256;
+const LIVE_SEARCH_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const LIVE_SEARCH_PARALLEL_MIN_FLOWS: usize = 32;
 
 fn query_worker_threads() -> usize {
     std::thread::available_parallelism()
@@ -85,6 +88,27 @@ struct LiveSortScratch {
     resp_sort_head: Option<Box<crate::store::OwnedResponseHead>>,
 }
 
+struct MaterializedLiveRow {
+    summary: FlowSummary,
+    summary_bytes: usize,
+    metadata: HttpHistoryRowMetadata,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SearchCacheKey {
+    term: String,
+    regex: bool,
+    case_sensitive: bool,
+}
+
+#[derive(Clone)]
+struct SearchMatchCache {
+    key: SearchCacheKey,
+    /// Validated raw `match_live_row` results (before `negative_search`).
+    /// Errors are never stored.
+    matches: HashMap<Uuid, bool>,
+}
+
 struct LiveEntry {
     id: Uuid,
     id_str: String,
@@ -115,6 +139,13 @@ struct LiveEntry {
     sort_scratch: Option<Box<LiveSortScratch>>,
     cached_sort_meta: Option<Box<CompactSortMeta>>,
 
+    /// Per-flow lazy caches (valid only for immutable DB snapshots where `pending_idx.is_none()`).
+    /// Automatically invalidated whenever `try_apply_incremental_deltas` replaces the `Arc<LiveEntry>`.
+    resolved_mime_exact: OnceLock<filters::HistoryMime>,
+    resolved_mime_coarse: OnceLock<filters::HistoryMime>,
+    cached_param: OnceLock<bool>,
+    cached_materialized: OnceLock<Arc<MaterializedLiveRow>>,
+
     capture_number: u64,
 }
 
@@ -137,6 +168,21 @@ pub(crate) struct LiveHistoryIndex {
     all_resp_have_len: bool,
     sort_meta_loaded: bool,
     has_unnumbered: bool,
+    search_cache: Mutex<Option<SearchMatchCache>>,
+}
+
+fn clone_search_cache_without_deltas(
+    cache: &Mutex<Option<SearchMatchCache>>,
+    deltas: &[Uuid],
+) -> Option<SearchMatchCache> {
+    let guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cloned = guard.clone()?;
+    for id in deltas {
+        cloned.matches.remove(id);
+    }
+    Some(cloned)
 }
 
 fn cmp_ascii_nocase(a: &str, b: &str) -> Ordering {
@@ -327,6 +373,10 @@ fn classify_raw_flow(raw: RawFlowRow) -> Result<ClassifiedFlow> {
                     mime_check: CachedMime::Unchecked,
                     sort_scratch: None,
                     cached_sort_meta: None,
+                    resolved_mime_exact: OnceLock::new(),
+                    resolved_mime_coarse: OnceLock::new(),
+                    cached_param: OnceLock::new(),
+                    cached_materialized: OnceLock::new(),
                     capture_number: 0,
                 }))
             } else {
@@ -880,6 +930,7 @@ fn try_apply_incremental_deltas(
         }
     }
 
+    let search_cache = clone_search_cache_without_deltas(&base.search_cache, deltas);
     Ok(Some(Arc::new(LiveHistoryIndex {
         entries,
         id_to_idx,
@@ -888,6 +939,7 @@ fn try_apply_incremental_deltas(
         all_resp_have_len: base.all_resp_have_len,
         sort_meta_loaded: base.sort_meta_loaded,
         has_unnumbered: false,
+        search_cache: Mutex::new(search_cache),
     })))
 }
 
@@ -954,6 +1006,7 @@ pub(super) fn query_live_only(
                 live_annotations,
                 mime_enabled,
                 script_active,
+                Some(&index.search_cache),
                 cancel,
             )?;
             return Ok((result, None));
@@ -968,6 +1021,7 @@ pub(super) fn query_live_only(
                 live_annotations,
                 mime_enabled,
                 script_active,
+                Some(&patched.search_cache),
                 cancel,
             )?;
             return Ok((result, Some(patched)));
@@ -1144,6 +1198,10 @@ pub(super) fn query_live_only(
                 mime_check: CachedMime::Unchecked,
                 sort_scratch: None,
                 cached_sort_meta: None,
+                resolved_mime_exact: OnceLock::new(),
+                resolved_mime_coarse: OnceLock::new(),
+                cached_param: OnceLock::new(),
+                cached_materialized: OnceLock::new(),
                 capture_number: 0,
             });
         }
@@ -1546,6 +1604,13 @@ pub(super) fn query_live_only(
         }
     }
 
+    let carried_search_cache = if pending.is_empty() {
+        cached_index
+            .and_then(|(c, deltas)| clone_search_cache_without_deltas(&c.search_cache, deltas))
+    } else {
+        None
+    };
+    let build_search_cache = Mutex::new(carried_search_cache);
     let result = filter_sort_and_materialize(
         transaction,
         &entries,
@@ -1555,6 +1620,7 @@ pub(super) fn query_live_only(
         live_annotations,
         mime_enabled,
         script_active,
+        pending.is_empty().then_some(&build_search_cache),
         cancel,
     )?;
 
@@ -1594,12 +1660,92 @@ pub(super) fn query_live_only(
             all_resp_have_len,
             sort_meta_loaded: build_sort_meta,
             has_unnumbered,
+            search_cache: build_search_cache,
         }))
     } else {
         None
     };
 
     Ok((result, new_index))
+}
+
+fn flush_live_search_batch(
+    batch: &mut Vec<(usize, search::LiveSearchSides)>,
+    batch_bytes: &mut usize,
+    raw_matches: &mut [Option<bool>],
+    matcher: &regex::bytes::Regex,
+    split_head_body: bool,
+    workers: usize,
+    single_scratch: &mut search::SearchScratch,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
+    let items = std::mem::take(batch);
+    *batch_bytes = 0;
+    if workers > 1 && items.len() >= LIVE_SEARCH_PARALLEL_MIN_FLOWS {
+        let chunk_size = items.len().div_ceil(workers);
+        let mut chunks: Vec<Vec<(usize, search::LiveSearchSides)>> = Vec::with_capacity(workers);
+        let mut iter = items.into_iter();
+        loop {
+            let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        let results: Vec<Result<Vec<(usize, bool)>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut scratch = search::SearchScratch::new();
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for (i, (pos, sides)) in chunk.into_iter().enumerate() {
+                            if i.is_multiple_of(16) && cancel.is_cancelled() {
+                                bail!("HTTP 历史查询已取消");
+                            }
+                            let matched = search::match_live_sides(
+                                &sides,
+                                matcher,
+                                split_head_body,
+                                &mut scratch,
+                                cancel,
+                            )?;
+                            out.push((pos, matched));
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("http_query search worker panicked"))
+                .collect()
+        });
+        for res in results {
+            for (pos, matched) in res? {
+                raw_matches[pos] = Some(matched);
+            }
+        }
+    } else {
+        for (i, (pos, sides)) in items.into_iter().enumerate() {
+            if i.is_multiple_of(16) {
+                ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
+            }
+            let matched = search::match_live_sides(
+                &sides,
+                matcher,
+                split_head_body,
+                single_scratch,
+                cancel,
+            )?;
+            raw_matches[pos] = Some(matched);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1612,6 +1758,7 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
     live_annotations: Vec<crate::LiveHttpAnnotationEntry>,
     mime_enabled: bool,
     script_active: bool,
+    search_cache: Option<&Mutex<Option<SearchMatchCache>>>,
     cancel: &CancellationToken,
 ) -> Result<HttpHistoryResult> {
     // Pass 5: url_filter + summary_invalid check + cheap filters.
@@ -1733,170 +1880,529 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
         let mut body_decoder: Option<ReusableBodyDecoder> = None;
         let mut mime_scratch: Vec<u8> = Vec::new();
         let mut mime_body_stmt: Option<rusqlite::Statement<'_>> = None;
-        let mut live_message_stmt = (matcher.is_some() || script.is_some())
-            .then(|| {
-                transaction.prepare(
-                    "SELECT side,
-                        CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END,
-                        CASE WHEN typeof(body)='blob' AND length(body)<=?3 THEN body END,
-                        body_codec
-                     FROM messages
-                     WHERE flow=?1 AND side IN (0, 1, 2, 3)
-                     ORDER BY side",
-                )
-            })
-            .transpose()?;
-        let mut out = Vec::with_capacity(filtered.len());
-        for (i, idx) in filtered.into_iter().enumerate() {
-            if i.is_multiple_of(CANCEL_CHECK_STRIDE) {
-                ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
-            }
-            let entry = entries[idx].borrow();
-            let p = entry.pending_idx.map(|pi| &pending[pi]);
-            if query.filter.in_scope_only
-                && let Some(scope) = &scope
-                && !scope.is_url_in_scope(&entry.orig_url)
-            {
-                continue;
-            }
-            if query.filter.parameterized_only {
-                let is_param = if filters::url_has_parameters(&entry.orig_url, cancel)? {
-                    true
-                } else {
-                    let dec = body_decoder.get_or_insert_with(ReusableBodyDecoder::new);
-                    filters::parameterized_live_request(transaction, entry.id, p, dec, cancel)?
-                };
-                if !is_param {
+        let mut live_message_stmt: Option<rusqlite::Statement<'_>> = None;
+
+        // Step 7a: in_scope_only + parameterized_only (with per-entry OnceLock caching).
+        let mut candidates = if query.filter.in_scope_only || query.filter.parameterized_only {
+            let mut next = Vec::with_capacity(filtered.len());
+            for (i, idx) in filtered.into_iter().enumerate() {
+                if i.is_multiple_of(CANCEL_CHECK_STRIDE) {
+                    ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
+                }
+                let entry = entries[idx].borrow();
+                let p = entry.pending_idx.map(|pi| &pending[pi]);
+                if query.filter.in_scope_only
+                    && let Some(scope) = &scope
+                    && !scope.is_url_in_scope(&entry.orig_url)
+                {
                     continue;
                 }
-            }
-            if let Some(matcher) = &matcher {
-                let dec = body_decoder.get_or_insert_with(ReusableBodyDecoder::new);
-                let raw_match = search::match_live_row(
-                    live_message_stmt
-                        .as_mut()
-                        .expect("live message statement prepared when matcher is active"),
-                    entry.id,
-                    p,
-                    matcher,
-                    dec,
-                    cancel,
-                )?;
-                if raw_match == query.filter.negative_search {
-                    continue;
-                }
-            }
-            if mime_enabled {
-                let mime = if entry.has_db_response {
-                    match &entry.mime_check {
-                        CachedMime::Ok(mime) => *mime,
-                        CachedMime::Err(msg) => bail!("{msg}"),
-                        CachedMime::Unchecked => filters::HistoryMime::OtherBinary,
-                        CachedMime::NeedsBodyCheck { matched_ct, side } => {
-                            let stmt = match mime_body_stmt.as_mut() {
-                                Some(stmt) => stmt,
-                                None => {
-                                    let prepared = transaction.prepare(
-                                        "SELECT CASE WHEN typeof(body)='blob' THEN length(body) END,
-                                                CASE WHEN typeof(body)='blob' AND length(body)<=?2 THEN body END,
-                                                body_codec
-                                         FROM messages WHERE flow=?1 AND side=?3",
-                                    )?;
-                                    mime_body_stmt.insert(prepared)
-                                }
-                            };
-                            let row: Option<(Option<i64>, Option<Vec<u8>>, u8)> = stmt
-                                .query_row(params![&entry.id_str, MAX_BODY as i64, *side], |row| {
-                                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                                })
-                                .optional()?;
-                            let Some((body_len, stored_body, codec)) = row else {
-                                bail!("HTTP 历史响应正文缺失");
-                            };
+                if query.filter.parameterized_only {
+                    let cacheable = entry.pending_idx.is_none() && entry.in_db_flows;
+                    let is_param = if cacheable
+                        && let Some(&cached) = entry.cached_param.get()
+                    {
+                        cached
+                    } else {
+                        let computed = if filters::url_has_parameters(&entry.orig_url, cancel)? {
+                            true
+                        } else {
                             let dec = body_decoder.get_or_insert_with(ReusableBodyDecoder::new);
-                            if let Some(known_mime) = *matched_ct {
-                                if body_len.is_some_and(|l| l > MAX_BODY as i64) {
-                                    bail!("HTTP MIME 筛选响应正文超过 16 MiB；未返回部分结果");
-                                }
-                                if body_len.is_some_and(|l| l > 0) {
-                                    let stored = stored_body.context("HTTP 历史响应正文缺失")?;
-                                    dec.check_decoded_len(codec, &stored, MAX_BODY).map_err(|err| {
-                                        if err.downcast_ref::<crate::store::body_codec::BodyTooLarge>().is_some() {
-                                            anyhow::anyhow!("HTTP MIME 筛选响应正文超过 16 MiB；未返回部分结果")
-                                        } else {
-                                            err
-                                        }
-                                    })?;
-                                }
-                                known_mime
+                            filters::parameterized_live_request(
+                                transaction,
+                                entry.id,
+                                p,
+                                dec,
+                                cancel,
+                            )?
+                        };
+                        if cacheable {
+                            let _ = entry.cached_param.set(computed);
+                        }
+                        computed
+                    };
+                    if !is_param {
+                        continue;
+                    }
+                }
+                next.push(idx);
+            }
+            next
+        } else {
+            filtered
+        };
+
+        // Step 7b: search_term (incremental cache + batched parallel worker scan).
+        if let Some(matcher) = &matcher
+            && !candidates.is_empty()
+        {
+            let search_key = SearchCacheKey {
+                term: query.filter.search_term.clone(),
+                regex: query.filter.regex,
+                case_sensitive: query.filter.case_sensitive,
+            };
+            let split_head_body =
+                search::can_split_head_and_body(query.filter.regex, &query.filter.search_term);
+            let mut raw_matches: Vec<Option<bool>> = vec![None; candidates.len()];
+            let mut pending_uncached: Vec<usize> = Vec::new();
+            let mut db_uncached: Vec<usize> = Vec::new();
+
+            if let Some(cache_mutex) = search_cache {
+                let guard = cache_mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(cache) = guard.as_ref().filter(|c| c.key == search_key) {
+                    for (pos, &idx) in candidates.iter().enumerate() {
+                        let entry = entries[idx].borrow();
+                        if entry.pending_idx.is_none() && entry.in_db_flows {
+                            if let Some(&m) = cache.matches.get(&entry.id) {
+                                raw_matches[pos] = Some(m);
                             } else {
-                                filters::classify_live_mime_with_decoder(
-                                    None,
-                                    body_len,
-                                    stored_body.as_deref(),
-                                    codec,
-                                    need_utf8_distinction,
-                                    dec,
-                                    &mut mime_scratch,
-                                )?
+                                db_uncached.push(pos);
+                            }
+                        } else {
+                            pending_uncached.push(pos);
+                        }
+                    }
+                } else {
+                    for (pos, &idx) in candidates.iter().enumerate() {
+                        let entry = entries[idx].borrow();
+                        if entry.pending_idx.is_none() && entry.in_db_flows {
+                            db_uncached.push(pos);
+                        } else {
+                            pending_uncached.push(pos);
+                        }
+                    }
+                }
+            } else {
+                for (pos, &idx) in candidates.iter().enumerate() {
+                    let entry = entries[idx].borrow();
+                    if entry.pending_idx.is_none() && entry.in_db_flows {
+                        db_uncached.push(pos);
+                    } else {
+                        pending_uncached.push(pos);
+                    }
+                }
+            }
+
+            if !pending_uncached.is_empty() {
+                let stmt = match live_message_stmt.as_mut() {
+                    Some(stmt) => stmt,
+                    None => live_message_stmt.insert(transaction.prepare(
+                        "SELECT side,
+                            CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END,
+                            CASE WHEN typeof(body)='blob' AND length(body)<=?3 THEN body END,
+                            body_codec
+                         FROM messages
+                         WHERE flow=?1 AND side IN (0, 1, 2, 3)
+                         ORDER BY side",
+                    )?),
+                };
+                let mut scratch = search::SearchScratch::new();
+                for &pos in &pending_uncached {
+                    let entry = entries[candidates[pos]].borrow();
+                    let p = entry.pending_idx.map(|pi| &pending[pi]);
+                    let m = search::match_live_row_fast(
+                        stmt,
+                        entry.id,
+                        p,
+                        matcher,
+                        split_head_body,
+                        &mut scratch,
+                        cancel,
+                    )?;
+                    raw_matches[pos] = Some(m);
+                }
+            }
+
+            if !db_uncached.is_empty() {
+                let workers = query_worker_threads();
+                let mut single_scratch = search::SearchScratch::new();
+                if workers <= 1 || db_uncached.len() < LIVE_SEARCH_PARALLEL_MIN_FLOWS {
+                    let stmt = match live_message_stmt.as_mut() {
+                        Some(stmt) => stmt,
+                        None => live_message_stmt.insert(transaction.prepare(
+                            "SELECT side,
+                                CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END,
+                                CASE WHEN typeof(body)='blob' AND length(body)<=?3 THEN body END,
+                                body_codec
+                             FROM messages
+                             WHERE flow=?1 AND side IN (0, 1, 2, 3)
+                             ORDER BY side",
+                        )?),
+                    };
+                    for &pos in &db_uncached {
+                        let entry = entries[candidates[pos]].borrow();
+                        let m = search::match_live_row_fast(
+                            stmt,
+                            entry.id,
+                            None,
+                            matcher,
+                            split_head_body,
+                            &mut single_scratch,
+                            cancel,
+                        )?;
+                        raw_matches[pos] = Some(m);
+                    }
+                } else {
+                    let mut batch: Vec<(usize, search::LiveSearchSides)> =
+                        Vec::with_capacity(LIVE_SEARCH_BATCH_FLOWS.min(db_uncached.len()));
+                    let mut batch_bytes = 0usize;
+                    if db_uncached.len().saturating_mul(4) >= entries.len() {
+                        // Sequential scan of `messages` avoids random B-tree lookups across UUIDs.
+                        let mut id_to_pos: HashMap<&str, usize> =
+                            HashMap::with_capacity(db_uncached.len());
+                        for &pos in &db_uncached {
+                            let entry = entries[candidates[pos]].borrow();
+                            id_to_pos.insert(entry.id_str.as_str(), pos);
+                        }
+                        let mut scan_stmt = transaction.prepare(
+                            "SELECT flow, side,
+                                CASE WHEN typeof(head)='blob' AND length(head)<=?1 THEN head END,
+                                CASE WHEN typeof(body)='blob' AND length(body)<=?2 THEN body END,
+                                body_codec
+                             FROM messages ORDER BY flow, side",
+                        )?;
+                        let mut rows = scan_stmt.query(params![
+                            crate::store::MAX_MESSAGE_HEAD_BYTES as i64,
+                            MAX_BODY as i64,
+                        ])?;
+                        let mut cur_flow = String::new();
+                        let mut cur_pos: Option<usize> = None;
+                        let mut cur_sides = search::LiveSearchSides::default();
+                        let mut scanned = 0usize;
+                        while let Some(row) = rows.next()? {
+                            if scanned.is_multiple_of(CANCEL_CHECK_STRIDE) {
+                                ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
+                            }
+                            scanned += 1;
+                            let flow = row.get_ref(0)?.as_str()?;
+                            if flow != cur_flow {
+                                if let Some(pos) = cur_pos.take() {
+                                    let taken = std::mem::take(&mut cur_sides);
+                                    batch_bytes += taken.approx_bytes();
+                                    batch.push((pos, taken));
+                                    if batch.len() >= LIVE_SEARCH_BATCH_FLOWS
+                                        || batch_bytes >= LIVE_SEARCH_BATCH_BYTES
+                                    {
+                                        flush_live_search_batch(
+                                            &mut batch,
+                                            &mut batch_bytes,
+                                            &mut raw_matches,
+                                            matcher,
+                                            split_head_body,
+                                            workers,
+                                            &mut single_scratch,
+                                            cancel,
+                                        )?;
+                                    }
+                                }
+                                cur_flow.clear();
+                                cur_flow.push_str(flow);
+                                cur_pos = id_to_pos.get(flow).copied();
+                            }
+                            let Some(_) = cur_pos else {
+                                continue;
+                            };
+                            let side: i64 = row.get(1)?;
+                            if !(0..=3).contains(&side) {
+                                continue;
+                            }
+                            let head: Option<Vec<u8>> = row.get(2)?;
+                            let body: Option<Vec<u8>> = row.get(3)?;
+                            let codec: u8 = row.get(4)?;
+                            cur_sides.sides[side as usize] = Some((head, body, codec));
+                        }
+                        if let Some(pos) = cur_pos.take() {
+                            let taken = std::mem::take(&mut cur_sides);
+                            batch_bytes += taken.approx_bytes();
+                            batch.push((pos, taken));
+                        }
+                        flush_live_search_batch(
+                            &mut batch,
+                            &mut batch_bytes,
+                            &mut raw_matches,
+                            matcher,
+                            split_head_body,
+                            workers,
+                            &mut single_scratch,
+                            cancel,
+                        )?;
+                        for &pos in &db_uncached {
+                            ensure!(raw_matches[pos].is_some(), "HTTP 历史请求消息缺失");
+                        }
+                    } else {
+                        let stmt = match live_message_stmt.as_mut() {
+                            Some(stmt) => stmt,
+                            None => live_message_stmt.insert(transaction.prepare(
+                                "SELECT side,
+                                    CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END,
+                                    CASE WHEN typeof(body)='blob' AND length(body)<=?3 THEN body END,
+                                    body_codec
+                                 FROM messages
+                                 WHERE flow=?1 AND side IN (0, 1, 2, 3)
+                                 ORDER BY side",
+                            )?),
+                        };
+                        for (i, &pos) in db_uncached.iter().enumerate() {
+                            if i.is_multiple_of(256) {
+                                ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
+                            }
+                            let entry = entries[candidates[pos]].borrow();
+                            let mut rows = stmt.query(params![
+                                &entry.id_str,
+                                crate::store::MAX_MESSAGE_HEAD_BYTES as i64,
+                                MAX_BODY as i64,
+                            ])?;
+                            let mut cur_sides = search::LiveSearchSides::default();
+                            while let Some(row) = rows.next()? {
+                                let side: i64 = row.get(0)?;
+                                if !(0..=3).contains(&side) {
+                                    continue;
+                                }
+                                let head: Option<Vec<u8>> = row.get(1)?;
+                                let body: Option<Vec<u8>> = row.get(2)?;
+                                let codec: u8 = row.get(3)?;
+                                cur_sides.sides[side as usize] = Some((head, body, codec));
+                            }
+                            drop(rows);
+                            batch_bytes += cur_sides.approx_bytes();
+                            batch.push((pos, cur_sides));
+                            if batch.len() >= LIVE_SEARCH_BATCH_FLOWS
+                                || batch_bytes >= LIVE_SEARCH_BATCH_BYTES
+                            {
+                                flush_live_search_batch(
+                                    &mut batch,
+                                    &mut batch_bytes,
+                                    &mut raw_matches,
+                                    matcher,
+                                    split_head_body,
+                                    workers,
+                                    &mut single_scratch,
+                                    cancel,
+                                )?;
+                            }
+                        }
+                        flush_live_search_batch(
+                            &mut batch,
+                            &mut batch_bytes,
+                            &mut raw_matches,
+                            matcher,
+                            split_head_body,
+                            workers,
+                            &mut single_scratch,
+                            cancel,
+                        )?;
+                    }
+                }
+
+                if let Some(cache_mutex) = search_cache
+                    && pending.is_empty()
+                {
+                    let mut guard = cache_mutex
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let replace = guard.as_ref().is_none_or(|c| c.key != search_key);
+                    if replace {
+                        let mut map = HashMap::with_capacity(db_uncached.len());
+                        for &pos in &db_uncached {
+                            if let Some(m) = raw_matches[pos] {
+                                map.insert(entries[candidates[pos]].borrow().id, m);
+                            }
+                        }
+                        *guard = Some(SearchMatchCache {
+                            key: search_key,
+                            matches: map,
+                        });
+                    } else if let Some(cache) = guard.as_mut() {
+                        cache.matches.reserve(db_uncached.len());
+                        for &pos in &db_uncached {
+                            if let Some(m) = raw_matches[pos] {
+                                cache.matches.insert(entries[candidates[pos]].borrow().id, m);
                             }
                         }
                     }
-                } else if let Some(response) = p.and_then(|p| {
-                    p.first_response.as_ref().or(p.response.as_ref())
-                }) {
-                    filters::infer_history_mime(&response.headers, &response.body)
-                } else {
-                    filters::HistoryMime::OtherBinary
-                };
-                if !query.filter.mime_types[mime.index()] {
-                    continue;
                 }
             }
-            if let Some(script) = script {
-                let dec = body_decoder.get_or_insert_with(ReusableBodyDecoder::new);
-                let (req_raw, resp_raw) = search::load_live_raw_messages(
-                    live_message_stmt
-                        .as_mut()
-                        .expect("live message statement prepared when script is active"),
-                    entry.id,
-                    p,
-                    dec,
-                    cancel,
-                )?;
-                let (notes, highlight_color) = live_annotation_store
-                    .get(&entry.id)
-                    .map_or(("", 0), |a| (a.notes.as_str(), a.highlight));
-                let length = u64::try_from(
-                    effective_response_length(entry, pending).unwrap_or(0).max(0),
-                )?;
-                let port = u16::try_from(effective_listener_port(entry, pending))
-                    .ok()
-                    .filter(|&port| port > 0);
-                let in_scope = scope
-                    .as_ref()
-                    .is_some_and(|s| s.is_url_in_scope(&entry.orig_url));
-                let matched = crate::http::eval_http_filter_script_with_highlight_color_and_cancel(
-                    script,
-                    &entry.orig_method,
-                    &entry.orig_url,
-                    entry.orig_status,
-                    length,
-                    req_raw.as_deref(),
-                    resp_raw.as_deref(),
-                    notes,
-                    highlight_color,
-                    port,
-                    in_scope,
-                    cancel,
-                )?;
-                if !matched {
-                    continue;
+
+            let mut next = Vec::with_capacity(candidates.len());
+            for (pos, idx) in candidates.into_iter().enumerate() {
+                let raw_match = raw_matches[pos].expect("every candidate evaluated for search");
+                if raw_match != query.filter.negative_search {
+                    next.push(idx);
                 }
             }
-            out.push(idx);
+            candidates = next;
         }
-        out
+
+        // Step 7c & 7d: mime_enabled (with OnceLock sniff cache) + filter_script.
+        if mime_enabled || script.is_some() {
+            let mut out = Vec::with_capacity(candidates.len());
+            for (i, idx) in candidates.into_iter().enumerate() {
+                if i.is_multiple_of(CANCEL_CHECK_STRIDE) {
+                    ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
+                }
+                let entry = entries[idx].borrow();
+                let p = entry.pending_idx.map(|pi| &pending[pi]);
+                if mime_enabled {
+                    let cacheable = entry.pending_idx.is_none() && entry.in_db_flows;
+                    let mime = if entry.has_db_response {
+                        match &entry.mime_check {
+                            CachedMime::Ok(mime) => *mime,
+                            CachedMime::Err(msg) => bail!("{msg}"),
+                            CachedMime::Unchecked => filters::HistoryMime::OtherBinary,
+                            CachedMime::NeedsBodyCheck { matched_ct, side } => {
+                                if cacheable
+                                    && let Some(&cached) = entry.resolved_mime_exact.get()
+                                {
+                                    cached
+                                } else if cacheable
+                                    && !need_utf8_distinction
+                                    && let Some(&cached) = entry.resolved_mime_coarse.get()
+                                {
+                                    cached
+                                } else {
+                                    let stmt = match mime_body_stmt.as_mut() {
+                                        Some(stmt) => stmt,
+                                        None => {
+                                            let prepared = transaction.prepare(
+                                                "SELECT CASE WHEN typeof(body)='blob' THEN length(body) END,
+                                                        CASE WHEN typeof(body)='blob' AND length(body)<=?2 THEN body END,
+                                                        body_codec
+                                                 FROM messages WHERE flow=?1 AND side=?3",
+                                            )?;
+                                            mime_body_stmt.insert(prepared)
+                                        }
+                                    };
+                                    let row: Option<(Option<i64>, Option<Vec<u8>>, u8)> = stmt
+                                        .query_row(
+                                            params![&entry.id_str, MAX_BODY as i64, *side],
+                                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                                        )
+                                        .optional()?;
+                                    let Some((body_len, stored_body, codec)) = row else {
+                                        bail!("HTTP 历史响应正文缺失");
+                                    };
+                                    let dec =
+                                        body_decoder.get_or_insert_with(ReusableBodyDecoder::new);
+                                    let resolved = if let Some(known_mime) = *matched_ct {
+                                        if body_len.is_some_and(|l| l > MAX_BODY as i64) {
+                                            bail!(
+                                                "HTTP MIME 筛选响应正文超过 16 MiB；未返回部分结果"
+                                            );
+                                        }
+                                        if body_len.is_some_and(|l| l > 0) {
+                                            let stored =
+                                                stored_body.context("HTTP 历史响应正文缺失")?;
+                                            dec.check_decoded_len(codec, &stored, MAX_BODY)
+                                                .map_err(|err| {
+                                                    if err
+                                                        .downcast_ref::<
+                                                            crate::store::body_codec::BodyTooLarge,
+                                                        >()
+                                                        .is_some()
+                                                    {
+                                                        anyhow::anyhow!(
+                                                            "HTTP MIME 筛选响应正文超过 16 MiB；未返回部分结果"
+                                                        )
+                                                    } else {
+                                                        err
+                                                    }
+                                                })?;
+                                        }
+                                        if cacheable {
+                                            let _ = entry.resolved_mime_exact.set(known_mime);
+                                        }
+                                        known_mime
+                                    } else {
+                                        let m = filters::classify_live_mime_with_decoder(
+                                            None,
+                                            body_len,
+                                            stored_body.as_deref(),
+                                            codec,
+                                            need_utf8_distinction,
+                                            dec,
+                                            &mut mime_scratch,
+                                        )?;
+                                        if cacheable {
+                                            if need_utf8_distinction
+                                                || m != filters::HistoryMime::OtherText
+                                            {
+                                                let _ = entry.resolved_mime_exact.set(m);
+                                            } else {
+                                                let _ = entry.resolved_mime_coarse.set(m);
+                                            }
+                                        }
+                                        m
+                                    };
+                                    resolved
+                                }
+                            }
+                        }
+                    } else if let Some(response) = p.and_then(|p| {
+                        p.first_response.as_ref().or(p.response.as_ref())
+                    }) {
+                        filters::infer_history_mime(&response.headers, &response.body)
+                    } else {
+                        filters::HistoryMime::OtherBinary
+                    };
+                    if !query.filter.mime_types[mime.index()] {
+                        continue;
+                    }
+                }
+                if let Some(script) = script {
+                    let stmt = match live_message_stmt.as_mut() {
+                        Some(stmt) => stmt,
+                        None => live_message_stmt.insert(transaction.prepare(
+                            "SELECT side,
+                                CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END,
+                                CASE WHEN typeof(body)='blob' AND length(body)<=?3 THEN body END,
+                                body_codec
+                             FROM messages
+                             WHERE flow=?1 AND side IN (0, 1, 2, 3)
+                             ORDER BY side",
+                        )?),
+                    };
+                    let dec = body_decoder.get_or_insert_with(ReusableBodyDecoder::new);
+                    let (req_raw, resp_raw) =
+                        search::load_live_raw_messages(stmt, entry.id, p, dec, cancel)?;
+                    let (notes, highlight_color) = live_annotation_store
+                        .get(&entry.id)
+                        .map_or(("", 0), |a| (a.notes.as_str(), a.highlight));
+                    let length = u64::try_from(
+                        effective_response_length(entry, pending).unwrap_or(0).max(0),
+                    )?;
+                    let port = u16::try_from(effective_listener_port(entry, pending))
+                        .ok()
+                        .filter(|&port| port > 0);
+                    let in_scope = scope
+                        .as_ref()
+                        .is_some_and(|s| s.is_url_in_scope(&entry.orig_url));
+                    let matched =
+                        crate::http::eval_http_filter_script_with_highlight_color_and_cancel(
+                            script,
+                            &entry.orig_method,
+                            &entry.orig_url,
+                            entry.orig_status,
+                            length,
+                            req_raw.as_deref(),
+                            resp_raw.as_deref(),
+                            notes,
+                            highlight_color,
+                            port,
+                            in_scope,
+                            cancel,
+                        )?;
+                    if !matched {
+                        continue;
+                    }
+                }
+                out.push(idx);
+            }
+            out
+        } else {
+            candidates
+        }
     };
 
     let total = matched_indices.len();
@@ -1923,8 +2429,23 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
                 continue;
             }
             selected_ranks.push((entry_id, rank));
-            let value = load_live_history_row(&mut summary_stmt, entry, pending)?;
-            let row_bytes = summary_bytes(&value)?;
+            let cacheable = entry.pending_idx.is_none() && entry.in_db_flows;
+            let cached_mat = if cacheable {
+                entry.cached_materialized.get()
+            } else {
+                None
+            };
+            let (value, row_bytes, cached_meta) = if let Some(mat) = cached_mat {
+                (
+                    HistoryRow::Live(mat.summary.clone()),
+                    mat.summary_bytes,
+                    Some(mat.metadata.clone()),
+                )
+            } else {
+                let value = load_live_history_row(&mut summary_stmt, entry, pending)?;
+                let row_bytes = summary_bytes(&value)?;
+                (value, row_bytes, None)
+            };
             bytes = bytes
                 .checked_add(row_bytes)
                 .context("HTTP 所选摘要大小溢出")?;
@@ -1936,16 +2457,28 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
                 live_numbers.push((entry.id, entry.capture_number));
             }
             if metadata_ids.insert(entry_id) {
-                let HistoryRow::Live(summary) = &value else {
-                    unreachable!()
+                let meta = if let Some(meta) = cached_meta {
+                    meta
+                } else {
+                    let HistoryRow::Live(summary) = &value else {
+                        unreachable!()
+                    };
+                    let known_port = cacheable
+                        .then(|| entry.denorm_listener_port.and_then(|p| u16::try_from(p).ok()));
+                    let meta = meta_loader.load_live(
+                        summary,
+                        known_port,
+                        pending_by_id.get(&summary.id).copied(),
+                    )?;
+                    if cacheable {
+                        let _ = entry.cached_materialized.set(Arc::new(MaterializedLiveRow {
+                            summary: summary.clone(),
+                            summary_bytes: row_bytes,
+                            metadata: meta.clone(),
+                        }));
+                    }
+                    meta
                 };
-                let known_port = (entry.in_db_flows && entry.pending_idx.is_none())
-                    .then(|| entry.denorm_listener_port.and_then(|p| u16::try_from(p).ok()));
-                let meta = meta_loader.load_live(
-                    summary,
-                    known_port,
-                    pending_by_id.get(&summary.id).copied(),
-                )?;
                 row_metadata.push((entry_id, meta));
             }
             selected_rows.push(value);
@@ -1969,15 +2502,24 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
         ensure!(!cancel.is_cancelled(), "HTTP 历史查询已取消");
         let entry = entries[idx].borrow();
         let entry_id = HistoryEntryId::Live(entry.id);
+        let cacheable = entry.pending_idx.is_none() && entry.in_db_flows;
         let selected_index = selected_rows
             .iter()
             .position(|selected| selected.id() == entry_id);
-        let (value, next_bytes) = if let Some(index) = selected_index {
-            (selected_rows.remove(index), 0)
+        let (value, next_bytes, cached_meta) = if let Some(index) = selected_index {
+            (selected_rows.remove(index), 0, None)
+        } else if cacheable
+            && let Some(mat) = entry.cached_materialized.get()
+        {
+            (
+                HistoryRow::Live(mat.summary.clone()),
+                mat.summary_bytes,
+                Some(mat.metadata.clone()),
+            )
         } else {
             let value = load_live_history_row(&mut summary_stmt, entry, pending)?;
             let row_bytes = summary_bytes(&value)?;
-            (value, row_bytes)
+            (value, row_bytes, None)
         };
         if bytes
             .checked_add(next_bytes)
@@ -1990,16 +2532,28 @@ fn filter_sort_and_materialize<E: Borrow<LiveEntry>>(
             live_numbers.push((entry.id, entry.capture_number));
         }
         if metadata_ids.insert(entry_id) {
-            let HistoryRow::Live(summary) = &value else {
-                unreachable!()
+            let meta = if let Some(meta) = cached_meta {
+                meta
+            } else {
+                let HistoryRow::Live(summary) = &value else {
+                    unreachable!()
+                };
+                let known_port = cacheable
+                    .then(|| entry.denorm_listener_port.and_then(|p| u16::try_from(p).ok()));
+                let meta = meta_loader.load_live(
+                    summary,
+                    known_port,
+                    pending_by_id.get(&summary.id).copied(),
+                )?;
+                if cacheable {
+                    let _ = entry.cached_materialized.set(Arc::new(MaterializedLiveRow {
+                        summary: summary.clone(),
+                        summary_bytes: next_bytes,
+                        metadata: meta.clone(),
+                    }));
+                }
+                meta
             };
-            let known_port = (entry.in_db_flows && entry.pending_idx.is_none())
-                .then(|| entry.denorm_listener_port.and_then(|p| u16::try_from(p).ok()));
-            let meta = meta_loader.load_live(
-                summary,
-                known_port,
-                pending_by_id.get(&summary.id).copied(),
-            )?;
             row_metadata.push((entry_id, meta));
         }
         page.push(value);

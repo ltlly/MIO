@@ -83,6 +83,7 @@ impl MetadataRepo<&mut ProjectStore> {
         write_workspace(&transaction, workspace)?;
         transaction.commit()?;
         self.0.update_workspace_cache(workspace);
+        self.0.advance_unrelated_caches(before_tc, false, true, true)?;
         self.0.record_non_proxy_history_changes(before_tc)?;
         Ok(())
     }
@@ -97,6 +98,7 @@ impl MetadataRepo<&mut ProjectStore> {
         write_workspace_with_mode(&transaction, workspace, true)?;
         transaction.commit()?;
         self.0.update_workspace_cache(workspace);
+        self.0.advance_unrelated_caches(before_tc, false, true, true)?;
         self.0.record_non_proxy_history_changes(before_tc)?;
         Ok(())
     }

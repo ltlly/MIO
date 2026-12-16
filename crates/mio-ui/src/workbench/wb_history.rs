@@ -162,6 +162,7 @@ impl Workbench {
             delegate.offset = offset;
             delegate.total = total;
             delegate.loading = false;
+            delegate.apply_sort(requested_sort);
             if let Some(row) = selected {
                 if state.selected_row() != Some(row) {
                     state.set_selected_row_without_scroll(row, cx);
@@ -301,6 +302,57 @@ impl Workbench {
     ) {
         let (filter, sort, enabled) = self.http_filter.requested();
         self.query_http_history_filtered(filter, sort, enabled, offset, window, cx);
+    }
+
+    pub(in crate::workbench) fn maybe_auto_refresh_history(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const AUTO_REFRESH_MIN_INTERVAL: std::time::Duration =
+            std::time::Duration::from_millis(150);
+        if cfg!(test) {
+            let offset = self.history.read(cx).delegate().offset;
+            self.query_history(offset, window, cx);
+            return;
+        }
+        let remaining = self
+            .last_auto_history_query
+            .and_then(|last| AUTO_REFRESH_MIN_INTERVAL.checked_sub(last.elapsed()));
+        let Some(delay) = remaining else {
+            self.auto_history_refresh_task = None;
+            let offset = self.history.read(cx).delegate().offset;
+            self.query_history(offset, window, cx);
+            return;
+        };
+        if self.auto_history_refresh_task.is_some() {
+            return;
+        }
+        let timer = cx.background_executor().timer(delay);
+        let owner = self.owner_window;
+        self.auto_history_refresh_task = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = owner.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| {
+                    view.auto_history_refresh_task = None;
+                    if view.shutdown_requested
+                        || view.runtime_result.is_some()
+                        || !view.history_dirty
+                        || view.history_loading
+                        || view.project.is_none()
+                        || !view.backend_available()
+                        || view.transition.is_some()
+                        || (view.has_traffic && !view.is_http_history_visible(cx))
+                    {
+                        return;
+                    }
+                    let error = view.error.take();
+                    let offset = view.history.read(cx).delegate().offset;
+                    view.query_history(offset, window, cx);
+                    view.error = view.error.take().or(error);
+                });
+            });
+        }));
     }
 
     pub(in crate::workbench) fn clear_history_detail(

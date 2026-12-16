@@ -344,6 +344,8 @@ pub(crate) struct Workbench {
     pub(in crate::workbench) query_revision: u64,
     pub(in crate::workbench) history_loading: bool,
     pub(in crate::workbench) history_dirty: bool,
+    pub(in crate::workbench) last_auto_history_query: Option<std::time::Instant>,
+    pub(in crate::workbench) auto_history_refresh_task: Option<Task<()>>,
     pub(super) pending_history_delete: Option<(ProjectKey, mio_core::Uuid)>,
     pub(in crate::workbench) has_traffic: bool,
     pub(in crate::workbench) selection_revision: u64,

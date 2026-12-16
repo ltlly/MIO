@@ -2,6 +2,22 @@ use super::*;
 
 impl State {
     pub(super) async fn command(&mut self, command: Command) -> Result<()> {
+        if matches!(
+            &command,
+            Command::QueryGlobalSearch { .. }
+                | Command::Audit(_)
+                | Command::DeleteHttpHistory { .. }
+                | Command::ClearLiveProxyHistory { .. }
+                | Command::SaveProject { .. }
+                | Command::SlimSaveProjectAs { .. }
+                | Command::NewProject { .. }
+                | Command::OpenProject { .. }
+                | Command::Quiesce { .. }
+                | Command::ConvertExternal { .. }
+                | Command::Plugin { .. }
+        ) {
+            self.flush_pending_passive_audit();
+        }
         match command {
             Command::QueryGlobalSearch { query, cancel } => {
                 self.query_global_search(query, cancel).await;
@@ -64,6 +80,8 @@ impl State {
             | Command::SelectRepeaterHistory { .. }
             | Command::ReadFlow { .. }
             | Command::QueryWebSocketHistory { .. }
+            | Command::DeleteWebSocketHistory { .. }
+            | Command::ClearWebSocketHistory { .. }
             | Command::ReadWebSocket { .. }
             | Command::ReadWebSocketNotes { .. } => self.command_history_queries(command).await?,
             Command::SetWebSocketNotes { .. }
@@ -165,6 +183,12 @@ pub(super) fn command_context(
         Command::ReadFlow { project, .. } => ("read_flow", Some(*project)),
         Command::QueryWebSocketHistory { project, .. } => {
             ("query_websocket_history", Some(*project))
+        }
+        Command::DeleteWebSocketHistory { project, .. } => {
+            ("delete_websocket_history", Some(*project))
+        }
+        Command::ClearWebSocketHistory { project, .. } => {
+            ("clear_websocket_history", Some(*project))
         }
         Command::ReadWebSocket { project, .. } => ("read_websocket", Some(*project)),
         Command::ReadWebSocketNotes { project, .. } => ("read_websocket_notes", Some(*project)),

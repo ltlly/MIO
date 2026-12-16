@@ -175,24 +175,34 @@ impl crate::store::FlowsRepo<&mut ProjectStore> {
                 "SELECT
                     CASE WHEN typeof(f.summary) = 'blob' AND length(f.summary) <= ?2 THEN f.summary END,
                     f.state NOT IN ('pending', 'intercepted'),
-                    EXISTS(SELECT 1 FROM main.intruder_results WHERE flow = ?1)
-                        OR EXISTS(SELECT 1 FROM main.repeater_history WHERE flow = ?1)
-                        OR EXISTS(SELECT 1 FROM main.websocket_messages WHERE flow = ?1)
-                        OR EXISTS(SELECT 1 FROM main.websocket_connections WHERE flow = ?1)
-                        OR (EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='site_map_entries')
-                            AND EXISTS(SELECT 1 FROM main.site_map_entries WHERE id = ?1 OR owner = ('live:' || ?1)))
+                    EXISTS(SELECT 1 FROM main.intruder_results WHERE flow = ?1),
+                    EXISTS(SELECT 1 FROM main.repeater_history WHERE flow = ?1),
+                    EXISTS(SELECT 1 FROM main.websocket_messages WHERE flow = ?1)
                  FROM main.flows f
                  WHERE f.id = ?1",
             )?;
             for &flow_id in &unique_ids {
-                let (summary_blob, is_terminal, is_referenced): (Option<Vec<u8>>, bool, bool) =
-                    check
-                        .query_row(
-                            params![flow_id.to_string(), MAX_SUMMARY_BYTES as i64],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .optional()?
-                        .with_context(|| format!("HTTP 历史记录 {flow_id} 不存在或属于只读归档"))?;
+                let (
+                    summary_blob,
+                    is_terminal,
+                    in_intruder,
+                    in_repeater_history,
+                    in_websocket,
+                ): (Option<Vec<u8>>, bool, bool, bool, bool) = check
+                    .query_row(
+                        params![flow_id.to_string(), MAX_SUMMARY_BYTES as i64],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                    .with_context(|| format!("HTTP 历史记录 {flow_id} 不存在或属于只读归档"))?;
                 let summary_bytes = summary_blob
                     .with_context(|| format!("HTTP 历史记录 {flow_id} 摘要损坏或超过 1 MiB"))?;
                 let summary: FlowSummary =
@@ -208,23 +218,40 @@ impl crate::store::FlowsRepo<&mut ProjectStore> {
                         && !matches!(summary.state, FlowState::Pending | FlowState::Intercepted),
                     "HTTP 历史记录 {flow_id} 仍在传输或拦截中，不能删除"
                 );
-                ensure!(
-                    !pinned_flows.contains(&flow_id) && !is_referenced,
-                    "HTTP 历史记录 {flow_id} 仍被 Repeater、Intruder 或 WebSocket 引用，不能删除"
-                );
+                let in_repeater = pinned_flows.contains(&flow_id) || in_repeater_history;
+                if in_repeater || in_intruder || in_websocket {
+                    let mut holders = Vec::with_capacity(3);
+                    if in_repeater {
+                        holders.push("Repeater");
+                    }
+                    if in_intruder {
+                        holders.push("Intruder");
+                    }
+                    if in_websocket {
+                        holders.push("WebSocket");
+                    }
+                    anyhow::bail!(
+                        "HTTP 历史记录 {flow_id} 仍被 {} 引用，不能删除",
+                        holders.join("、")
+                    );
+                }
             }
         }
         {
             let mut delete_messages = tx.prepare("DELETE FROM main.messages WHERE flow = ?1")?;
+            let mut delete_ws_conn =
+                tx.prepare("DELETE FROM main.websocket_connections WHERE flow = ?1")?;
             let mut delete_flow = tx.prepare("DELETE FROM main.flows WHERE id = ?1")?;
             for &flow_id in &unique_ids {
                 let key = flow_id.to_string();
                 delete_messages.execute([&key])?;
+                delete_ws_conn.execute([&key])?;
                 let deleted = delete_flow.execute([&key])?;
                 ensure!(deleted == 1, "删除 HTTP 历史记录 {flow_id} 数量异常");
             }
         }
-        crate::store::plugin_storage::remove_live_http_annotations(&tx, &unique_ids)?;
+        let unpinned_annotations = filter_flows_without_site_map_entry(&tx, &unique_ids)?;
+        crate::store::plugin_storage::remove_live_http_annotations(&tx, &unpinned_annotations)?;
         crate::store::provenance::remove_flow_provenance(&tx, &unique_ids)?;
         let audit_changed = unlink_deleted_audit_flows(&tx, &unique_ids)?;
         {
@@ -238,7 +265,8 @@ impl crate::store::FlowsRepo<&mut ProjectStore> {
             }
         }
         tx.commit()?;
-        self.0.advance_workspace_cache_changes(before_tc)?;
+        self.0
+            .advance_unrelated_caches(before_tc, true, !audit_changed, true)?;
         self.0
             .record_proxy_history_flow_changes(before_tc, &unique_ids)?;
         Ok((unique_ids, audit_changed))
@@ -280,9 +308,6 @@ impl crate::store::FlowsRepo<&mut ProjectStore> {
                    AND NOT EXISTS(SELECT 1 FROM main.intruder_results WHERE flow = f.id)
                    AND NOT EXISTS(SELECT 1 FROM main.repeater_history WHERE flow = f.id)
                    AND NOT EXISTS(SELECT 1 FROM main.websocket_messages WHERE flow = f.id)
-                   AND NOT EXISTS(SELECT 1 FROM main.websocket_connections WHERE flow = f.id)
-                   AND NOT (EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='site_map_entries')
-                       AND EXISTS(SELECT 1 FROM main.site_map_entries WHERE id = f.id OR owner = ('live:' || f.id)))
                  ORDER BY f.started DESC, f.id",
             )?;
             let mut rows = query.query([MAX_SUMMARY_BYTES as i64])?;
@@ -308,15 +333,19 @@ impl crate::store::FlowsRepo<&mut ProjectStore> {
         }
         {
             let mut delete_messages = tx.prepare("DELETE FROM main.messages WHERE flow = ?1")?;
+            let mut delete_ws_conn =
+                tx.prepare("DELETE FROM main.websocket_connections WHERE flow = ?1")?;
             let mut delete_flow = tx.prepare("DELETE FROM main.flows WHERE id = ?1")?;
             for &flow_id in &deleted_ids {
                 let key = flow_id.to_string();
                 delete_messages.execute([&key])?;
+                delete_ws_conn.execute([&key])?;
                 let deleted = delete_flow.execute([&key])?;
                 ensure!(deleted == 1, "清空 HTTP 历史记录 {flow_id} 数量异常");
             }
         }
-        crate::store::plugin_storage::remove_live_http_annotations(&tx, &deleted_ids)?;
+        let unpinned_annotations = filter_flows_without_site_map_entry(&tx, &deleted_ids)?;
+        crate::store::plugin_storage::remove_live_http_annotations(&tx, &unpinned_annotations)?;
         crate::store::provenance::remove_flow_provenance(&tx, &deleted_ids)?;
         let audit_changed = unlink_deleted_audit_flows(&tx, &deleted_ids)?;
         {
@@ -330,7 +359,10 @@ impl crate::store::FlowsRepo<&mut ProjectStore> {
             }
         }
         tx.commit()?;
-        self.0.advance_workspace_cache_changes(before_tc)?;
+        self.0
+            .advance_unrelated_caches(before_tc, true, !audit_changed, true)?;
+        self.0
+            .record_proxy_history_flow_changes(before_tc, &deleted_ids)?;
         Ok((deleted_ids, audit_changed))
     }
 
@@ -339,6 +371,34 @@ impl crate::store::FlowsRepo<&mut ProjectStore> {
         self.clear_live_proxy_history_with_audit_changed()
             .map(|(deleted, _)| deleted)
     }
+}
+
+fn filter_flows_without_site_map_entry(
+    tx: &rusqlite::Transaction<'_>,
+    flow_ids: &[FlowId],
+) -> Result<Vec<FlowId>> {
+    if flow_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_site_map: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='site_map_entries')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_site_map {
+        return Ok(flow_ids.to_vec());
+    }
+    let mut check = tx.prepare(
+        "SELECT EXISTS(SELECT 1 FROM main.site_map_entries WHERE id = ?1 OR owner = ('live:' || ?1))",
+    )?;
+    let mut out = Vec::with_capacity(flow_ids.len());
+    for &flow_id in flow_ids {
+        let in_site_map: bool = check.query_row([flow_id.to_string()], |row| row.get(0))?;
+        if !in_site_map {
+            out.push(flow_id);
+        }
+    }
+    Ok(out)
 }
 
 fn unlink_deleted_audit_flows(tx: &rusqlite::Transaction<'_>, deleted: &[FlowId]) -> Result<bool> {
@@ -524,4 +584,131 @@ fn matches_logger_filter(summary: &FlowSummary, needle: &str) -> bool {
         || summary
             .status
             .is_some_and(|status| status.to_string().contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        FlowRecord, FlowState, HttpRequest, HttpResponse, HttpVersion, WebSocketDirection,
+        WebSocketKind, WebSocketMessage,
+    };
+
+    fn sample_proxy_flow(url: &str, started: i64) -> FlowRecord {
+        let id = Uuid::new_v4();
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: url.into(),
+            version: HttpVersion::Http11,
+            headers: Vec::new(),
+            body: Vec::new(),
+            trailers: Vec::new(),
+        };
+        let resp = HttpResponse {
+            status: 200,
+            version: HttpVersion::Http11,
+            reason_phrase: Some(b"OK".to_vec()),
+            headers: Vec::new(),
+            body: b"ok".to_vec(),
+            trailers: Vec::new(),
+        };
+        FlowRecord {
+            summary: FlowSummary {
+                id,
+                revision: 1,
+                source: TrafficSource::Proxy,
+                method: "GET".into(),
+                url: url.into(),
+                state: FlowState::Complete,
+                status: Some(200),
+                started_unix_ms: started,
+                elapsed_ms: 5,
+                request_bytes: 0,
+                response_bytes: 2,
+            },
+            request: req,
+            response: Some(resp),
+        }
+    }
+
+    #[test]
+    fn delete_and_clear_live_proxy_history_succeed_when_only_site_map_tracks_flow() {
+        let mut store = ProjectStore::create(None).unwrap();
+        let first = sample_proxy_flow("http://example.invalid/one", 10);
+        let second = sample_proxy_flow("http://example.invalid/two", 20);
+        store.flows_mut().put(&first).unwrap();
+        store.flows_mut().put(&second).unwrap();
+        let ws_rev = store.metadata().workspace().unwrap().revision;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        for flow in [&first, &second] {
+            let owner = format!("live:{}", flow.summary.id);
+            let row = crate::HistoryRow::Live(flow.summary.clone());
+            let detail = crate::SiteMapEntryDetail {
+                row_id: crate::HistoryEntryId::Live(flow.summary.id),
+                record: flow.clone(),
+                original: crate::OriginalMessages::default(),
+                request_raw: crate::request_to_raw(&flow.request),
+                response_raw: flow.response.as_ref().map(crate::response_to_raw),
+                original_request_raw: None,
+                original_response_raw: None,
+            };
+            store
+                .site_map_mut()
+                .add_entry(ws_rev, &owner, row, detail, false, &cancel)
+                .unwrap();
+        }
+
+        let deleted = store
+            .flows_mut()
+            .delete_live_proxy_flows(&[first.summary.id])
+            .unwrap();
+        assert_eq!(deleted, vec![first.summary.id]);
+        assert!(store.flows().read_optional(first.summary.id).unwrap().is_none());
+
+        let (cleared, _) = store
+            .flows_mut()
+            .clear_live_proxy_history_with_audit_changed()
+            .unwrap();
+        assert_eq!(cleared, vec![second.summary.id]);
+        assert!(store.flows().read_optional(second.summary.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_live_proxy_flow_reports_exact_holder_and_succeeds_after_ws_delete() {
+        let mut store = ProjectStore::create(None).unwrap();
+        let ws_flow = sample_proxy_flow("http://example.invalid/ws", 30);
+        store.flows_mut().put(&ws_flow).unwrap();
+        let msg = WebSocketMessage {
+            id: Uuid::new_v4(),
+            revision: 1,
+            flow_id: ws_flow.summary.id,
+            sequence: 1,
+            direction: WebSocketDirection::ClientToServer,
+            kind: WebSocketKind::Text,
+            payload: b"hello".to_vec(),
+            observed_unix_ms: 31,
+        };
+        store.websocket_mut().put(&msg).unwrap();
+
+        let err = store
+            .flows_mut()
+            .delete_live_proxy_flows(&[ws_flow.summary.id])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("WebSocket"), "unexpected error: {err}");
+        assert!(
+            !err.contains("Repeater") && !err.contains("Intruder"),
+            "must not blame unreferenced tools: {err}"
+        );
+
+        let removed_ws = store.websocket_mut().delete_live_messages(&[msg.id]).unwrap();
+        assert_eq!(removed_ws, vec![msg.id]);
+
+        let deleted = store
+            .flows_mut()
+            .delete_live_proxy_flows(&[ws_flow.summary.id])
+            .unwrap();
+        assert_eq!(deleted, vec![ws_flow.summary.id]);
+        assert!(store.flows().read_optional(ws_flow.summary.id).unwrap().is_none());
+    }
 }

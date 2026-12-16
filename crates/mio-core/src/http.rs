@@ -106,6 +106,7 @@ pub use request_codec::{
 pub use response_len::intruder_response_len;
 #[cfg(test)]
 pub use response_len::response_raw_len;
+pub(crate) use to_raw::{append_body_into, write_request_head_into, write_response_head_into};
 pub use to_raw::{request_to_raw, response_to_raw};
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -12,9 +12,9 @@ use crate::{
 
 pub(super) const KEY: &str = "audit_state";
 
-type FindingKey = (String, String, String, Option<String>, AuditPhase);
+pub(crate) type FindingKey = (String, String, String, Option<String>, AuditPhase);
 
-fn finding_key(finding: &AuditFinding) -> FindingKey {
+pub(crate) fn finding_key(finding: &AuditFinding) -> FindingKey {
     (
         finding.issue_id.clone(),
         finding.host.clone(),
@@ -77,12 +77,53 @@ fn read(connection: &Connection) -> Result<AuditStateSnapshot> {
 
 impl<S: std::ops::Deref<Target = ProjectStore>> super::AuditRepo<S> {
     pub(crate) fn read_state(&self) -> Result<AuditStateSnapshot> {
+        let (state, _) = self.read_state_cached()?;
+        Ok((*state).clone())
+    }
+
+    pub(crate) fn read_state_cached(
+        &self,
+    ) -> Result<(Arc<AuditStateSnapshot>, Arc<HashSet<FindingKey>>)> {
+        let dv: i64 = self
+            .0
+            .connection
+            .pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let sv: i64 = self
+            .0
+            .connection
+            .pragma_query_value(None, "schema_version", |row| row.get(0))?;
+        let tc = super::query_total_changes(&self.0.connection)?;
+        if let Ok(guard) = self.0.cache.lock()
+            && let Some(entry) = guard.audit.as_ref()
+            && entry.data_version == dv
+            && entry.schema_version == sv
+            && entry.total_changes == tc
+        {
+            return Ok((Arc::clone(&entry.state), Arc::clone(&entry.finding_keys)));
+        }
         let tx = self.0.connection.unchecked_transaction()?;
         ensure!(
             metadata::project_id(&tx)? == self.0.id,
             "审计状态项目归属已改变"
         );
-        read(&tx)
+        let state = read(&tx)?;
+        let tx_dv: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let tx_sv: i64 = tx.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+        let tx_tc = super::query_total_changes(&tx)?;
+        tx.commit()?;
+        let finding_keys: Arc<HashSet<FindingKey>> =
+            Arc::new(state.findings.iter().map(finding_key).collect());
+        let state = Arc::new(state);
+        if let Ok(mut guard) = self.0.cache.lock() {
+            guard.audit = Some(super::AuditStateCacheEntry {
+                data_version: tx_dv,
+                schema_version: tx_sv,
+                total_changes: tx_tc,
+                state: Arc::clone(&state),
+                finding_keys: Arc::clone(&finding_keys),
+            });
+        }
+        Ok((state, finding_keys))
     }
 }
 
@@ -90,6 +131,26 @@ impl super::AuditRepo<&mut ProjectStore> {
     pub(crate) fn write_state(
         &mut self,
         next: &AuditStateSnapshot,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.write_state_inner(next, None, cancel)
+    }
+
+    pub(crate) fn write_state_owned(
+        &mut self,
+        next: AuditStateSnapshot,
+        finding_keys: HashSet<FindingKey>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let state = Arc::new(next);
+        let keys = Arc::new(finding_keys);
+        self.write_state_inner(&state, Some((Arc::clone(&state), keys)), cancel)
+    }
+
+    fn write_state_inner(
+        &mut self,
+        next: &AuditStateSnapshot,
+        prebuilt_cache: Option<(Arc<AuditStateSnapshot>, Arc<HashSet<FindingKey>>)>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         ensure!(!cancel.is_cancelled(), "审计状态更新已取消");
@@ -125,7 +186,32 @@ impl super::AuditRepo<&mut ProjectStore> {
         )?;
         ensure!(!cancel.is_cancelled(), "审计状态更新已取消");
         tx.commit()?;
-        self.0.advance_workspace_cache_changes(before_tc)?;
+        self.0.advance_unrelated_caches(before_tc, true, false, true)?;
+        let after_dv: i64 = self
+            .0
+            .connection
+            .pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let after_sv: i64 = self
+            .0
+            .connection
+            .pragma_query_value(None, "schema_version", |row| row.get(0))?;
+        let after_tc = super::query_total_changes(&self.0.connection)?;
+        if let Ok(mut guard) = self.0.cache.lock() {
+            let (state, finding_keys) = match prebuilt_cache {
+                Some(pair) => pair,
+                None => (
+                    Arc::new(next.clone()),
+                    Arc::new(next.findings.iter().map(finding_key).collect()),
+                ),
+            };
+            guard.audit = Some(super::AuditStateCacheEntry {
+                data_version: after_dv,
+                schema_version: after_sv,
+                total_changes: after_tc,
+                state,
+                finding_keys,
+            });
+        }
         self.0.record_non_proxy_history_changes(before_tc)?;
         Ok(())
     }

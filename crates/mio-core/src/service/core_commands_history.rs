@@ -332,6 +332,106 @@ impl State {
                     selected_message_id,
                 });
             }
+            Command::DeleteWebSocketHistory {
+                project,
+                operation_id,
+                message_ids,
+            } => {
+                let outcome = async {
+                    self.check_project(project)?;
+                    ensure!(
+                        !operation_id.is_nil(),
+                        "删除 WebSocket 历史缺少有效 operation ID"
+                    );
+                    ensure!(!self.quiesced, "正在保存或切换项目；未删除 WebSocket 历史");
+                    self.require_saved()?;
+                    for id in &message_ids {
+                        ensure!(
+                            !self.proxy.pending_websockets.contains_key(id),
+                            "WebSocket 历史记录 {id} 仍在拦截等待决定，不能删除"
+                        );
+                    }
+                    self.queries.websocket.cancel();
+                    self.stop_websocket_query_until(
+                        tokio::time::Instant::now() + Duration::from_secs(3),
+                    )
+                    .await?;
+                    self.store.websocket_mut().delete_live_messages(&message_ids)
+                }
+                .await;
+                match outcome {
+                    Ok(deleted_ids) => {
+                        let count = deleted_ids.len();
+                        if count > 0 {
+                            self.websocket_history_changed().await;
+                        }
+                        self.emit(Event::WebSocketHistoryDeleted {
+                            project,
+                            operation_id,
+                            deleted_ids,
+                            result: Ok(count),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        self.emit(Event::WebSocketHistoryDeleted {
+                            project,
+                            operation_id,
+                            deleted_ids: Vec::new(),
+                            result: Err(error.to_string()),
+                        })
+                        .await;
+                    }
+                }
+            }
+            Command::ClearWebSocketHistory {
+                project,
+                operation_id,
+            } => {
+                let outcome = async {
+                    self.check_project(project)?;
+                    ensure!(
+                        !operation_id.is_nil(),
+                        "清空 WebSocket 历史缺少有效 operation ID"
+                    );
+                    ensure!(!self.quiesced, "正在保存或切换项目；未清空 WebSocket 历史");
+                    self.require_saved()?;
+                    ensure!(
+                        self.proxy.pending_websockets.is_empty(),
+                        "存在待处理的 WebSocket 拦截消息；请先放行或丢弃后再清空 WebSocket 历史"
+                    );
+                    self.queries.websocket.cancel();
+                    self.stop_websocket_query_until(
+                        tokio::time::Instant::now() + Duration::from_secs(3),
+                    )
+                    .await?;
+                    self.store.websocket_mut().clear_live_history()
+                }
+                .await;
+                match outcome {
+                    Ok(count) => {
+                        if count > 0 {
+                            self.websocket_history_changed().await;
+                        }
+                        self.emit(Event::WebSocketHistoryDeleted {
+                            project,
+                            operation_id,
+                            deleted_ids: Vec::new(),
+                            result: Ok(count),
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        self.emit(Event::WebSocketHistoryDeleted {
+                            project,
+                            operation_id,
+                            deleted_ids: Vec::new(),
+                            result: Err(error.to_string()),
+                        })
+                        .await;
+                    }
+                }
+            }
             Command::ReadWebSocket {
                 project,
                 selection_revision,

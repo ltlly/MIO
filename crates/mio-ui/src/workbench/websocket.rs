@@ -1275,7 +1275,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.transition.is_some() || self.project.is_none() {
+        let Some(project) = self.project else {
+            return;
+        };
+        if self.transition.is_some() {
             return;
         }
         if self.websocket.selected == Some(message_id) {
@@ -1283,6 +1286,16 @@ impl Workbench {
                 return;
             }
             self.clear_websocket_detail(window, cx);
+        }
+        if self.backend_available() {
+            let _ = self.enqueue(
+                Command::DeleteWebSocketHistory {
+                    project,
+                    operation_id: Uuid::new_v4(),
+                    message_ids: vec![message_id],
+                },
+                cx,
+            );
         }
         self.websocket.table.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
@@ -1305,15 +1318,28 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.transition.is_some() || self.project.is_none() {
+        let Some(project) = self.project else {
+            return;
+        };
+        if self.transition.is_some() {
             return;
         }
         if !self.leave_websocket_notes(window, cx) {
             return;
         }
+        if self.backend_available() {
+            let _ = self.enqueue(
+                Command::ClearWebSocketHistory {
+                    project,
+                    operation_id: Uuid::new_v4(),
+                },
+                cx,
+            );
+        }
         self.clear_websocket_detail(window, cx);
         self.websocket.table.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
+            delegate.deleted_ids.clear();
             delegate.rows.clear();
             delegate.highlights.clear();
             delegate.offset = 0;

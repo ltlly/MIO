@@ -349,6 +349,12 @@ pub enum Event {
     WebSocketHistoryChanged {
         project: ProjectKey,
     },
+    WebSocketHistoryDeleted {
+        project: ProjectKey,
+        operation_id: Uuid,
+        deleted_ids: Vec<Uuid>,
+        result: Result<usize, String>,
+    },
     WebSocketHistoryPage {
         project: ProjectKey,
         query_revision: u64,

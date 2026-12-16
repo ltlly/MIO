@@ -1,7 +1,22 @@
 use super::*;
 
 impl State {
+    pub(in crate::service) fn flush_pending_passive_audit(&mut self) {
+        let Some(pending) = self.audit.pending_passive.take() else {
+            return;
+        };
+        if pending.project != self.project || self.unsaved_count() != 0 {
+            return;
+        }
+        let _ = self.store.audit_mut().write_state_owned(
+            pending.state,
+            pending.finding_keys,
+            &CancellationToken::new(),
+        );
+    }
+
     pub(in crate::service) async fn audit_command(&mut self, command: AuditCommand) -> Result<()> {
+        self.flush_pending_passive_audit();
         match command {
             AuditCommand::QueryState {
                 project,
@@ -299,6 +314,7 @@ impl State {
         if signal.project != self.project {
             return;
         }
+        self.flush_pending_passive_audit();
         let mut history_changed = false;
         if let AuditSignalKind::Step {
             flow: Some(flow), ..
@@ -384,62 +400,91 @@ impl State {
             return None;
         }
         let resp = record.response.as_ref()?;
-        let mut state = self.store.audit().read_state().ok()?;
+        if self
+            .audit
+            .pending_passive
+            .as_ref()
+            .is_some_and(|p| p.project != self.project)
+        {
+            self.audit.pending_passive = None;
+        }
+        let (live_passive_enabled, live_passive_crawl_enabled, live_passive_suite_scope_only, current_findings_len) =
+            if let Some(pending) = self.audit.pending_passive.as_ref() {
+                (
+                    pending.state.live_passive_enabled,
+                    pending.state.live_passive_crawl_enabled,
+                    pending.state.live_passive_suite_scope_only,
+                    pending.state.findings.len(),
+                )
+            } else {
+                let (state_arc, _) = self.store.audit().read_state_cached().ok()?;
+                (
+                    state_arc.live_passive_enabled,
+                    state_arc.live_passive_crawl_enabled,
+                    state_arc.live_passive_suite_scope_only,
+                    state_arc.findings.len(),
+                )
+            };
+        if !live_passive_enabled && !live_passive_crawl_enabled {
+            return None;
+        }
         let workspace = self.store.metadata().workspace_arc().ok();
-        if state.live_passive_suite_scope_only
+        if live_passive_suite_scope_only
             && workspace
                 .as_ref()
                 .is_some_and(|ws| !ws.scope.is_url_in_scope(&record.summary.url))
         {
             return None;
         }
-        if state.live_passive_crawl_enabled
+        if live_passive_crawl_enabled
+            && !self.store.site_map().is_full_cached().unwrap_or(false)
             && let Some(ws) = workspace.as_ref()
         {
             let discovered =
                 discover_same_origin_links_and_forms(&record.request.url, resp, &ws.scope);
-            let now_ms = now_unix_ms();
-            for ep in discovered.into_iter().take(16) {
-                let owner = format!("passive-crawl:{}:{}", ep.method, ep.url);
-                let raw_req = crate::request_to_raw(&ep.request);
-                let id = Uuid::new_v4();
-                let summary = FlowSummary {
-                    id,
-                    revision: 1,
-                    source: TrafficSource::Scanner,
-                    method: ep.request.method.clone(),
-                    url: ep.request.url.clone(),
-                    status: None,
-                    state: FlowState::Pending,
-                    request_bytes: ep.request.body.len() as u64,
-                    response_bytes: 0,
-                    started_unix_ms: now_ms,
-                    elapsed_ms: 0,
-                };
-                let detail = crate::SiteMapEntryDetail {
-                    row_id: crate::HistoryEntryId::Live(id),
-                    request_raw: raw_req,
-                    response_raw: None,
-                    original_request_raw: None,
-                    original_response_raw: None,
-                    record: FlowRecord {
-                        summary: summary.clone(),
-                        request: ep.request,
-                        response: None,
-                    },
-                    original: crate::OriginalMessages::default(),
-                };
-                let _ = self.store.site_map_mut().add_entry(
+            if !discovered.is_empty() {
+                let now_ms = now_unix_ms();
+                let mut candidates = Vec::with_capacity(discovered.len().min(16));
+                for ep in discovered.into_iter().take(16) {
+                    let owner = format!("passive-crawl:{}:{}", ep.method, ep.url);
+                    let raw_req = crate::request_to_raw(&ep.request);
+                    let id = Uuid::new_v4();
+                    let summary = FlowSummary {
+                        id,
+                        revision: 1,
+                        source: TrafficSource::Scanner,
+                        method: ep.request.method.clone(),
+                        url: ep.request.url.clone(),
+                        status: None,
+                        state: FlowState::Pending,
+                        request_bytes: ep.request.body.len() as u64,
+                        response_bytes: 0,
+                        started_unix_ms: now_ms,
+                        elapsed_ms: 0,
+                    };
+                    let detail = crate::SiteMapEntryDetail {
+                        row_id: crate::HistoryEntryId::Live(id),
+                        request_raw: raw_req,
+                        response_raw: None,
+                        original_request_raw: None,
+                        original_response_raw: None,
+                        record: FlowRecord {
+                            summary: summary.clone(),
+                            request: ep.request,
+                            response: None,
+                        },
+                        original: crate::OriginalMessages::default(),
+                    };
+                    candidates.push((owner, crate::HistoryRow::Live(summary), detail));
+                }
+                let _ = self.store.site_map_mut().add_passive_crawl_entries_batch(
                     ws.revision,
-                    &owner,
-                    crate::HistoryRow::Live(summary),
-                    detail,
-                    true,
+                    candidates,
                     &self.cancel,
                 );
             }
         }
-        if !state.live_passive_enabled {
+        if !live_passive_enabled || current_findings_len >= crate::MAX_AUDIT_FINDINGS {
             return None;
         }
         let now_ms = now_unix_ms();
@@ -464,16 +509,76 @@ impl State {
         if detected.is_empty() {
             return None;
         }
-        let added = merge_audit_findings(&mut state.findings, detected);
-        if added.is_empty() {
-            return None;
+        let mut fresh = Vec::new();
+        let revision = if let Some(pending) = self.audit.pending_passive.as_mut() {
+            let capacity_left = crate::MAX_AUDIT_FINDINGS.saturating_sub(pending.state.findings.len());
+            for finding in detected {
+                if fresh.len() >= capacity_left {
+                    break;
+                }
+                let key = crate::store::audit::finding_key(&finding);
+                if pending.finding_keys.insert(key) {
+                    pending.state.findings.push(finding.clone());
+                    fresh.push(finding);
+                }
+            }
+            if fresh.is_empty() {
+                return None;
+            }
+            pending.state.revision = next_audit_revision(pending.state.revision);
+            pending.pending_findings = pending.pending_findings.saturating_add(fresh.len());
+            pending.state.revision
+        } else {
+            let (state_arc, finding_keys_arc) = self.store.audit().read_state_cached().ok()?;
+            let mut seen_new = Vec::new();
+            let capacity_left = crate::MAX_AUDIT_FINDINGS.saturating_sub(state_arc.findings.len());
+            for finding in detected {
+                if fresh.len() >= capacity_left {
+                    break;
+                }
+                let key = crate::store::audit::finding_key(&finding);
+                if !finding_keys_arc.contains(&key) && !seen_new.contains(&key) {
+                    seen_new.push(key);
+                    fresh.push(finding);
+                }
+            }
+            if fresh.is_empty() {
+                return None;
+            }
+            let mut state = (*state_arc).clone();
+            let mut finding_keys = (*finding_keys_arc).clone();
+            state.findings.extend(fresh.iter().cloned());
+            finding_keys.extend(seen_new);
+            state.revision = next_audit_revision(state.revision);
+            let rev = state.revision;
+            if self.audit.batch_passive_writes {
+                self.audit.pending_passive = Some(PendingPassiveAudit {
+                    project: self.project,
+                    state,
+                    finding_keys,
+                    pending_findings: fresh.len(),
+                    flush_at: TokioInstant::now() + PASSIVE_AUDIT_FLUSH_INTERVAL,
+                });
+            } else {
+                self.store
+                    .audit_mut()
+                    .write_state_owned(state, finding_keys, &CancellationToken::new())
+                    .ok()?;
+            }
+            rev
+        };
+        if self
+            .audit
+            .pending_passive
+            .as_ref()
+            .is_some_and(|p| p.pending_findings >= PASSIVE_AUDIT_FLUSH_BATCH)
+        {
+            self.flush_pending_passive_audit();
         }
-        state.revision = next_audit_revision(state.revision);
-        self.write_audit_snapshot(&state).ok()?;
         Some(AuditEvent::PassiveFindings {
             project: self.project,
-            revision: state.revision,
-            findings: added,
+            revision,
+            findings: fresh,
         })
     }
 

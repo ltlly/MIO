@@ -227,6 +227,8 @@ impl Workbench {
         self.pending_project_save = None;
         self.clear_history_loading(cx);
         self.history_dirty = false;
+        self.auto_history_refresh_task = None;
+        self.last_auto_history_query = None;
         self.ext_backend_disconnected(window, cx);
         self.intruder_backend_disconnected(cx);
         self.intruder_task_name_disconnected(cx);

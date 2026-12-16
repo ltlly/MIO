@@ -336,6 +336,59 @@ impl Workbench {
         }
     }
 
+    pub(in crate::workbench) fn record_logger_flows_batch(&mut self, rows: &[HistoryRow]) {
+        if !self.extra_tools.capture_enabled || rows.is_empty() {
+            return;
+        }
+        let max_entries = self.extra_tools.logger_max_entries.max(1);
+        let existing_len = self.extra_tools.logger_entries.len();
+        let mut id_to_idx: HashMap<FlowId, usize> =
+            HashMap::with_capacity(existing_len + rows.len().min(max_entries));
+        for (idx, item) in self.extra_tools.logger_entries.iter().enumerate() {
+            id_to_idx.insert(item.id, idx);
+        }
+        let mut added = false;
+        for row in rows {
+            let Some(summary) = row.live() else {
+                continue;
+            };
+            if !table::matches_logger_capture_filter(
+                summary,
+                &self.extra_tools.logger_filters,
+                &self.workspace.scope,
+            ) {
+                continue;
+            }
+            if let Some(&idx) = id_to_idx.get(&summary.id) {
+                let existing = &mut self.extra_tools.logger_entries[idx];
+                if summary.revision >= existing.revision {
+                    *existing = summary.clone();
+                }
+                continue;
+            }
+            let idx = self.extra_tools.logger_entries.len();
+            id_to_idx.insert(summary.id, idx);
+            self.extra_tools.logger_entries.push(summary.clone());
+            added = true;
+        }
+        if self.extra_tools.logger_entries.len() > max_entries {
+            let excess = self.extra_tools.logger_entries.len() - max_entries;
+            for removed in self.extra_tools.logger_entries.drain(0..excess) {
+                self.extra_tools
+                    .logger_filters
+                    .param_counts
+                    .remove(&removed.id);
+            }
+        }
+        if added && self.extra_tools.logger_filters.continuous_scroll {
+            let last = self.extra_tools.logger_entries.len().saturating_sub(1);
+            self.extra_tools
+                .logger_filters
+                .scroll_handle
+                .scroll_to_item(last, ScrollStrategy::Bottom);
+        }
+    }
+
     pub(in crate::workbench) fn record_logger_finished(
         &mut self,
         record: &FlowRecord,

@@ -450,6 +450,7 @@ enum Incoming {
     ClientTlsFailure((ProjectKey, String, u16)),
     SchedulerTick,
     CrossWindowSyncTick,
+    PassiveAuditFlushTick,
     Stop,
 }
 
