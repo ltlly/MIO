@@ -4,6 +4,127 @@ use gpui_kit::{ClipboardItem, Context, KeyDownEvent, Window};
 
 use super::*;
 
+#[inline]
+fn hex_sep(byte_index: usize) -> char {
+    if byte_index % 16 == 0 { '\n' } else { ' ' }
+}
+
+fn hex_encode_slice_at(bytes: &[u8], start_index: usize) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(bytes.len().saturating_mul(3));
+    for (offset, byte) in bytes.iter().enumerate() {
+        if offset > 0 {
+            out.push(hex_sep(start_index + offset));
+        }
+        write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    out
+}
+
+fn rope_has_canonical_edit_boundaries(
+    rope: &gpui_kit::base::input::Rope,
+    old_len: usize,
+    byte_range: &Range<usize>,
+) -> bool {
+    if old_len == 0 {
+        return rope.len() == 0;
+    }
+    if rope.len() != expected_hex_text_len(old_len) {
+        return false;
+    }
+    if byte_range.start > 0
+        && byte_range.start < old_len
+        && rope.byte(byte_range.start * 3 - 1) != hex_sep(byte_range.start) as u8
+    {
+        return false;
+    }
+    if byte_range.end > 0
+        && byte_range.end < old_len
+        && rope.byte(byte_range.end * 3 - 1) != hex_sep(byte_range.end) as u8
+    {
+        return false;
+    }
+    if byte_range.start < old_len {
+        let base = byte_range.start * 3;
+        if !rope.byte(base).is_ascii_hexdigit() || !rope.byte(base + 1).is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn compute_hex_rope_patch(
+    old_len: usize,
+    byte_range: Range<usize>,
+    replacement: &[u8],
+    new_wire_bytes: &[u8],
+) -> (Range<usize>, String) {
+    debug_assert!(byte_range.start <= byte_range.end && byte_range.end <= old_len);
+    let start = byte_range.start;
+    let end = byte_range.end;
+    let new_len = old_len - (end - start) + replacement.len();
+    debug_assert_eq!(new_len, new_wire_bytes.len());
+
+    if old_len == 0 {
+        return (0..0, hex_encode_slice_at(replacement, 0));
+    }
+    let old_text_len = expected_hex_text_len(old_len);
+    if new_len == 0 {
+        return (0..old_text_len, String::new());
+    }
+    if start == end && replacement.is_empty() {
+        return (0..0, String::new());
+    }
+
+    let new_end = start + replacement.len();
+    let suffix_len = old_len - end;
+    let suffix_newlines_shift = suffix_len > 1
+        && (end % 16) != (new_end % 16)
+        && ((end / 16) < ((old_len - 1) / 16) || (new_end / 16) < ((new_len - 1) / 16));
+    if suffix_newlines_shift {
+        let rope_start = start * 3;
+        return (
+            rope_start..old_text_len,
+            hex_encode_slice_at(&new_wire_bytes[start..], start),
+        );
+    }
+
+    if replacement.is_empty() {
+        if start == 0 {
+            (0..(end * 3), String::new())
+        } else if end == old_len {
+            ((start * 3 - 1)..old_text_len, String::new())
+        } else {
+            ((start * 3)..(end * 3), String::new())
+        }
+    } else if start == end {
+        if start == old_len {
+            let mut frag = String::with_capacity(replacement.len().saturating_mul(3));
+            frag.push(hex_sep(start));
+            frag.push_str(&hex_encode_slice_at(replacement, start));
+            (old_text_len..old_text_len, frag)
+        } else {
+            let mut frag = hex_encode_slice_at(replacement, start);
+            frag.push(hex_sep(new_end));
+            let pos = start * 3;
+            (pos..pos, frag)
+        }
+    } else {
+        let rope_start = start * 3;
+        if end < old_len && hex_sep(end) != hex_sep(new_end) {
+            let mut frag = hex_encode_slice_at(replacement, start);
+            frag.push(hex_sep(new_end));
+            (rope_start..(end * 3), frag)
+        } else {
+            (
+                rope_start..(end * 3 - 1),
+                hex_encode_slice_at(replacement, start),
+            )
+        }
+    }
+}
+
 impl HexGridView {
     pub(crate) fn toggle_insert_mode(&mut self, cx: &mut Context<Self>) {
         if self.readonly {
@@ -35,13 +156,14 @@ impl HexGridView {
         let prev_selection = self.selected_range.clone();
         let prev_cursor = self.active_cursor;
         let editing_ascii = self.editing_ascii;
-        let (old_bytes, new_len) = {
+        let (old_len, old_bytes, new_len) = {
             let mut shared = self.shared.borrow_mut();
+            let old_len = shared.wire_bytes.len();
             let old_bytes = shared.wire_bytes[byte_range.clone()].to_vec();
             shared
                 .wire_bytes
                 .splice(byte_range.clone(), replacement.iter().copied());
-            (old_bytes, shared.wire_bytes.len())
+            (old_len, old_bytes, shared.wire_bytes.len())
         };
         self.low_nibble_pending = false;
         let new_end = byte_range.start + replacement.len();
@@ -62,7 +184,14 @@ impl HexGridView {
             next_cursor,
             editing_ascii,
         });
-        let rev = self.commit_bytes_to_editor(next_sel.clone(), window, cx);
+        let rev = self.patch_bytes_in_editor(
+            old_len,
+            byte_range.clone(),
+            replacement,
+            next_sel.clone(),
+            window,
+            cx,
+        );
         let new_text_range = hex_byte_range_to_text_range(byte_range.start..new_end);
         if next_sel.is_none() {
             self.active_cursor = next_cursor;
@@ -83,17 +212,27 @@ impl HexGridView {
         let prev_selection = self.selected_range.clone();
         let prev_cursor = self.active_cursor;
         let editing_ascii = self.editing_ascii;
-        let (prefix, old_mid, new_mid) = {
+        let (old_len, prefix, old_mid, new_mid) = {
             let mut shared = self.shared.borrow_mut();
-            let diff = diff_byte_slices(&shared.wire_bytes, &new_bytes);
+            let old_len = shared.wire_bytes.len();
+            let (prefix, old_mid, new_mid) = diff_byte_slices(&shared.wire_bytes, &new_bytes);
             shared.wire_bytes = new_bytes;
-            diff
+            (old_len, prefix, old_mid, new_mid)
         };
         self.low_nibble_pending = false;
         let next_end = prefix + new_mid.len();
         let next_sel = (prefix < next_end).then_some(prefix..next_end);
         let next_cursor = next_sel.as_ref().map(|r| r.start);
         self.selection_anchor = next_cursor;
+        let old_end = prefix + old_mid.len();
+        self.patch_bytes_in_editor(
+            old_len,
+            prefix..old_end,
+            &new_mid,
+            next_sel.clone(),
+            window,
+            cx,
+        );
         if !old_mid.is_empty() || !new_mid.is_empty() {
             self.push_undo_delta(HexUndoEntry {
                 start: prefix,
@@ -101,12 +240,54 @@ impl HexGridView {
                 new_bytes: new_mid,
                 prev_selection,
                 prev_cursor,
-                next_selection: next_sel.clone(),
+                next_selection: next_sel,
                 next_cursor,
                 editing_ascii,
             });
         }
-        self.commit_bytes_to_editor(next_sel, window, cx);
+    }
+
+    fn patch_bytes_in_editor(
+        &mut self,
+        old_len: usize,
+        byte_range: Range<usize>,
+        replacement: &[u8],
+        next_selection: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let can_patch = {
+            let state = self.hex_editor.read(cx);
+            self.is_rope_canonical(state, old_len)
+                && rope_has_canonical_edit_boundaries(state.text(), old_len, &byte_range)
+        };
+        if !can_patch {
+            return self.commit_bytes_to_editor(next_selection, window, cx);
+        }
+        let (rope_range, fragment) = compute_hex_rope_patch(
+            old_len,
+            byte_range,
+            replacement,
+            &self.shared.borrow().wire_bytes,
+        );
+        let text_range = next_selection
+            .clone()
+            .map(hex_byte_range_to_text_range)
+            .unwrap_or(0..0);
+        self.selected_range = next_selection.clone();
+        self.active_cursor = next_selection.map(|r| r.start);
+        self.last_synced_text_range = text_range.clone();
+        let rev = self.hex_editor.update(cx, |state, cx| {
+            state.replace_range_without_history(rope_range, fragment, window, cx);
+            state.set_selected_range(text_range, cx);
+            state.document_revision()
+        });
+        self.shared.borrow_mut().hex_synced_revision = Some(rev);
+        self.canonical_rope_revision = Some(rev);
+        self.non_canonical_revision = None;
+        self.sync_byte_input_to_cursor(window, cx);
+        cx.notify();
+        rev
     }
 
     fn commit_bytes_to_editor(
@@ -129,6 +310,8 @@ impl HexGridView {
             state.document_revision()
         });
         self.shared.borrow_mut().hex_synced_revision = Some(rev);
+        self.canonical_rope_revision = Some(rev);
+        self.non_canonical_revision = None;
         self.sync_byte_input_to_cursor(window, cx);
         cx.notify();
         rev
@@ -157,15 +340,16 @@ impl HexGridView {
             )
         };
         let end = entry.start.checked_add(remove_len)?;
-        let len = {
+        let (old_len, len) = {
             let mut shared = self.shared.borrow_mut();
-            if end > shared.wire_bytes.len() {
+            let old_len = shared.wire_bytes.len();
+            if end > old_len {
                 return None;
             }
             shared
                 .wire_bytes
                 .splice(entry.start..end, insert_bytes.iter().copied());
-            shared.wire_bytes.len()
+            (old_len, shared.wire_bytes.len())
         };
         self.editing_ascii = entry.editing_ascii;
         self.low_nibble_pending = false;
@@ -180,7 +364,7 @@ impl HexGridView {
             .filter(|&c| self.insert_mode || c < len)
             .or_else(|| clamped_sel.as_ref().map(|r| r.start));
         self.selection_anchor = restored_cursor;
-        self.commit_bytes_to_editor(clamped_sel, window, cx);
+        self.patch_bytes_in_editor(old_len, entry.start..end, insert_bytes, clamped_sel, window, cx);
         self.active_cursor = restored_cursor;
         self.sync_byte_input_to_cursor(window, cx);
         Some(entry)
@@ -340,24 +524,36 @@ impl HexGridView {
         self.low_nibble_pending = false;
         let len = bytes_to_paste.len();
         let selected_sel = self.selected_byte_range();
-        let (insert_pos, old_bytes, new_len) = {
+        let (old_len, splice_range, old_bytes, new_len) = {
             let mut shared = self.shared.borrow_mut();
-            let (insert_pos, old_bytes) = if let Some(sel) = selected_sel {
-                let start = sel.start;
+            let old_len = shared.wire_bytes.len();
+            let (splice_range, old_bytes) = if let Some(sel) = selected_sel {
                 let removed = shared.wire_bytes[sel.clone()].to_vec();
-                shared.wire_bytes.splice(sel, bytes_to_paste.iter().copied());
-                (start, removed)
+                shared
+                    .wire_bytes
+                    .splice(sel.clone(), bytes_to_paste.iter().copied());
+                (sel, removed)
             } else {
-                let wire_len = shared.wire_bytes.len();
-                let at = self.active_cursor.unwrap_or(wire_len).min(wire_len);
-                shared.wire_bytes.splice(at..at, bytes_to_paste.iter().copied());
-                (at, Vec::new())
+                let at = self.active_cursor.unwrap_or(old_len).min(old_len);
+                shared
+                    .wire_bytes
+                    .splice(at..at, bytes_to_paste.iter().copied());
+                (at..at, Vec::new())
             };
-            (insert_pos, old_bytes, shared.wire_bytes.len())
+            (old_len, splice_range, old_bytes, shared.wire_bytes.len())
         };
+        let insert_pos = splice_range.start;
         let end = (insert_pos + len).min(new_len);
         let next_sel = (insert_pos < end).then_some(insert_pos..end);
         self.selection_anchor = (insert_pos < end).then_some(insert_pos);
+        self.patch_bytes_in_editor(
+            old_len,
+            splice_range,
+            &bytes_to_paste,
+            next_sel.clone(),
+            window,
+            cx,
+        );
         self.push_undo_delta(HexUndoEntry {
             start: insert_pos,
             old_bytes,
@@ -368,7 +564,6 @@ impl HexGridView {
             next_cursor: next_sel.as_ref().map(|r| r.start),
             editing_ascii,
         });
-        self.commit_bytes_to_editor(next_sel, window, cx);
     }
 
     fn parse_input_or_default(&self, default_byte: u8, cx: &App) -> Vec<u8> {
@@ -412,13 +607,16 @@ impl HexGridView {
         let (old_bytes, new_len) = {
             let mut shared = self.shared.borrow_mut();
             let old_bytes = shared.wire_bytes[target.clone()].to_vec();
-            shared.wire_bytes.splice(target, replacement.iter().copied());
+            shared
+                .wire_bytes
+                .splice(target.clone(), replacement.iter().copied());
             (old_bytes, shared.wire_bytes.len())
         };
         let end = (start + replacement.len()).min(new_len);
         let next_sel = (start < end).then_some(start..end);
         self.low_nibble_pending = false;
         self.selection_anchor = (start < end).then_some(start);
+        self.patch_bytes_in_editor(wire_len, target, &replacement, next_sel.clone(), window, cx);
         self.push_undo_delta(HexUndoEntry {
             start,
             old_bytes,
@@ -429,7 +627,6 @@ impl HexGridView {
             next_cursor: next_sel.as_ref().map(|r| r.start),
             editing_ascii,
         });
-        self.commit_bytes_to_editor(next_sel, window, cx);
     }
 
     pub(crate) fn insert_byte_before(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -455,6 +652,14 @@ impl HexGridView {
         self.low_nibble_pending = false;
         self.selection_anchor = Some(insert_at);
         let next_sel = Some(insert_at..insert_at + len);
+        self.patch_bytes_in_editor(
+            wire_len,
+            insert_at..insert_at,
+            &inserted,
+            next_sel.clone(),
+            window,
+            cx,
+        );
         self.push_undo_delta(HexUndoEntry {
             start: insert_at,
             old_bytes: Vec::new(),
@@ -465,7 +670,6 @@ impl HexGridView {
             next_cursor: Some(insert_at),
             editing_ascii,
         });
-        self.commit_bytes_to_editor(next_sel, window, cx);
     }
 
     pub(crate) fn append_byte(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,6 +689,7 @@ impl HexGridView {
         self.low_nibble_pending = false;
         self.selection_anchor = Some(start);
         let next_sel = Some(start..start + len);
+        self.patch_bytes_in_editor(start, start..start, &appended, next_sel.clone(), window, cx);
         self.push_undo_delta(HexUndoEntry {
             start,
             old_bytes: Vec::new(),
@@ -495,7 +700,6 @@ impl HexGridView {
             next_cursor: Some(start),
             editing_ascii,
         });
-        self.commit_bytes_to_editor(next_sel, window, cx);
     }
 
     pub(crate) fn delete_selected_bytes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -525,7 +729,7 @@ impl HexGridView {
         let (old_bytes, new_len) = {
             let mut shared = self.shared.borrow_mut();
             let old_bytes = shared.wire_bytes[range.clone()].to_vec();
-            shared.wire_bytes.drain(range);
+            shared.wire_bytes.drain(range.clone());
             (old_bytes, shared.wire_bytes.len())
         };
         self.low_nibble_pending = false;
@@ -547,7 +751,7 @@ impl HexGridView {
             next_cursor: next_sel.as_ref().map(|r| r.start),
             editing_ascii,
         });
-        self.commit_bytes_to_editor(next_sel, window, cx);
+        self.patch_bytes_in_editor(wire_len, range, &[], next_sel, window, cx);
     }
 
     fn apply_typed_char(&mut self, ch: char, window: &mut Window, cx: &mut Context<Self>) {
@@ -574,7 +778,7 @@ impl HexGridView {
                         next_cursor: Some(next),
                         editing_ascii,
                     });
-                    self.commit_bytes_to_editor(next_sel, window, cx);
+                    self.patch_bytes_in_editor(0, 0..0, &[b], next_sel, window, cx);
                     if self.insert_mode {
                         self.active_cursor = Some(next);
                         self.selection_anchor = Some(next);
@@ -595,7 +799,7 @@ impl HexGridView {
                     next_cursor: Some(0),
                     editing_ascii,
                 });
-                self.commit_bytes_to_editor(Some(0..1), window, cx);
+                self.patch_bytes_in_editor(0, 0..0, &[b], Some(0..1), window, cx);
             }
             return;
         }
@@ -630,7 +834,7 @@ impl HexGridView {
                         next_cursor: Some(next),
                         editing_ascii,
                     });
-                    self.commit_bytes_to_editor(sel, window, cx);
+                    self.patch_bytes_in_editor(wire_len, cursor..cursor, &[b], sel, window, cx);
                     self.active_cursor = Some(next);
                     self.selection_anchor = Some(next);
                 } else {
@@ -652,7 +856,14 @@ impl HexGridView {
                         next_cursor: Some(next),
                         editing_ascii,
                     });
-                    self.commit_bytes_to_editor(Some(next..next + 1), window, cx);
+                    self.patch_bytes_in_editor(
+                        wire_len,
+                        cursor..cursor + 1,
+                        &[b],
+                        Some(next..next + 1),
+                        window,
+                        cx,
+                    );
                 }
             }
         } else if let Some(nibble) = ch.to_digit(16).map(|d| d as u8) {
@@ -671,7 +882,14 @@ impl HexGridView {
                     next_cursor: Some(cursor),
                     editing_ascii,
                 });
-                self.commit_bytes_to_editor(Some(cursor..cursor + 1), window, cx);
+                self.patch_bytes_in_editor(
+                    wire_len,
+                    cursor..cursor,
+                    &[b],
+                    Some(cursor..cursor + 1),
+                    window,
+                    cx,
+                );
             } else if !self.low_nibble_pending {
                 let (old_byte, b) = {
                     let mut shared = self.shared.borrow_mut();
@@ -692,7 +910,14 @@ impl HexGridView {
                     next_cursor: Some(cursor),
                     editing_ascii,
                 });
-                self.commit_bytes_to_editor(Some(cursor..cursor + 1), window, cx);
+                self.patch_bytes_in_editor(
+                    wire_len,
+                    cursor..cursor + 1,
+                    &[b],
+                    Some(cursor..cursor + 1),
+                    window,
+                    cx,
+                );
             } else {
                 let (old_byte, b, new_len) = {
                     let mut shared = self.shared.borrow_mut();
@@ -726,7 +951,7 @@ impl HexGridView {
                             editing_ascii,
                         });
                     }
-                    self.commit_bytes_to_editor(sel, window, cx);
+                    self.patch_bytes_in_editor(wire_len, cursor..cursor + 1, &[b], sel, window, cx);
                     self.active_cursor = Some(next);
                     self.selection_anchor = Some(next);
                 } else {
@@ -754,7 +979,7 @@ impl HexGridView {
                         });
                     }
                     self.selection_anchor = Some(next);
-                    self.commit_bytes_to_editor(sel, window, cx);
+                    self.patch_bytes_in_editor(wire_len, cursor..cursor + 1, &[b], sel, window, cx);
                 }
             }
         }
@@ -887,5 +1112,101 @@ impl HexGridView {
             return;
         }
         self.apply_typed_char(ch, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_patch_matches_hex_encode(
+        old_bytes: &[u8],
+        range: Range<usize>,
+        replacement: &[u8],
+    ) -> (Range<usize>, usize) {
+        let mut new_bytes = old_bytes.to_vec();
+        new_bytes.splice(range.clone(), replacement.iter().copied());
+        let mut rope_str = hex_encode(old_bytes);
+        let (rope_range, fragment) =
+            compute_hex_rope_patch(old_bytes.len(), range.clone(), replacement, &new_bytes);
+        let frag_len = fragment.len();
+        rope_str.replace_range(rope_range.clone(), &fragment);
+        let expected = hex_encode(&new_bytes);
+        assert_eq!(
+            rope_str, expected,
+            "patch mismatch for old_len={} range={range:?} rep_len={}",
+            old_bytes.len(),
+            replacement.len()
+        );
+        (rope_range, frag_len)
+    }
+
+    #[test]
+    fn compute_hex_rope_patch_exhaustive_small_and_row_boundaries() {
+        // Exhaustive check across all lengths 0..=8 and all (start, end, rep_len) combinations.
+        for old_len in 0..=8usize {
+            let old_bytes: Vec<u8> = (0..old_len).map(|i| (i as u8).wrapping_mul(17).wrapping_add(1)).collect();
+            for start in 0..=old_len {
+                for end in start..=old_len {
+                    for rep_len in 0..=8usize {
+                        let rep: Vec<u8> = (0..rep_len)
+                            .map(|j| 0xA0u8.wrapping_add(j as u8))
+                            .collect();
+                        assert_patch_matches_hex_encode(&old_bytes, start..end, &rep);
+                    }
+                }
+            }
+        }
+
+        // Multi-row 16-byte newline boundary tests.
+        for old_len in [15usize, 16, 17, 18, 31, 32, 33, 48, 49] {
+            let old_bytes: Vec<u8> = (0..old_len).map(|i| i as u8).collect();
+            let interesting: Vec<usize> = [0, 1, 14, 15, 16, 17, 31, 32, 33, old_len.saturating_sub(1), old_len]
+                .into_iter()
+                .filter(|&p| p <= old_len)
+                .collect();
+            for &start in &interesting {
+                for &end in &interesting {
+                    if end < start {
+                        continue;
+                    }
+                    for rep_len in [0usize, 1, 2, 15, 16, 17, 32] {
+                        let rep: Vec<u8> = (0..rep_len)
+                            .map(|j| 0xE0u8.wrapping_add(j as u8))
+                            .collect();
+                        let (rope_range, frag_len) =
+                            assert_patch_matches_hex_encode(&old_bytes, start..end, &rep);
+                        // Same-length overwrite or 16-byte-multiple splice or append must remain O(edit size), never O(old_len).
+                        let same_mod16 = (end - start) % 16 == rep_len % 16;
+                        if old_len >= 48 && end < 20 && (same_mod16 || end == old_len) {
+                            assert!(
+                                rope_range.len() <= (end - start).saturating_mul(3).saturating_add(3)
+                                    && frag_len <= rep_len.saturating_mul(3).saturating_add(3),
+                                "expected O(edit) patch for old_len={old_len} range={start}..{end} rep_len={rep_len}, got rope_range={rope_range:?} frag_len={frag_len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_hex_o1_mapping_matches_chunk_scan_exhaustively() {
+        for byte_len in [0usize, 1, 2, 5, 16, 17, 33] {
+            let bytes: Vec<u8> = (0..byte_len).map(|i| (i as u8).wrapping_mul(11)).collect();
+            let text = hex_encode(&bytes);
+            let rope = gpui_kit::base::input::Rope::from(text.as_str());
+            assert_eq!(rope.len(), expected_hex_text_len(byte_len));
+            for start in 0..=text.len() {
+                for end in start..=text.len() {
+                    assert_eq!(
+                        hex_text_range_to_byte_range(start..end, byte_len),
+                        hex_text_range_to_byte_range_for_rope(&rope, start..end, byte_len),
+                        "mapping mismatch for byte_len={byte_len} range={start}..{end}"
+                    );
+                }
+            }
+        }
     }
 }

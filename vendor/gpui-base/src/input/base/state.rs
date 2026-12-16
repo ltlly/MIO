@@ -1330,6 +1330,48 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Replace a UTF-8 byte range without recording undo history.
+    ///
+    /// Increments `document_revision`, invalidates the search matcher revision,
+    /// drives the syntax highlighter incrementally with `InputEdit`, and updates
+    /// line layout/wrap cleanly without pushing to editor undo history.
+    pub fn replace_range_without_history(
+        &mut self,
+        range: Range<usize>,
+        text: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text: SharedString = text.into();
+        self.undo_manager.set_ignoring(true);
+        self.with_edits_allowed(|this| {
+            let len = this.text.len();
+            let start = this.text.clip_offset(range.start.min(len), Bias::Left);
+            let end = this
+                .text
+                .clip_offset(range.end.min(len).max(start), Bias::Right);
+            this.pause_blink_cursor(cx);
+            this.undo_manager.set_pending_intent(EditIntent::Atomic);
+            this.search_session.matcher.invalidate_revision();
+            if this.is_multi_line() {
+                this.selections.remove_all_but_active();
+                let normalized = this.normalize_input(text.as_ref());
+                this.replace_text_in_ranges(
+                    &[(start..end, normalized.into_owned())],
+                    window,
+                    cx,
+                );
+            } else {
+                let range_utf16 = this.range_to_utf16(&(start..end));
+                this.replace_text_in_range_silent(Some(range_utf16), text.as_ref(), window, cx);
+            }
+        });
+        self.undo_manager.set_ignoring(false);
+        self.undo_manager.clear();
+
+        cx.notify();
+    }
+
     /// Perform `f` with the user-facing edit restrictions lifted.
     ///
     /// The `disabled` and `readonly` modes only reject the changes made by the

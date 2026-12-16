@@ -8,8 +8,14 @@ use gpui_kit::{Context, FontWeight, HighlightStyle, Hsla, SharedString, Window, 
 
 pub(crate) const MAX_HIGHLIGHT_BYTES: usize = 4 * 1024 * 1024;
 const LAZY_HIGHLIGHT_WINDOW_BYTES: usize = 256 * 1024;
+const LAZY_CACHE_MIN_WINDOW_BYTES: usize = 64 * 1024;
 const LAZY_LOOKBACK_BYTES: usize = 2048;
+const TAIL_CACHE_CAPACITY: usize = 4;
+const EAGER_JSON_CHECKPOINT_STRIDE: usize = 64 * 1024;
 const JSON_CHECKPOINT_STRIDE: usize = 256 * 1024;
+const PAYLOAD_MARKER_B0: u8 = 0xC2;
+const PAYLOAD_MARKER_B1: u8 = 0xA7;
+const PAYLOAD_MARKER_LEN: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TokenKind {
@@ -84,18 +90,46 @@ impl TokenKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BodyKind {
+    #[default]
+    None,
+    Json,
+    Plain,
+    Other,
+}
+
+struct CachedTailWindow {
+    win_start: usize,
+    win_end: usize,
+    tokens: Vec<(Range<usize>, TokenKind)>,
+}
+
 #[derive(Default)]
 pub(crate) struct HttpSyntaxHighlighter {
     tokens: Vec<(Range<usize>, TokenKind)>,
     extra_wrap_boundaries: Rc<[usize]>,
     badge_ranges: Rc<[Range<usize>]>,
     payload_marker_spans: Rc<[Range<usize>]>,
+    has_any_payload_marker: bool,
     text_len: usize,
     eager_end: usize,
     body_offset: usize,
     content_type: String,
+    body_kind: BodyKind,
+    plain_body_safe_offset: usize,
     rope: Option<Rope>,
+    eager_json_checkpoints: Vec<(usize, super::syntax_highlight_body::JsonLexState)>,
     json_checkpoints: std::cell::RefCell<Vec<(usize, super::syntax_highlight_body::JsonLexState)>>,
+    tail_cache: std::cell::RefCell<Vec<CachedTailWindow>>,
+    #[cfg(test)]
+    tail_cache_hits: std::cell::Cell<usize>,
+    #[cfg(test)]
+    tail_cache_misses: std::cell::Cell<usize>,
+    #[cfg(test)]
+    full_parses: usize,
+    #[cfg(test)]
+    incremental_updates: usize,
 }
 
 pub(crate) fn http_highlighter_factory() -> InputHighlighterFactory {
@@ -130,24 +164,262 @@ impl HttpSyntaxHighlighter {
 
     #[cfg(test)]
     pub(crate) fn parse_str(&mut self, text: &str) {
-        self.text_len = text.len();
         let cap = floor_char_boundary(text, text.len().min(MAX_HIGHLIGHT_BYTES));
         let slice = &text[..cap];
-        let payload_markers = find_payload_markers(text);
-        let (tokens, body_offset, content_type, json_state) =
-            tokenize_http_with_badges_and_meta(slice, &self.badge_ranges, &payload_markers);
-        self.tokens = tokens;
+        let (payload_markers, has_any_marker) =
+            find_payload_markers_in_chunks_with_flag(std::iter::once(text));
+        let rope = (text.len() > cap).then(|| Rope::from(text));
+        self.parse_full_from_slice(slice, text.len(), payload_markers, has_any_marker, rope);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_edit_for_test(&mut self, edit: Option<InputEdit>, text: &Rope) {
+        self.apply_update(edit, text);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tokens_snapshot(&self) -> &[(Range<usize>, TokenKind)] {
+        &self.tokens
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tail_cache_stats(&self) -> (usize, usize) {
+        (self.tail_cache_hits.get(), self.tail_cache_misses.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_stats(&self) -> (usize, usize) {
+        (self.full_parses, self.incremental_updates)
+    }
+
+    fn parse_full_from_slice(
+        &mut self,
+        slice: &str,
+        total_len: usize,
+        payload_markers: Vec<Range<usize>>,
+        has_any_marker: bool,
+        rope: Option<Rope>,
+    ) {
+        let cap = slice.len();
+        let meta = tokenize_http_with_badges_and_meta(slice, &self.badge_ranges, &payload_markers);
+        self.text_len = total_len;
+        self.tokens = meta.tokens;
         self.eager_end = cap;
-        self.body_offset = body_offset;
-        self.content_type = content_type;
+        self.body_offset = meta.body_offset;
+        self.content_type = meta.content_type;
+        self.body_kind = meta.body_kind;
+        self.plain_body_safe_offset = meta.plain_body_safe_offset;
         self.extra_wrap_boundaries = request_start_line_wrap_boundaries(slice, &self.tokens);
         self.payload_marker_spans = payload_markers.into();
-        self.rope = (text.len() > cap).then(|| Rope::from(text));
-        self.json_checkpoints = std::cell::RefCell::new(if text.len() > cap {
-            json_state.into_iter().map(|state| (cap, state)).collect()
+        self.has_any_payload_marker = has_any_marker;
+        self.rope = rope;
+        self.eager_json_checkpoints = meta.eager_json_checkpoints;
+        self.json_checkpoints = std::cell::RefCell::new(if total_len > cap {
+            meta.json_state
+                .into_iter()
+                .map(|state| (cap, state))
+                .collect()
         } else {
             Vec::new()
         });
+        self.tail_cache.borrow_mut().clear();
+        #[cfg(test)]
+        {
+            self.full_parses += 1;
+        }
+    }
+
+    fn parse_full_rope(&mut self, text: &Rope) {
+        let cap = clip_rope_char_end(text, text.len().min(MAX_HIGHLIGHT_BYTES));
+        let slice = text.slice(0..cap).to_string();
+        let (payload_markers, has_any_marker) =
+            find_payload_markers_in_chunks_with_flag(text.chunks());
+        let rope = (text.len() > cap).then(|| text.clone());
+        self.parse_full_from_slice(&slice, text.len(), payload_markers, has_any_marker, rope);
+    }
+
+    fn edit_matches_current_doc(&self, edit: &InputEdit, new_len: usize) -> bool {
+        if edit.start_byte > edit.old_end_byte
+            || edit.old_end_byte > self.text_len
+            || edit.start_byte > edit.new_end_byte
+            || edit.new_end_byte > new_len
+        {
+            return false;
+        }
+        let removed = edit.old_end_byte - edit.start_byte;
+        let inserted = edit.new_end_byte - edit.start_byte;
+        self.text_len
+            .checked_sub(removed)
+            .and_then(|n| n.checked_add(inserted))
+            == Some(new_len)
+    }
+
+    fn try_incremental_update(&mut self, edit: InputEdit, text: &Rope) -> bool {
+        if self.body_offset == 0
+            || self.eager_end == 0
+            || !self.badge_ranges.is_empty()
+            || edit.start_byte < self.body_offset
+            || !self.edit_matches_current_doc(&edit, text.len())
+        {
+            return false;
+        }
+
+        let new_len = text.len();
+        let new_cap = clip_rope_char_end(text, new_len.min(MAX_HIGHLIGHT_BYTES));
+        let inserted_has_marker =
+            rope_range_contains_payload_marker(text, edit.start_byte..edit.new_end_byte);
+
+        // Case A: Edit is entirely past `eager_end` when the document already exceeded the eager cap.
+        if self.rope.is_some()
+            && edit.start_byte >= self.eager_end
+            && new_cap == self.eager_end
+        {
+            if self.has_any_payload_marker || inserted_has_marker {
+                let (new_markers, has_any) =
+                    find_payload_markers_in_chunks_with_flag(text.chunks());
+                let old_eager =
+                    clip_ranges_to_window(&self.payload_marker_spans, 0, self.eager_end);
+                let new_eager = clip_ranges_to_window(&new_markers, 0, self.eager_end);
+                if old_eager != new_eager {
+                    return false;
+                }
+                self.payload_marker_spans = new_markers.into();
+                self.has_any_payload_marker = has_any;
+            }
+            self.text_len = new_len;
+            self.rope = (new_len > new_cap).then(|| text.clone());
+            if new_len > new_cap {
+                let mut cps = self.json_checkpoints.borrow_mut();
+                if cps.len() > 1 {
+                    let keep = cps
+                        .partition_point(|(pos, _)| *pos < edit.start_byte)
+                        .max(1);
+                    cps.truncate(keep);
+                }
+            } else {
+                self.json_checkpoints.borrow_mut().clear();
+            }
+            self.tail_cache.borrow_mut().clear();
+            #[cfg(test)]
+            {
+                self.incremental_updates += 1;
+            }
+            return true;
+        }
+
+        // Case B: Edit inside a JSON body within `body_offset..eager_end` with recorded checkpoints.
+        if self.body_kind == BodyKind::Json && !self.eager_json_checkpoints.is_empty() {
+            let cp_idx = self
+                .eager_json_checkpoints
+                .partition_point(|(pos, _)| *pos <= edit.start_byte)
+                .saturating_sub(1);
+            let (cp_pos, mut state) = self.eager_json_checkpoints[cp_idx].clone();
+            if cp_pos <= edit.start_byte
+                && cp_pos <= new_cap
+                && (cp_pos > self.body_offset || self.content_type.contains("json"))
+            {
+                let markers_update = if self.has_any_payload_marker || inserted_has_marker {
+                    let (new_markers, has_any) =
+                        find_payload_markers_in_chunks_with_flag(text.chunks());
+                    let old_crosses = self
+                        .payload_marker_spans
+                        .iter()
+                        .any(|r| r.start < cp_pos && r.end > cp_pos);
+                    let new_crosses = new_markers
+                        .iter()
+                        .any(|r| r.start < cp_pos && r.end > cp_pos);
+                    if old_crosses || new_crosses {
+                        return false;
+                    }
+                    let old_before = clip_ranges_to_window(&self.payload_marker_spans, 0, cp_pos);
+                    let new_before = clip_ranges_to_window(&new_markers, 0, cp_pos);
+                    if old_before != new_before {
+                        return false;
+                    }
+                    Some((new_markers, has_any))
+                } else {
+                    None
+                };
+
+                self.eager_json_checkpoints.truncate(cp_idx + 1);
+                let keep_tokens = self.tokens.partition_point(|(r, _)| r.end <= cp_pos);
+                self.tokens.truncate(keep_tokens);
+
+                let slice = text.slice(cp_pos..new_cap).to_string();
+                let mut new_tokens = Vec::new();
+                if !slice.is_empty() {
+                    super::syntax_highlight_body::tokenize_json_from_state_with_checkpoints(
+                        &slice,
+                        cp_pos,
+                        &mut state,
+                        EAGER_JSON_CHECKPOINT_STRIDE,
+                        &mut new_tokens,
+                        &mut self.eager_json_checkpoints,
+                    );
+                }
+                if let Some((new_markers, has_any)) = markers_update {
+                    let tail_markers = clip_ranges_to_window(&new_markers, cp_pos, new_cap);
+                    if !tail_markers.is_empty() {
+                        new_tokens =
+                            overlay_spans(new_tokens, &tail_markers, TokenKind::PayloadMarker);
+                    }
+                    self.payload_marker_spans = new_markers.into();
+                    self.has_any_payload_marker = has_any;
+                }
+                self.tokens.extend(new_tokens);
+                self.text_len = new_len;
+                self.eager_end = new_cap;
+                self.rope = (new_len > new_cap).then(|| text.clone());
+                self.json_checkpoints = std::cell::RefCell::new(if new_len > new_cap {
+                    vec![(new_cap, state)]
+                } else {
+                    Vec::new()
+                });
+                self.tail_cache.borrow_mut().clear();
+                #[cfg(test)]
+                {
+                    self.incremental_updates += 1;
+                }
+                return true;
+            }
+        }
+
+        // Case C: Plain/other body with zero body tokens past the format-detection prefix.
+        if self.body_kind == BodyKind::Plain && edit.start_byte >= self.plain_body_safe_offset {
+            if self.has_any_payload_marker || inserted_has_marker {
+                let (new_markers, has_any) =
+                    find_payload_markers_in_chunks_with_flag(text.chunks());
+                let old_eager =
+                    clip_ranges_to_window(&self.payload_marker_spans, 0, self.eager_end);
+                let new_eager = clip_ranges_to_window(&new_markers, 0, new_cap);
+                if old_eager != new_eager {
+                    return false;
+                }
+                self.payload_marker_spans = new_markers.into();
+                self.has_any_payload_marker = has_any;
+            }
+            self.text_len = new_len;
+            self.eager_end = new_cap;
+            self.rope = (new_len > new_cap).then(|| text.clone());
+            self.json_checkpoints.borrow_mut().clear();
+            self.tail_cache.borrow_mut().clear();
+            #[cfg(test)]
+            {
+                self.incremental_updates += 1;
+            }
+            return true;
+        }
+
+        false
+    }
+
+    pub(crate) fn apply_update(&mut self, edit: Option<InputEdit>, text: &Rope) {
+        if let Some(edit) = edit
+            && self.try_incremental_update(edit, text)
+        {
+            return;
+        }
+        self.parse_full_rope(text);
     }
 
     fn json_state_at(
@@ -200,16 +472,40 @@ impl HttpSyntaxHighlighter {
         if end > self.eager_end {
             let tail_start = start.max(self.eager_end);
             if let Some(rope) = &self.rope {
-                let win_target_end = end.min(tail_start.saturating_add(LAZY_HIGHLIGHT_WINDOW_BYTES));
-                let mut tail_tokens = Vec::new();
-                let (win_start, win_end, win_str) =
-                    if let Some(json_state) = {
+                let win_target_end =
+                    end.min(tail_start.saturating_add(LAZY_HIGHLIGHT_WINDOW_BYTES));
+                let emit_end =
+                    clip_rope_char_end(rope, win_target_end.max(tail_start)).max(tail_start);
+                let mut cache = self.tail_cache.borrow_mut();
+                if let Some(hit_idx) = cache
+                    .iter()
+                    .rposition(|w| w.win_start <= tail_start && w.win_end >= emit_end)
+                {
+                    #[cfg(test)]
+                    self.tail_cache_hits.set(self.tail_cache_hits.get() + 1);
+                    let last_idx = cache.len() - 1;
+                    if hit_idx != last_idx {
+                        let entry = cache.remove(hit_idx);
+                        cache.push(entry);
+                    }
+                    push_token_runs(&cache[last_idx].tokens, tail_start..emit_end, dark, &mut runs);
+                } else {
+                    drop(cache);
+                    #[cfg(test)]
+                    self.tail_cache_misses.set(self.tail_cache_misses.get() + 1);
+                    let cache_target_end = tail_start
+                        .saturating_add(LAZY_CACHE_MIN_WINDOW_BYTES)
+                        .max(win_target_end)
+                        .min(tail_start.saturating_add(LAZY_HIGHLIGHT_WINDOW_BYTES))
+                        .min(self.text_len);
+                    let mut tail_tokens = Vec::new();
+                    let (win_start, win_end) = if let Some((win_start, mut state)) = {
                         let start_boundary = clip_rope_char_end(rope, tail_start);
                         self.json_state_at(rope, start_boundary)
                             .map(|st| (start_boundary, st))
                     } {
-                        let (win_start, mut state) = json_state;
-                        let win_end = clip_rope_char_end(rope, win_target_end.max(win_start)).max(win_start);
+                        let win_end = clip_rope_char_end(rope, cache_target_end.max(win_start))
+                            .max(win_start);
                         let win_str = rope.slice(win_start..win_end).to_string();
                         if !win_str.is_empty() {
                             super::syntax_highlight_body::tokenize_json_from_state(
@@ -219,15 +515,15 @@ impl HttpSyntaxHighlighter {
                                 &mut tail_tokens,
                             );
                         }
-                        (win_start, win_end, win_str)
+                        (win_start, win_end)
                     } else {
                         let lookback_floor = self.body_offset.min(tail_start);
                         let raw_win_start = tail_start
                             .saturating_sub(LAZY_LOOKBACK_BYTES)
                             .max(lookback_floor);
                         let mut win_start = clip_rope_char_end(rope, raw_win_start);
-                        let win_end =
-                            clip_rope_char_end(rope, win_target_end.max(tail_start)).max(win_start);
+                        let win_end = clip_rope_char_end(rope, cache_target_end.max(tail_start))
+                            .max(win_start);
                         let mut win_str = rope.slice(win_start..win_end).to_string();
                         if win_start > lookback_floor
                             && let Some(adj) = safe_body_resync_offset(
@@ -240,33 +536,48 @@ impl HttpSyntaxHighlighter {
                             win_str.drain(..adj);
                         }
                         if !win_str.is_empty() {
-                            tokenize_body(
+                            let _ = tokenize_body(
                                 &win_str,
                                 win_start,
                                 &self.content_type,
                                 &self.badge_ranges,
                                 &mut tail_tokens,
+                                None,
                             );
                         }
-                        (win_start, win_end, win_str)
+                        (win_start, win_end)
                     };
-                if !win_str.is_empty() {
-                    let markers =
-                        clip_ranges_to_window(&self.payload_marker_spans, win_start, win_end);
-                    if !markers.is_empty() {
-                        tail_tokens =
-                            overlay_spans(tail_tokens, &markers, TokenKind::PayloadMarker);
+                    if win_start < win_end {
+                        let markers =
+                            clip_ranges_to_window(&self.payload_marker_spans, win_start, win_end);
+                        if !markers.is_empty() {
+                            tail_tokens =
+                                overlay_spans(tail_tokens, &markers, TokenKind::PayloadMarker);
+                        }
+                        let overlapping =
+                            clip_ranges_to_window(&self.badge_ranges, win_start, win_end);
+                        if !overlapping.is_empty() {
+                            tail_tokens = overlay_spans(
+                                tail_tokens,
+                                &overlapping,
+                                TokenKind::NonPrintableBadge,
+                            );
+                        }
                     }
-                    let overlapping =
-                        clip_ranges_to_window(&self.badge_ranges, win_start, win_end);
-                    if !overlapping.is_empty() {
-                        tail_tokens =
-                            overlay_spans(tail_tokens, &overlapping, TokenKind::NonPrintableBadge);
+                    let actual_emit_end = emit_end.min(win_end).max(tail_start);
+                    push_token_runs(&tail_tokens, tail_start..actual_emit_end, dark, &mut runs);
+                    let mut cache = self.tail_cache.borrow_mut();
+                    if cache.len() >= TAIL_CACHE_CAPACITY {
+                        cache.remove(0);
                     }
+                    cache.push(CachedTailWindow {
+                        win_start,
+                        win_end,
+                        tokens: tail_tokens,
+                    });
                 }
-                push_token_runs(&tail_tokens, tail_start..win_end, dark, &mut runs);
-                if win_end < end {
-                    runs.push((win_end..end, HighlightStyle::default()));
+                if emit_end < end {
+                    runs.push((emit_end..end, HighlightStyle::default()));
                 }
             } else {
                 runs.push((tail_start..end, HighlightStyle::default()));
@@ -354,30 +665,13 @@ impl InputHighlighter for HttpSyntaxHighlighter {
 
     fn update(
         &mut self,
-        _edit: Option<InputEdit>,
+        edit: Option<InputEdit>,
         text: &Rope,
         _folding: bool,
         _window: &mut Window,
         _cx: &mut Context<EditorState>,
     ) {
-        self.text_len = text.len();
-        let cap = clip_rope_char_end(text, text.len().min(MAX_HIGHLIGHT_BYTES));
-        let slice = text.slice(0..cap).to_string();
-        let payload_markers = find_payload_markers_in_chunks(text.chunks());
-        let (tokens, body_offset, content_type, json_state) =
-            tokenize_http_with_badges_and_meta(&slice, &self.badge_ranges, &payload_markers);
-        self.tokens = tokens;
-        self.eager_end = cap;
-        self.body_offset = body_offset;
-        self.content_type = content_type;
-        self.extra_wrap_boundaries = request_start_line_wrap_boundaries(&slice, &self.tokens);
-        self.payload_marker_spans = payload_markers.into();
-        self.rope = (text.len() > cap).then(|| text.clone());
-        self.json_checkpoints = std::cell::RefCell::new(if text.len() > cap {
-            json_state.into_iter().map(|state| (cap, state)).collect()
-        } else {
-            Vec::new()
-        });
+        self.apply_update(edit, text);
     }
 
     fn update_batch(
@@ -387,8 +681,11 @@ impl InputHighlighter for HttpSyntaxHighlighter {
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
-        if let Some((edit, text)) = edits.last() {
+        if edits.len() == 1 {
+            let (edit, text) = &edits[0];
             self.update(Some(*edit), text, folding, window, cx);
+        } else if let Some((_, text)) = edits.last() {
+            self.update(None, text, folding, window, cx);
         }
     }
 
@@ -467,28 +764,42 @@ pub(crate) fn tokenize_http_with_badges(
     badges: &[Range<usize>],
 ) -> Vec<(Range<usize>, TokenKind)> {
     let payload_markers = find_payload_markers(text);
-    tokenize_http_with_badges_and_meta(text, badges, &payload_markers).0
+    tokenize_http_with_badges_and_meta(text, badges, &payload_markers).tokens
 }
 
-type TokenizeHttpResult = (
-    Vec<(Range<usize>, TokenKind)>,
-    usize,
-    String,
-    Option<super::syntax_highlight_body::JsonLexState>,
-);
+struct TokenizeHttpMeta {
+    tokens: Vec<(Range<usize>, TokenKind)>,
+    body_offset: usize,
+    content_type: String,
+    body_kind: BodyKind,
+    plain_body_safe_offset: usize,
+    json_state: Option<super::syntax_highlight_body::JsonLexState>,
+    eager_json_checkpoints: Vec<(usize, super::syntax_highlight_body::JsonLexState)>,
+}
 
 fn tokenize_http_with_badges_and_meta(
     text: &str,
     badges: &[Range<usize>],
     payload_markers: &[Range<usize>],
-) -> TokenizeHttpResult {
+) -> TokenizeHttpMeta {
     if text.is_empty() {
-        return (Vec::new(), 0, String::new(), None);
+        return TokenizeHttpMeta {
+            tokens: Vec::new(),
+            body_offset: 0,
+            content_type: String::new(),
+            body_kind: BodyKind::None,
+            plain_body_safe_offset: usize::MAX,
+            json_state: None,
+            eager_json_checkpoints: Vec::new(),
+        };
     }
     let mut base = Vec::new();
     let mut body_offset = 0usize;
     let mut content_type = String::new();
+    let mut body_kind = BodyKind::None;
+    let mut plain_body_safe_offset = usize::MAX;
     let mut json_state = None;
+    let mut eager_json_checkpoints = Vec::new();
     let first_nl = text.find('\n').unwrap_or(text.len());
     let first_end = text[..first_nl]
         .strip_suffix('\r')
@@ -498,20 +809,34 @@ fn tokenize_http_with_badges_and_meta(
     if is_http_start_line(first_line) {
         tokenize_start_line(first_line, 0, badges, &mut base);
         let cursor = (first_nl + 1).min(text.len());
-        body_offset = tokenize_headers_block(text, cursor, badges, &mut content_type, &mut base);
-        if body_offset < text.len() {
-            json_state = tokenize_body(
-                &text[body_offset..],
-                body_offset,
-                &content_type,
-                badges,
-                &mut base,
-            );
-        } else if content_type.contains("json") {
-            json_state = Some(super::syntax_highlight_body::JsonLexState::new());
+        let (parsed_body_offset, has_body_sep) =
+            tokenize_headers_block(text, cursor, badges, &mut content_type, &mut base);
+        if has_body_sep {
+            body_offset = parsed_body_offset;
+            if body_offset < text.len() {
+                let res = tokenize_body(
+                    &text[body_offset..],
+                    body_offset,
+                    &content_type,
+                    badges,
+                    &mut base,
+                    Some(&mut eager_json_checkpoints),
+                );
+                body_kind = res.body_kind;
+                plain_body_safe_offset = res.plain_body_safe_offset;
+                json_state = res.json_state;
+            } else if content_type.contains("json") {
+                let st = super::syntax_highlight_body::JsonLexState::new();
+                eager_json_checkpoints.push((body_offset, st.clone()));
+                json_state = Some(st);
+                body_kind = BodyKind::Json;
+            }
         }
     } else {
-        json_state = tokenize_body(text, 0, "", badges, &mut base);
+        let res = tokenize_body(text, 0, "", badges, &mut base, None);
+        body_kind = res.body_kind;
+        plain_body_safe_offset = res.plain_body_safe_offset;
+        json_state = res.json_state;
     }
 
     let markers = clip_ranges_to_window(payload_markers, 0, text.len());
@@ -537,7 +862,15 @@ fn tokenize_http_with_badges_and_meta(
             base = overlay_spans(base, &valid_badges, TokenKind::NonPrintableBadge);
         }
     }
-    (base, body_offset, content_type, json_state)
+    TokenizeHttpMeta {
+        tokens: base,
+        body_offset,
+        content_type,
+        body_kind,
+        plain_body_safe_offset,
+        json_state,
+        eager_json_checkpoints,
+    }
 }
 
 fn line_offset(whole: &str, part: &str) -> Range<usize> {
@@ -551,7 +884,7 @@ fn tokenize_headers_block(
     badges: &[Range<usize>],
     content_type: &mut String,
     out: &mut Vec<(Range<usize>, TokenKind)>,
-) -> usize {
+) -> (usize, bool) {
     let rest = &text[start_cursor..];
     if badges.is_empty()
         && let Some((rel_end, spans)) = mio_core::parse_http_header_spans(rest.as_bytes())
@@ -582,10 +915,11 @@ fn tokenize_headers_block(
                 }
             }
         }
-        return start_cursor + rel_end;
+        return (start_cursor + rel_end, true);
     }
 
     let mut cursor = start_cursor;
+    let mut found_separator = false;
     while cursor < text.len() {
         let rel_nl = text[cursor..].find('\n').unwrap_or(text.len() - cursor);
         let line_nl = cursor + rel_nl;
@@ -594,8 +928,10 @@ fn tokenize_headers_block(
             .map_or(line_nl, |s| cursor + s.len());
         let raw_line = &text[cursor..line_end];
         let line = trim_line_badges(raw_line, cursor, badges);
+        let has_nl = line_nl < text.len();
         cursor = (line_nl + 1).min(text.len());
         if line.is_empty() {
+            found_separator = has_nl;
             break;
         }
         if let Some(colon) = line.find(':') {
@@ -624,7 +960,7 @@ fn tokenize_headers_block(
             }
         }
     }
-    cursor
+    (cursor, found_separator)
 }
 
 fn trim_line_badges<'a>(
@@ -791,38 +1127,99 @@ fn tokenize_form_pairs(input: &str, offset: usize, out: &mut Vec<(Range<usize>, 
     }
 }
 
+struct TokenizeBodyResult {
+    body_kind: BodyKind,
+    plain_body_safe_offset: usize,
+    json_state: Option<super::syntax_highlight_body::JsonLexState>,
+}
+
 fn tokenize_body(
     body: &str,
     offset: usize,
     content_type: &str,
     badges: &[Range<usize>],
     out: &mut Vec<(Range<usize>, TokenKind)>,
-) -> Option<super::syntax_highlight_body::JsonLexState> {
+    eager_checkpoints: Option<&mut Vec<(usize, super::syntax_highlight_body::JsonLexState)>>,
+) -> TokenizeBodyResult {
     let trimmed = body.trim_start();
     if trimmed.is_empty() {
-        return content_type
-            .contains("json")
-            .then(super::syntax_highlight_body::JsonLexState::new);
+        if content_type.contains("json") {
+            let st = super::syntax_highlight_body::JsonLexState::new();
+            if let Some(cps) = eager_checkpoints {
+                cps.push((offset, st.clone()));
+            }
+            return TokenizeBodyResult {
+                body_kind: BodyKind::Json,
+                plain_body_safe_offset: usize::MAX,
+                json_state: Some(st),
+            };
+        }
+        return TokenizeBodyResult {
+            body_kind: BodyKind::Plain,
+            plain_body_safe_offset: usize::MAX,
+            json_state: None,
+        };
     }
     if content_type.contains("event-stream") {
         tokenize_event_stream(body, offset, out);
-    } else if content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
-        return Some(super::syntax_highlight_body::tokenize_json_stateful(
-            body, offset, out,
-        ));
-    } else if content_type.contains("html")
-        || content_type.contains("xml")
-        || trimmed.starts_with('<')
-    {
+        return TokenizeBodyResult {
+            body_kind: BodyKind::Other,
+            plain_body_safe_offset: usize::MAX,
+            json_state: None,
+        };
+    }
+    if content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let state = if let Some(cps) = eager_checkpoints {
+            super::syntax_highlight_body::tokenize_json_stateful_with_checkpoints(
+                body,
+                offset,
+                EAGER_JSON_CHECKPOINT_STRIDE,
+                out,
+                cps,
+            )
+        } else {
+            super::syntax_highlight_body::tokenize_json_stateful(body, offset, out)
+        };
+        return TokenizeBodyResult {
+            body_kind: BodyKind::Json,
+            plain_body_safe_offset: usize::MAX,
+            json_state: Some(state),
+        };
+    }
+    if content_type.contains("html") || content_type.contains("xml") || trimmed.starts_with('<') {
         super::syntax_highlight_body::tokenize_markup(body, offset, out);
-    } else if content_type.contains("x-www-form-urlencoded")
-        || looks_like_form_urlencoded(trimmed, offset + (body.len() - trimmed.len()), badges)
+        return TokenizeBodyResult {
+            body_kind: BodyKind::Other,
+            plain_body_safe_offset: usize::MAX,
+            json_state: None,
+        };
+    }
+    let lead = body.len() - trimmed.len();
+    if content_type.contains("x-www-form-urlencoded")
+        || looks_like_form_urlencoded(trimmed, offset + lead, badges)
     {
-        let lead = body.len() - trimmed.len();
         let end = trimmed.trim_end_matches(['\r', '\n']).len();
         tokenize_form_body_pairs(&trimmed[..end], offset + lead, badges, out);
+        return TokenizeBodyResult {
+            body_kind: BodyKind::Other,
+            plain_body_safe_offset: usize::MAX,
+            json_state: None,
+        };
     }
-    None
+    let first_char_end = lead + trimmed.chars().next().map_or(0, char::len_utf8);
+    let plain_body_safe_offset = if !trimmed.as_bytes()[0].is_ascii_graphic() {
+        offset + first_char_end
+    } else {
+        body.as_bytes()[first_char_end..]
+            .iter()
+            .position(|&b| b == b'\n' || !b.is_ascii_graphic())
+            .map_or(usize::MAX, |rel| offset + first_char_end + rel + 1)
+    };
+    TokenizeBodyResult {
+        body_kind: BodyKind::Plain,
+        plain_body_safe_offset,
+        json_state: None,
+    }
 }
 
 fn tokenize_event_stream(body: &str, offset: usize, out: &mut Vec<(Range<usize>, TokenKind)>) {
@@ -936,29 +1333,58 @@ fn looks_like_form_urlencoded(s: &str, offset: usize, badges: &[Range<usize>]) -
 
 #[cfg(test)]
 fn find_payload_markers(text: &str) -> Vec<Range<usize>> {
-    find_payload_markers_in_chunks(std::iter::once(text))
+    find_payload_markers_in_chunks_with_flag(std::iter::once(text)).0
 }
 
-fn find_payload_markers_in_chunks<'a>(
+fn bytes_contain_payload_marker(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == PAYLOAD_MARKER_B0) {
+        let pos = i + rel;
+        if bytes.get(pos + 1) == Some(&PAYLOAD_MARKER_B1) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+fn rope_range_contains_payload_marker(rope: &Rope, range: Range<usize>) -> bool {
+    if range.is_empty() {
+        return false;
+    }
+    rope.slice(range)
+        .chunks()
+        .any(|chunk| bytes_contain_payload_marker(chunk.as_bytes()))
+}
+
+fn find_payload_markers_in_chunks_with_flag<'a>(
     chunks: impl Iterator<Item = &'a str>,
-) -> Vec<Range<usize>> {
-    const MARKER: &str = "§";
-    const M_LEN: usize = MARKER.len();
+) -> (Vec<Range<usize>>, bool) {
     let mut out = Vec::new();
     let mut open_pos: Option<usize> = None;
+    let mut has_any = false;
     let mut base = 0usize;
     for chunk in chunks {
-        for (rel, _) in chunk.match_indices(MARKER) {
-            let abs = base + rel;
-            if let Some(open) = open_pos.take() {
-                out.push(open..abs + M_LEN);
+        let bytes = chunk.as_bytes();
+        let mut i = 0;
+        while let Some(rel) = bytes[i..].iter().position(|&b| b == PAYLOAD_MARKER_B0) {
+            let pos = i + rel;
+            if bytes.get(pos + 1) == Some(&PAYLOAD_MARKER_B1) {
+                has_any = true;
+                let abs = base + pos;
+                if let Some(open) = open_pos.take() {
+                    out.push(open..abs + PAYLOAD_MARKER_LEN);
+                } else {
+                    open_pos = Some(abs);
+                }
+                i = pos + PAYLOAD_MARKER_LEN;
             } else {
-                open_pos = Some(abs);
+                i = pos + 1;
             }
         }
-        base += chunk.len();
+        base += bytes.len();
     }
-    out
+    (out, has_any)
 }
 
 fn clip_ranges_to_window(

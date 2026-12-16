@@ -78,12 +78,31 @@ pub(super) fn tokenize_json_stateful(
     out: &mut Vec<(Range<usize>, TokenKind)>,
 ) -> JsonLexState {
     let mut state = JsonLexState::new();
-    lex_json_chunk(body, offset, &mut state, Some(out));
+    lex_json_chunk(body, offset, &mut state, Some(out), None);
+    state
+}
+
+pub(super) fn tokenize_json_stateful_with_checkpoints(
+    body: &str,
+    offset: usize,
+    checkpoint_stride: usize,
+    out: &mut Vec<(Range<usize>, TokenKind)>,
+    checkpoints: &mut Vec<(usize, JsonLexState)>,
+) -> JsonLexState {
+    let mut state = JsonLexState::new();
+    checkpoints.push((offset, state.clone()));
+    lex_json_chunk(
+        body,
+        offset,
+        &mut state,
+        Some(out),
+        Some((checkpoint_stride, checkpoints)),
+    );
     state
 }
 
 pub(super) fn advance_json_state(chunk: &str, state: &mut JsonLexState) {
-    lex_json_chunk(chunk, 0, state, None);
+    lex_json_chunk(chunk, 0, state, None, None);
 }
 
 pub(super) fn tokenize_json_from_state(
@@ -92,7 +111,24 @@ pub(super) fn tokenize_json_from_state(
     state: &mut JsonLexState,
     out: &mut Vec<(Range<usize>, TokenKind)>,
 ) {
-    lex_json_chunk(body, offset, state, Some(out));
+    lex_json_chunk(body, offset, state, Some(out), None);
+}
+
+pub(super) fn tokenize_json_from_state_with_checkpoints(
+    body: &str,
+    offset: usize,
+    state: &mut JsonLexState,
+    checkpoint_stride: usize,
+    out: &mut Vec<(Range<usize>, TokenKind)>,
+    checkpoints: &mut Vec<(usize, JsonLexState)>,
+) {
+    lex_json_chunk(
+        body,
+        offset,
+        state,
+        Some(out),
+        Some((checkpoint_stride, checkpoints)),
+    );
 }
 
 fn finish_number_part(
@@ -248,6 +284,7 @@ fn lex_json_chunk(
     offset: usize,
     state: &mut JsonLexState,
     mut out: Option<&mut Vec<(Range<usize>, TokenKind)>>,
+    mut checkpoints: Option<(usize, &mut Vec<(usize, JsonLexState)>)>,
 ) {
     if !state.active {
         return;
@@ -255,6 +292,10 @@ fn lex_json_chunk(
     let bytes = body.as_bytes();
     let len = bytes.len();
     let mut i = 0;
+    let mut last_checkpoint_abs = checkpoints
+        .as_ref()
+        .and_then(|(_, cps)| cps.last().map(|(pos, _)| *pos))
+        .unwrap_or(offset);
     if !state.started {
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -369,6 +410,7 @@ fn lex_json_chunk(
             i += 1;
             continue;
         }
+        let mut structural_boundary = false;
         match bytes[i] {
             b'{' => {
                 state.mark_value();
@@ -378,6 +420,7 @@ fn lex_json_chunk(
                     state.overflow_depth += 1;
                 }
                 i += 1;
+                structural_boundary = true;
             }
             b'[' => {
                 state.mark_value();
@@ -387,6 +430,7 @@ fn lex_json_chunk(
                     state.overflow_depth += 1;
                 }
                 i += 1;
+                structural_boundary = true;
             }
             b'}' => {
                 if state.overflow_depth > 0 {
@@ -395,6 +439,7 @@ fn lex_json_chunk(
                     state.stack.pop();
                 }
                 i += 1;
+                structural_boundary = true;
             }
             b']' => {
                 if state.overflow_depth > 0 {
@@ -403,9 +448,10 @@ fn lex_json_chunk(
                     state.stack.pop();
                 }
                 i += 1;
+                structural_boundary = true;
             }
             b':' => {
-                if let Some(ref mut tokens) = out {
+                if let Some(tokens) = out.as_deref_mut() {
                     tokens.push((offset + i..offset + i + 1, TokenKind::QueryPunct));
                 }
                 if state.overflow_depth == 0
@@ -414,9 +460,10 @@ fn lex_json_chunk(
                     *expect_key = false;
                 }
                 i += 1;
+                structural_boundary = true;
             }
             b',' => {
-                if let Some(ref mut tokens) = out {
+                if let Some(tokens) = out.as_deref_mut() {
                     tokens.push((offset + i..offset + i + 1, TokenKind::QueryPunct));
                 }
                 if state.overflow_depth == 0
@@ -425,6 +472,7 @@ fn lex_json_chunk(
                     *expect_key = true;
                 }
                 i += 1;
+                structural_boundary = true;
             }
             b'"' => {
                 let str_start = i;
@@ -537,6 +585,15 @@ fn lex_json_chunk(
             _ => {
                 state.active = false;
                 break;
+            }
+        }
+        if structural_boundary
+            && let Some((stride, cps)) = &mut checkpoints
+        {
+            let abs_pos = offset + i;
+            if *stride > 0 && abs_pos.saturating_sub(last_checkpoint_abs) >= *stride {
+                cps.push((abs_pos, state.clone()));
+                last_checkpoint_abs = abs_pos;
             }
         }
     }

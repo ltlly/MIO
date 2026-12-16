@@ -1172,3 +1172,368 @@ fn oversized_json_payload_markers_keep_global_pairing_across_lazy_window() {
     assert_color("\"next\"", json_key_color);
     assert_color("123", json_num_color);
 }
+
+fn apply_string_edit(
+    doc: &mut String,
+    range: Range<usize>,
+    replacement: &str,
+) -> (gpui_kit::base::input::InputEdit, gpui_kit::base::input::Rope) {
+    let start_byte = range.start;
+    let old_end_byte = range.end;
+    let new_end_byte = start_byte + replacement.len();
+    doc.replace_range(range, replacement);
+    let zero = gpui_kit::base::input::Point::new(0, 0);
+    let edit = gpui_kit::base::input::InputEdit {
+        start_byte,
+        old_end_byte,
+        new_end_byte,
+        start_position: zero,
+        old_end_position: zero,
+        new_end_position: zero,
+    };
+    (edit, gpui_kit::base::input::Rope::from(doc.as_str()))
+}
+
+fn assert_highlighter_parity(doc: &str, incremental: &HttpSyntaxHighlighter, label: &str) {
+    let mut fresh = HttpSyntaxHighlighter::default();
+    fresh.parse_str(doc);
+    assert_eq!(
+        incremental.tokens_snapshot(),
+        fresh.tokens_snapshot(),
+        "eager tokens diverged from fresh parse_str after {label}"
+    );
+    let head_end = doc.len().min(4096);
+    if head_end > 0 {
+        let head_end = doc.floor_char_boundary(head_end);
+        assert_eq!(
+            incremental.styles_for_mode(&(0..head_end), false),
+            fresh.styles_for_mode(&(0..head_end), false),
+            "head styles diverged after {label}"
+        );
+    }
+    if doc.len() > MAX_HIGHLIGHT_BYTES {
+        let tail_start = doc.floor_char_boundary(MAX_HIGHLIGHT_BYTES + 64.min(doc.len() - MAX_HIGHLIGHT_BYTES));
+        let tail_end = doc.floor_char_boundary((tail_start + 4096).min(doc.len()));
+        if tail_start < tail_end {
+            assert_eq!(
+                incremental.styles_for_mode(&(tail_start..tail_end), false),
+                fresh.styles_for_mode(&(tail_start..tail_end), false),
+                "tail styles diverged after {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn syntax_highlighter_incremental_json_mid_body_and_header_edits_match_full_parse() {
+    let header = "POST /api/v1/items?a=1&b=2 HTTP/1.1\r\nHost: example.invalid\r\nContent-Type: application/json\r\n\r\n";
+    let mut doc = String::with_capacity(256 * 1024);
+    doc.push_str(header);
+    doc.push_str("{\"items\":[");
+    for i in 0..4200usize {
+        if i > 0 {
+            doc.push(',');
+        }
+        doc.push_str(&format!(
+            "{{\"id\":{i},\"name\":\"item_{i:04}\",\"ok\":true,\"flag\":null}}"
+        ));
+    }
+    doc.push_str("]}");
+    assert!(doc.len() > 192 * 1024, "need multiple 64 KiB JSON checkpoints");
+
+    let mut hl = HttpSyntaxHighlighter::default();
+    hl.parse_str(&doc);
+    assert_eq!(hl.update_stats(), (1, 0));
+
+    // 1. Mid-body JSON number/string edit after multiple 64 KiB checkpoints -> incremental Case B!
+    let target = "\"item_2800\"";
+    let pos = doc.find(target).unwrap();
+    let (edit, rope) = apply_string_edit(&mut doc, pos..pos + target.len(), "\"edited_item_2800\"");
+    hl.apply_edit_for_test(Some(edit), &rope);
+    assert_eq!(hl.update_stats(), (1, 1), "mid-body JSON edit must use incremental path");
+    assert_highlighter_parity(&doc, &hl, "mid-body JSON string edit");
+
+    // 2. Second edit near end of JSON body (insert new object field).
+    let end_pos = doc.len() - 2;
+    let (edit, rope) = apply_string_edit(&mut doc, end_pos..end_pos, ",{\"id\":9999,\"ok\":false}");
+    hl.apply_edit_for_test(Some(edit), &rope);
+    assert_eq!(hl.update_stats(), (1, 2), "tail-append JSON edit must use incremental path");
+    assert_highlighter_parity(&doc, &hl, "JSON object append");
+
+    // 3. Delete a JSON key/value pair mid-body.
+    let del_target = ",\"flag\":null";
+    let del_pos = doc.rfind(del_target).unwrap();
+    let (edit, rope) = apply_string_edit(&mut doc, del_pos..del_pos + del_target.len(), "");
+    hl.apply_edit_for_test(Some(edit), &rope);
+    assert_eq!(hl.update_stats(), (1, 3), "mid-body JSON deletion must use incremental path");
+    assert_highlighter_parity(&doc, &hl, "JSON field delete");
+
+    // 4. Insert paired `§payload§` marker inside JSON body -> exact parity!
+    let marker_pos = doc.find("\"edited_item_2800\"").unwrap() + 1;
+    let (edit, rope) = apply_string_edit(&mut doc, marker_pos..marker_pos, "§pay§");
+    hl.apply_edit_for_test(Some(edit), &rope);
+    assert_eq!(hl.update_stats(), (1, 4), "in-checkpoint § pair insert must stay incremental");
+    assert_highlighter_parity(&doc, &hl, "JSON § marker insert");
+
+    // 5. Remove one `§` so it becomes unpaired -> exact parity!
+    let sym_pos = doc.find("§pay§").unwrap();
+    let (edit, rope) = apply_string_edit(&mut doc, sym_pos..sym_pos + "§".len(), "");
+    hl.apply_edit_for_test(Some(edit), &rope);
+    assert_highlighter_parity(&doc, &hl, "JSON § unpair");
+
+    // 6. Header edit (touches < body_offset) -> falls back to full parse with exact parity!
+    let host_pos = doc.find("example.invalid").unwrap();
+    let (edit, rope) = apply_string_edit(&mut doc, host_pos..host_pos + 7, "testing");
+    hl.apply_edit_for_test(Some(edit), &rope);
+    assert_eq!(hl.update_stats().0, 2, "header edit must trigger full parse");
+    assert_highlighter_parity(&doc, &hl, "header edit");
+
+    // 7. Plain-text body incremental Case C + format-switch safety check.
+    let mut plain = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello world\nline two payload",
+    );
+    let mut plain_hl = HttpSyntaxHighlighter::default();
+    plain_hl.parse_str(&plain);
+    assert_eq!(plain_hl.update_stats(), (1, 0));
+    let tail_pos = plain.find("payload").unwrap();
+    let (edit, rope) = apply_string_edit(&mut plain, tail_pos..tail_pos + 7, "updated_plain");
+    plain_hl.apply_edit_for_test(Some(edit), &rope);
+    assert_eq!(plain_hl.update_stats(), (1, 1), "plain body edit past prefix must be incremental");
+    assert_highlighter_parity(&plain, &plain_hl, "plain body edit");
+
+    // Single-word body turning into form-urlencoded must fall back to full parse!
+    let mut form_switch = String::from("POST /submit HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nhello");
+    let mut switch_hl = HttpSyntaxHighlighter::default();
+    switch_hl.parse_str(&form_switch);
+    let eof = form_switch.len();
+    let (edit, rope) = apply_string_edit(&mut form_switch, eof..eof, "=world");
+    switch_hl.apply_edit_for_test(Some(edit), &rope);
+    assert_eq!(switch_hl.update_stats().0, 2, "plain->form switch must full-reparse");
+    assert_highlighter_parity(&form_switch, &switch_hl, "plain to form switch");
+}
+
+#[test]
+fn syntax_highlighter_post_4mib_tail_edits_and_tail_window_cache_hits() {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"rows\":[";
+    let mut doc = String::with_capacity(MAX_HIGHLIGHT_BYTES + 200 * 1024);
+    doc.push_str(header);
+    let mut idx = 0usize;
+    while doc.len() < MAX_HIGHLIGHT_BYTES + 160 * 1024 {
+        if idx > 0 {
+            doc.push(',');
+        }
+        doc.push_str(&format!("{{\"id\":{idx},\"k\":\"val_{idx}\",\"ok\":true}}"));
+        idx += 1;
+    }
+    doc.push_str("]}");
+    assert!(doc.len() > MAX_HIGHLIGHT_BYTES + 128 * 1024);
+
+    let mut hl = HttpSyntaxHighlighter::default();
+    hl.parse_str(&doc);
+    assert_eq!(hl.update_stats(), (1, 0));
+
+    // 1. Lazy-tail window cache: first query misses and caches a >=64 KiB window;
+    // repeated and sub-range queries hit the cache without re-lexing!
+    let q1_start = MAX_HIGHLIGHT_BYTES + 4096;
+    let q1_end = q1_start + 2048;
+    let runs_first = hl.styles_for_mode(&(q1_start..q1_end), false);
+    assert_eq!(hl.tail_cache_stats(), (0, 1));
+    assert_valid_non_overlapping_runs(&doc, q1_start..q1_end, &runs_first);
+
+    let runs_second = hl.styles_for_mode(&(q1_start..q1_end), false);
+    assert_eq!(runs_second, runs_first);
+    assert_eq!(hl.tail_cache_stats(), (1, 1), "identical tail query must hit cache");
+
+    let sub_start = q1_start + 512;
+    let sub_end = q1_start + 16_384;
+    let runs_sub = hl.styles_for_mode(&(sub_start..sub_end), false);
+    assert_eq!(hl.tail_cache_stats(), (2, 1), "nearby sub-range within cached 64 KiB window must hit cache");
+    assert_valid_non_overlapping_runs(&doc, sub_start..sub_end, &runs_sub);
+
+    // 2. Post-4MiB tail edit (Case A): zero re-lexing of first 4 MiB, invalidates tail cache,
+    // and keeps exact parity with fresh parse_str!
+    let edit_pos = doc.len() - 4;
+    let (edit, rope) = apply_string_edit(&mut doc, edit_pos..edit_pos, ",{\"id\":999999,\"tail\":\"patched\",\"ok\":false}");
+    hl.apply_edit_for_test(Some(edit), &rope);
+    assert_eq!(hl.update_stats(), (1, 1), "post-4MiB tail edit must take incremental Case A");
+    assert_highlighter_parity(&doc, &hl, "post-4MiB tail edit");
+
+    // Verify tail cache was invalidated by update() (miss count increments on fresh tail query).
+    let (hits_before, misses_before) = hl.tail_cache_stats();
+    let tail_q = (doc.len() - 128)..doc.len();
+    let tail_runs = hl.styles_for_mode(&tail_q, false);
+    assert_valid_non_overlapping_runs(&doc, tail_q.clone(), &tail_runs);
+    assert_eq!(hl.tail_cache_stats(), (hits_before, misses_before + 1));
+    let tail_runs_cached = hl.styles_for_mode(&tail_q, false);
+    assert_eq!(tail_runs_cached, tail_runs);
+    assert_eq!(hl.tail_cache_stats(), (hits_before + 1, misses_before + 1));
+
+    // 3. Insert `§tail§` marker past 4 MiB without touching eager region -> stays Case A!
+    let marker_pos = doc.len() - 20;
+    let (edit, rope) = apply_string_edit(&mut doc, marker_pos..marker_pos, "§tail§");
+    hl.apply_edit_for_test(Some(edit), &rope);
+    assert_eq!(hl.update_stats(), (1, 2), "post-4MiB paired § edit must stay Case A");
+    assert_highlighter_parity(&doc, &hl, "post-4MiB § marker edit");
+
+    // 4. Edit inside eager JSON region (~3.9 MiB) on >4 MiB doc -> Case B updates both eager tokens and tail state!
+    let eager_edit_pos = doc[3_900_000..MAX_HIGHLIGHT_BYTES].find("\"ok\":true").unwrap() + 3_900_000;
+    let (edit, rope) = apply_string_edit(&mut doc, eager_edit_pos..eager_edit_pos + 9, "\"ok\":false");
+    hl.apply_edit_for_test(Some(edit), &rope);
+    assert_eq!(hl.update_stats(), (1, 3), "3.9 MiB JSON edit on >4 MiB doc must use Case B");
+    assert_highlighter_parity(&doc, &hl, "3.9 MiB JSON edit on >4 MiB doc");
+}
+
+#[gpui_kit::test]
+fn hex_grid_incremental_rope_patch_parity_search_and_undo_redo(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let initial: Vec<u8> = (0..40u8).collect();
+    let (window, probe) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(800.), px(600.)),
+                })),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    let mut editor = MessageEditor::new(window, cx);
+                    editor.load(&initial, window, cx);
+                    editor.switch(MessageView::Hex, window, cx).unwrap();
+                    LayoutProbe(editor)
+                })
+            },
+        )
+        .unwrap()
+    });
+    cx.run_until_parked();
+
+    let assert_rope_synced = |editor: &MessageEditor, cx: &gpui_kit::App, step: &str| {
+        let grid = editor.hex_grid().unwrap();
+        let bytes = grid.read(cx).bytes().clone();
+        let rope_val = editor.hex.read(cx).value().to_string();
+        assert_eq!(
+            rope_val,
+            hex_encode(&bytes),
+            "shadow Rope diverged from hex_encode(&wire_bytes) after {step}"
+        );
+    };
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let grid = probe.read(cx).0.hex_grid().unwrap();
+
+        // Activate search so we also verify search matcher invalidation/sync on incremental patches!
+        probe.update(cx, |p, cx| {
+            p.0.search
+                .update(cx, |s, cx| s.set_value("10 11 12", window, cx));
+            p.0.update_search(None, window, cx).unwrap();
+            assert_eq!(p.0.search_match_count(cx), 1);
+        });
+
+        let mut prev_rev = probe.read(cx).0.hex.read(cx).document_revision();
+
+        // 1. Same-length overwrite across 16-byte row boundary (bytes 14..18).
+        grid.update(cx, |g, cx| {
+            g.replace_byte_range(14..18, &[0xDE, 0xAD, 0xBE, 0xEF], window, cx);
+        });
+        let rev = probe.read(cx).0.hex.read(cx).document_revision();
+        assert!(rev > prev_rev, "document_revision must increment on incremental patch");
+        prev_rev = rev;
+        assert_rope_synced(&probe.read(cx).0, cx, "cross-row overwrite");
+        assert_eq!(probe.read(cx).0.search_match_count(cx), 0, "search matcher must drop overwritten match");
+
+        // 2. Insert 1 byte at start (shifts multi-line newlines).
+        grid.update(cx, |g, cx| {
+            g.replace_byte_range(0..0, &[0xAA], window, cx);
+        });
+        assert!(probe.read(cx).0.hex.read(cx).document_revision() > prev_rev);
+        prev_rev = probe.read(cx).0.hex.read(cx).document_revision();
+        assert_rope_synced(&probe.read(cx).0, cx, "insert at start");
+
+        // 3. Insert 16 bytes in middle (16-byte aligned shift).
+        grid.update(cx, |g, cx| {
+            g.replace_byte_range(16..16, &[0x55; 16], window, cx);
+        });
+        assert!(probe.read(cx).0.hex.read(cx).document_revision() > prev_rev);
+        prev_rev = probe.read(cx).0.hex.read(cx).document_revision();
+        assert_rope_synced(&probe.read(cx).0, cx, "insert 16 bytes mid");
+
+        // 4. Append at end (crossing row boundary).
+        let cur_len = grid.read(cx).bytes().len();
+        grid.update(cx, |g, cx| {
+            g.replace_byte_range(cur_len..cur_len, &[0xFE, 0xED, 0xFA, 0xCE], window, cx);
+        });
+        assert!(probe.read(cx).0.hex.read(cx).document_revision() > prev_rev);
+        assert_rope_synced(&probe.read(cx).0, cx, "append at end");
+
+        // 5. Delete at start, middle, and end.
+        grid.update(cx, |g, cx| {
+            g.replace_byte_range(0..1, &[], window, cx);
+        });
+        assert_rope_synced(&probe.read(cx).0, cx, "delete at start");
+        grid.update(cx, |g, cx| {
+            g.replace_byte_range(15..31, &[], window, cx);
+        });
+        assert_rope_synced(&probe.read(cx).0, cx, "delete 16 bytes mid");
+        let cur_len = grid.read(cx).bytes().len();
+        grid.update(cx, |g, cx| {
+            g.replace_byte_range((cur_len - 4)..cur_len, &[], window, cx);
+        });
+        assert_rope_synced(&probe.read(cx).0, cx, "delete at end");
+
+        // 6. Undo all the way back to initial buffer -> search match "10 11 12" returns!
+        for step in 0..7 {
+            grid.update(cx, |g, cx| g.undo(window, cx));
+            assert_rope_synced(&probe.read(cx).0, cx, &format!("undo step {step}"));
+        }
+        assert_eq!(*grid.read(cx).bytes(), initial);
+        assert_eq!(
+            probe.read(cx).0.search_match_count(cx),
+            1,
+            "search matcher must recover match after undo"
+        );
+
+        // 7. Redo forward and verify parity at every step.
+        for step in 0..7 {
+            grid.update(cx, |g, cx| g.redo(window, cx));
+            assert_rope_synced(&probe.read(cx).0, cx, &format!("redo step {step}"));
+        }
+
+        // 8. Full delete -> empty -> insert from empty -> verify parity.
+        let cur_len = grid.read(cx).bytes().len();
+        grid.update(cx, |g, cx| {
+            g.replace_byte_range(0..cur_len, &[], window, cx);
+        });
+        assert_rope_synced(&probe.read(cx).0, cx, "full delete to empty");
+        grid.update(cx, |g, cx| {
+            g.replace_byte_range(0..0, &[0x10, 0x11, 0x12], window, cx);
+        });
+        assert_rope_synced(&probe.read(cx).0, cx, "insert into empty");
+        assert_eq!(probe.read(cx).0.search_match_count(cx), 1);
+
+        // 9. Defensive fallback: externally inject non-canonical same-length hex (" 101112" len 7 vs "10 11 12" len 8,
+        // and " 1011" len 5 == expected_hex_text_len(2)), then edit -> must cleanly re-canonicalize!
+        let hex_entity = probe.read(cx).0.hex.clone();
+        hex_entity.update(cx, |state, cx| {
+            state.replace_all(" 1011", window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        let grid = probe.read(cx).0.hex_grid().unwrap();
+        assert_eq!(*grid.read(cx).bytes(), vec![0x10, 0x11]);
+        grid.update(cx, |g, cx| {
+            g.replace_byte_range(1..2, &[0x22], window, cx);
+        });
+        assert_rope_synced(&probe.read(cx).0, cx, "fallback canonicalize after non-canonical external edit");
+        assert_eq!(*grid.read(cx).bytes(), vec![0x10, 0x22]);
+    })
+    .unwrap();
+}

@@ -54,6 +54,35 @@ pub(crate) struct HexRedo;
 #[action(namespace = mio, no_json)]
 pub(crate) struct HexToggleInsertMode;
 
+#[inline]
+pub(super) fn expected_hex_text_len(byte_len: usize) -> usize {
+    byte_len.saturating_mul(3).saturating_sub(1)
+}
+
+fn rope_has_canonical_ends(rope: &gpui_kit::base::input::Rope, byte_len: usize) -> bool {
+    if byte_len == 0 {
+        return rope.len() == 0;
+    }
+    let text_len = expected_hex_text_len(byte_len);
+    if rope.len() != text_len {
+        return false;
+    }
+    if !rope.byte(0).is_ascii_hexdigit()
+        || !rope.byte(1).is_ascii_hexdigit()
+        || !rope.byte(text_len - 2).is_ascii_hexdigit()
+        || !rope.byte(text_len - 1).is_ascii_hexdigit()
+    {
+        return false;
+    }
+    if byte_len > 1 && rope.byte(2) != b' ' {
+        return false;
+    }
+    if byte_len > 16 && rope.byte(47) != b'\n' {
+        return false;
+    }
+    true
+}
+
 fn count_hex_digits_in_chunks<'a>(
     chunks: impl Iterator<Item = &'a str>,
     range: Range<usize>,
@@ -65,20 +94,31 @@ fn count_hex_digits_in_chunks<'a>(
     let mut pos = 0usize;
     let mut before = 0usize;
     let mut inside = 0usize;
-    'outer: for chunk in chunks {
-        for &b in chunk.as_bytes() {
-            if pos >= range.end {
-                break 'outer;
+    for chunk in chunks {
+        let bytes = chunk.as_bytes();
+        let chunk_end = pos + bytes.len();
+        if chunk_end <= range.start {
+            before += bytes.iter().filter(|b| b.is_ascii_hexdigit()).count();
+        } else if pos >= range.end {
+            break;
+        } else {
+            let local_start = range.start.saturating_sub(pos);
+            let local_end = (range.end - pos).min(bytes.len());
+            if local_start > 0 {
+                before += bytes[..local_start]
+                    .iter()
+                    .filter(|b| b.is_ascii_hexdigit())
+                    .count();
             }
-            if b.is_ascii_hexdigit() {
-                if pos < range.start {
-                    before += 1;
-                } else {
-                    inside += 1;
-                }
+            inside += bytes[local_start..local_end]
+                .iter()
+                .filter(|b| b.is_ascii_hexdigit())
+                .count();
+            if chunk_end >= range.end {
+                break;
             }
-            pos += 1;
         }
+        pos = chunk_end;
     }
     if inside == 0 {
         return None;
@@ -105,7 +145,6 @@ pub(crate) fn hex_text_range_to_byte_range_in_str(
     count_hex_digits_in_chunks(std::iter::once(text), text_range, total_bytes)
 }
 
-#[cfg(test)]
 pub(crate) fn hex_text_range_to_byte_range(
     text_range: Range<usize>,
     total_bytes: usize,
@@ -113,7 +152,7 @@ pub(crate) fn hex_text_range_to_byte_range(
     if text_range.is_empty() || total_bytes == 0 {
         return None;
     }
-    let start_byte = text_range.start.saturating_add(1) / 3;
+    let start_byte = (text_range.start.saturating_add(1) / 3).min(total_bytes);
     let end_byte = (text_range.end.saturating_add(2) / 3).min(total_bytes);
     (start_byte < end_byte).then_some(start_byte..end_byte)
 }
@@ -266,6 +305,8 @@ pub(crate) struct HexGridView {
     pub(crate) dragging: bool,
     pub(crate) readonly: bool,
     pub(crate) last_synced_text_range: Range<usize>,
+    canonical_rope_revision: Option<u64>,
+    non_canonical_revision: Option<u64>,
     undo_stack: VecDeque<HexUndoEntry>,
     redo_stack: VecDeque<HexUndoEntry>,
     pub(crate) scroll_handle: UniformListScrollHandle,
@@ -329,6 +370,8 @@ impl HexGridView {
                 shared.hex_synced_revision = Some(rev);
                 (prefix, old_mid, new_mid, new_len)
             };
+            this.canonical_rope_revision = None;
+            this.non_canonical_revision = Some(rev);
             let prev_selection = this.selected_range.clone();
             let prev_cursor = this.active_cursor;
             let editing_ascii = this.editing_ascii;
@@ -373,8 +416,7 @@ impl HexGridView {
             }
             this.last_synced_text_range = text_range.clone();
             let total_bytes = this.shared.borrow().wire_bytes.len();
-            let mapped =
-                hex_text_range_to_byte_range_for_rope(state.text(), text_range, total_bytes);
+            let mapped = this.map_text_range_to_bytes(state, text_range, total_bytes);
             if mapped != this.selected_range {
                 this.selected_range = mapped.clone();
                 this.active_cursor = mapped.as_ref().map(|r| r.start);
@@ -401,6 +443,8 @@ impl HexGridView {
             dragging: false,
             readonly: false,
             last_synced_text_range: 0..0,
+            canonical_rope_revision: None,
+            non_canonical_revision: None,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
             scroll_handle: UniformListScrollHandle::new(),
@@ -414,19 +458,47 @@ impl HexGridView {
         std::cell::Ref::map(self.shared.borrow(), |s| &s.wire_bytes)
     }
 
+    pub(super) fn is_rope_canonical(&self, state: &EditorState, byte_len: usize) -> bool {
+        let rev = state.document_revision();
+        if self.non_canonical_revision == Some(rev) {
+            return false;
+        }
+        if self.shared.borrow().hex_synced_revision != Some(rev) {
+            return false;
+        }
+        let rope = state.text();
+        if rope.len() != expected_hex_text_len(byte_len) {
+            return false;
+        }
+        if self.canonical_rope_revision == Some(rev) {
+            return true;
+        }
+        rope_has_canonical_ends(rope, byte_len)
+    }
+
+    fn map_text_range_to_bytes(
+        &self,
+        state: &EditorState,
+        text_range: Range<usize>,
+        total_bytes: usize,
+    ) -> Option<Range<usize>> {
+        if self.is_rope_canonical(state, total_bytes) {
+            hex_text_range_to_byte_range(text_range, total_bytes)
+        } else {
+            hex_text_range_to_byte_range_for_rope(state.text(), text_range, total_bytes)
+        }
+    }
+
     pub(super) fn scroll_to_text_range(
         &mut self,
         text_range: Range<usize>,
         cx: &mut Context<Self>,
     ) {
         let total_bytes = self.shared.borrow().wire_bytes.len();
-        let byte_range = hex_text_range_to_byte_range_for_rope(
-            self.hex_editor.read(cx).text(),
-            text_range,
-            total_bytes,
-        );
+        let byte_range =
+            self.map_text_range_to_bytes(self.hex_editor.read(cx), text_range, total_bytes);
         self.search_match_range = byte_range.clone();
-        if let Some(ref r) = byte_range {
+        if let Some(r) = &byte_range {
             self.scroll_handle
                 .scroll_to_item(r.start / 16, gpui_kit::ScrollStrategy::Center);
         }
@@ -471,6 +543,8 @@ impl HexGridView {
         self.search_match_range = None;
         self.dragging = false;
         self.last_synced_text_range = selected_range.map(hex_byte_range_to_text_range).unwrap_or(0..0);
+        self.canonical_rope_revision = None;
+        self.non_canonical_revision = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         cx.notify();
