@@ -71,7 +71,7 @@ use match_replace::replace_text_with_rule;
 #[cfg(test)]
 use match_replace::{append_replacement, apply_header_rule};
 pub(crate) use match_replace::valid_header_value_bytes;
-use match_replace::apply_single_rule;
+use match_replace::{apply_single_request_rule_cow, apply_single_response_rule_cow};
 pub(crate) use parse::{body, head, is_chunked, token};
 pub(crate) use parse_message::{parse_imported_request, parse_imported_response};
 pub use parse_message::{

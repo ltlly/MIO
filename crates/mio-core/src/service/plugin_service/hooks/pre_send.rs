@@ -99,18 +99,19 @@ pub(in crate::service) async fn run_pre_send_plugin_hooks_configured(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> PreSendHookOutcome {
-    let mut current = request.clone();
+    let mut current: Option<HttpRequest> = None;
     for entry in session_hooks {
+        let cur = current.as_ref().unwrap_or(request);
         if !entry
             .filter
-            .should_invoke_http(&current.url, false, None, scope)
+            .should_invoke_http(&cur.url, false, None, scope)
         {
             entry.counters.inc_filtered_skipped();
             continue;
         }
         let Some((call, _spill)) = super::large_body::prepare_session_action_call(
             source as i32,
-            &current,
+            cur,
             entry.handle.protocol_minor(),
             entry.handle.supports_large_body(),
         ) else {
@@ -149,12 +150,13 @@ pub(in crate::service) async fn run_pre_send_plugin_hooks_configured(
         };
         match res {
             Ok(res) if res.modified => {
+                let cur = current.as_ref().unwrap_or(request);
                 match res.request.context("插件会话钩子缺少请求").and_then(|req| {
-                    super::large_body::resolve_request_dto(req, &current.body, &_spill)
+                    super::large_body::resolve_request_dto(req, &cur.body, &_spill)
                         .map_err(|error| anyhow::anyhow!("插件会话钩子返回无效请求：{error}"))
                 }) {
                     Ok(req) => {
-                        if req != current
+                        if req != *cur
                             && let Some((tracker, orig)) = provenance
                         {
                             tracker.record_request(
@@ -167,7 +169,7 @@ pub(in crate::service) async fn run_pre_send_plugin_hooks_configured(
                                 &req,
                             );
                         }
-                        current = req;
+                        current = Some(req);
                     }
                     Err(error) => {
                         entry.counters.inc_error_or_timeout();
@@ -210,11 +212,12 @@ pub(in crate::service) async fn run_pre_send_plugin_hooks_configured(
         }
     }
 
-    if !http_hooks.is_empty() && plugin_hook_depth(&current) <= 1 {
+    if !http_hooks.is_empty() && plugin_hook_depth(current.as_ref().unwrap_or(request)) <= 1 {
         for entry in http_hooks {
+            let cur = current.as_ref().unwrap_or(request);
             if !entry
                 .filter
-                .should_invoke_http(&current.url, false, None, scope)
+                .should_invoke_http(&cur.url, false, None, scope)
             {
                 entry.counters.inc_filtered_skipped();
                 continue;
@@ -225,7 +228,7 @@ pub(in crate::service) async fn run_pre_send_plugin_hooks_configured(
                 String::new(),
                 false,
                 false,
-                &current,
+                cur,
                 None,
                 entry.handle.protocol_minor(),
                 entry.handle.supports_large_body(),
@@ -286,9 +289,10 @@ pub(in crate::service) async fn run_pre_send_plugin_hooks_configured(
             match protocol::HookAction::try_from(res.action) {
                 Ok(protocol::HookAction::Pass) => {}
                 Ok(protocol::HookAction::Drop) => {
-                    let mutated = current != *request;
-                    if mutated {
-                        *request = current;
+                    if let Some(updated) = current
+                        && updated != *request
+                    {
+                        *request = updated;
                     }
                     return PreSendHookOutcome::Dropped;
                 }
@@ -326,9 +330,10 @@ pub(in crate::service) async fn run_pre_send_plugin_hooks_configured(
                         }
                         return PreSendHookOutcome::Failed(msg.into());
                     };
-                    match super::large_body::resolve_request_dto(dto, &current.body, &_spill) {
+                    let cur = current.as_ref().unwrap_or(request);
+                    match super::large_body::resolve_request_dto(dto, &cur.body, &_spill) {
                         Ok(req) => {
-                            if req != current
+                            if req != *cur
                                 && let Some((tracker, orig)) = provenance
                             {
                                 tracker.record_request(
@@ -341,8 +346,9 @@ pub(in crate::service) async fn run_pre_send_plugin_hooks_configured(
                                     &req,
                                 );
                             }
-                            current = req;
-                            if plugin_hook_depth(&current) > 1 {
+                            let stop = plugin_hook_depth(&req) > 1;
+                            current = Some(req);
+                            if stop {
                                 break;
                             }
                         }
@@ -382,9 +388,11 @@ pub(in crate::service) async fn run_pre_send_plugin_hooks_configured(
         }
     }
 
-    let mutated = current != *request;
-    if mutated {
-        *request = current;
+    if let Some(updated) = current
+        && updated != *request
+    {
+        *request = updated;
+        return PreSendHookOutcome::Proceed { mutated: true };
     }
-    PreSendHookOutcome::Proceed { mutated }
+    PreSendHookOutcome::Proceed { mutated: false }
 }

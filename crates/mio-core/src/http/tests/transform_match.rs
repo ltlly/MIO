@@ -34,21 +34,22 @@ fn proxy_message_transform_keeps_head_response_separate_from_the_head_request_bo
     .unwrap()
     .unwrap();
     for response_head_only in [false, true] {
-        assert!(
-            !transform(
-                &mut record,
+        assert_eq!(
+            transform(
+                &record,
                 true,
                 response_head_only,
                 &cancel,
                 (deadline, payload.len()),
             )
-            .unwrap()
+            .unwrap(),
+            mio_proxy::FlowTransformOutput::Unchanged
         );
         assert_eq!(record, original);
     }
     assert!(matches!(
         transform(
-            &mut record,
+            &record,
             false,
             false,
             &cancel,
@@ -57,28 +58,34 @@ fn proxy_message_transform_keeps_head_response_separate_from_the_head_request_bo
         Err(mio_proxy::ProxyError::InvalidMessage(_))
     ));
     assert_eq!(record, original);
-    assert!(
-        transform(
-            &mut record,
-            false,
-            false,
-            &cancel,
-            (deadline, payload.len())
-        )
-        .unwrap()
-    );
+    let mio_proxy::FlowTransformOutput::ModifiedRequest(unpacked_req) = transform(
+        &record,
+        false,
+        false,
+        &cancel,
+        (deadline, payload.len()),
+    )
+    .unwrap()
+    else {
+        panic!("expected ModifiedRequest");
+    };
+    record.summary.request_bytes = unpacked_req.body.len() as u64;
+    record.request = unpacked_req;
     assert_eq!(record.request.body, payload);
     assert_eq!(record.summary.request_bytes, payload.len() as u64);
     assert_eq!(record.request.method, original.request.method);
     assert_eq!(record.request.url, original.request.url);
     assert_eq!(record.response, original.response);
     let decoded = record.clone();
-    assert!(!transform(&mut record, true, false, &cancel, (deadline, payload.len())).unwrap());
+    assert_eq!(
+        transform(&record, true, false, &cancel, (deadline, payload.len())).unwrap(),
+        mio_proxy::FlowTransformOutput::Unchanged
+    );
     assert_eq!(record, decoded);
     for response_stage in [false, true] {
         assert!(matches!(
             transform(
-                &mut record,
+                &record,
                 response_stage,
                 false,
                 &cancel,
@@ -121,7 +128,7 @@ fn proxy_message_transform_rejects_missing_actual_response_without_mutation() {
         let transform = build_flow_transform(rules, messages).unwrap().unwrap();
         for response_head_only in [false, true] {
             assert!(matches!(
-                transform(&mut record, true, response_head_only, &cancel, limits),
+                transform(&record, true, response_head_only, &cancel, limits),
                 Err(mio_proxy::ProxyError::InvalidMessage(_))
             ));
             assert_eq!(record, original);
@@ -173,14 +180,22 @@ fn proxy_message_transform_uses_the_actual_body_budget_on_both_legs() {
             .unwrap();
             let mut record = original.clone();
             assert!(matches!(
-                transform(&mut record, response_stage, false, &cancel, (deadline, 10)),
+                transform(&record, response_stage, false, &cancel, (deadline, 10)),
                 Err(mio_proxy::ProxyError::InvalidMessage(_))
             ));
             assert_eq!(record, original);
             record = original.clone();
-            assert!(
-                transform(&mut record, response_stage, false, &cancel, (deadline, 11)).unwrap()
-            );
+            match transform(&record, response_stage, false, &cancel, (deadline, 11)).unwrap() {
+                mio_proxy::FlowTransformOutput::ModifiedRequest(req) if !response_stage => {
+                    record.summary.request_bytes = req.body.len() as u64;
+                    record.request = req;
+                }
+                mio_proxy::FlowTransformOutput::ModifiedResponse(resp) if response_stage => {
+                    record.summary.response_bytes = resp.body.len() as u64;
+                    record.response = Some(resp);
+                }
+                other => panic!("unexpected flow transform output: {other:?}"),
+            }
             let (body, headers, summary_bytes) = if response_stage {
                 assert_eq!(record.request, original.request);
                 let response = record.response.as_ref().unwrap();

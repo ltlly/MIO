@@ -51,6 +51,67 @@ fn is_websocket_request(request: &HttpRequest) -> bool {
         .any(|header| header.name.eq_ignore_ascii_case("sec-websocket-key"))
 }
 
+fn empty_flow_record_placeholder() -> FlowRecord {
+    FlowRecord {
+        summary: FlowSummary {
+            id: Uuid::nil(),
+            revision: 0,
+            source: TrafficSource::Proxy,
+            method: String::new(),
+            url: String::new(),
+            status: None,
+            state: FlowState::Pending,
+            request_bytes: 0,
+            response_bytes: 0,
+            started_unix_ms: 0,
+            elapsed_ms: 0,
+        },
+        request: HttpRequest {
+            method: String::new(),
+            url: String::new(),
+            version: HttpVersion::Http11,
+            headers: Vec::new(),
+            body: Vec::new(),
+            trailers: Vec::new(),
+        },
+        response: None,
+    }
+}
+
+/// Temporarily moves a `FlowRecord` into an `Arc` without cloning its bodies,
+/// restoring the original `FlowRecord` back into the slot on normal completion
+/// or drop (e.g. HTTP/2 reset or cancellation) via `Arc::unwrap_or_clone`.
+struct RecordArcGuard<'a> {
+    slot: &'a mut FlowRecord,
+    arc: Option<Arc<FlowRecord>>,
+}
+
+impl<'a> RecordArcGuard<'a> {
+    fn new(slot: &'a mut FlowRecord) -> Self {
+        let owned = std::mem::replace(slot, empty_flow_record_placeholder());
+        Self {
+            slot,
+            arc: Some(Arc::new(owned)),
+        }
+    }
+
+    fn arc(&self) -> Arc<FlowRecord> {
+        Arc::clone(self.arc.as_ref().expect("guard holds arc"))
+    }
+
+    fn restore(self) {
+        drop(self);
+    }
+}
+
+impl Drop for RecordArcGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(arc) = self.arc.take() {
+            *self.slot = Arc::unwrap_or_clone(arc);
+        }
+    }
+}
+
 impl State {
     fn validate_intercepted_request(
         &self,
@@ -131,64 +192,76 @@ impl State {
         let deadline = Instant::now()
             .checked_add(self.config.limits.request_timeout)
             .ok_or(ProxyError::Timeout)?;
-        let mut working = record.clone();
+        let guard = RecordArcGuard::new(record);
+        let shared_record = guard.arc();
         let transform_fn = Arc::clone(transform);
         let cancel = self.cancel.clone();
         let max_body_bytes = self.config.limits.max_body_bytes;
-        let (working, transformed_result) = tokio::task::spawn_blocking(move || {
-            let res = transform_fn(
-                &mut working,
+        let transformed_result = tokio::task::spawn_blocking(move || {
+            transform_fn(
+                &shared_record,
                 response_stage,
                 response_head_only,
                 &cancel,
                 (deadline, max_body_bytes),
-            );
-            (working, res)
+            )
         })
         .await
         .map_err(|_| ProxyError::Cancelled)?;
+        guard.restore();
         if self.cancel.is_cancelled() {
             return Err(ProxyError::Cancelled);
         }
         if Instant::now() >= deadline {
             return Err(ProxyError::Timeout);
         }
-        let transform_applied = transformed_result?;
-        let accepted = if !transform_applied {
-            true
-        } else if !response_stage {
-            self.validate_intercepted_request(&working.request, is_ws)
-                .is_ok()
-        } else if let Some(response) = &working.response {
-            self.validate_intercepted_response(response, response_head_only)
-                .is_ok()
-        } else {
-            false
-        };
-        if !accepted {
-            return Ok(());
-        }
-        if !response_stage && record.request != working.request {
-            *transformed = true;
-            *request_modified = true;
-            *original_request = Some(record.request.clone());
-            *record = working;
-            record.summary.method = record.request.method.clone();
-            record.summary.url = record.request.url.clone();
-            record.summary.request_bytes = record.request.body.len() as u64;
-        } else if response_stage && record.response != working.response {
-            let backup = std::mem::replace(record, working);
-            *transformed = true;
-            if !response_head_only {
-                self.emit_backup_revision(backup, record, capture_metrics)
-                    .await?;
-            }
-            if let Some(response) = &record.response {
-                record.summary.status = Some(response.status);
-                if !response_head_only {
-                    record.summary.response_bytes = response.body.len() as u64;
+        match transformed_result? {
+            FlowTransformOutput::Unchanged => {}
+            FlowTransformOutput::ModifiedRequest(new_request) if !response_stage => {
+                if self
+                    .validate_intercepted_request(&new_request, is_ws)
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                if record.request != new_request {
+                    *transformed = true;
+                    *request_modified = true;
+                    let old_request = std::mem::replace(&mut record.request, new_request);
+                    *original_request = Some(old_request);
+                    record.summary.method.clone_from(&record.request.method);
+                    record.summary.url.clone_from(&record.request.url);
+                    record.summary.request_bytes = record.request.body.len() as u64;
                 }
             }
+            FlowTransformOutput::ModifiedResponse(new_response) if response_stage => {
+                if self
+                    .validate_intercepted_response(&new_response, response_head_only)
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                if record.response.as_ref() != Some(&new_response) {
+                    let old_response = record.response.replace(new_response);
+                    *transformed = true;
+                    if !response_head_only {
+                        let backup = FlowRecord {
+                            summary: record.summary.clone(),
+                            request: record.request.clone(),
+                            response: old_response,
+                        };
+                        self.emit_backup_revision(backup, record, capture_metrics)
+                            .await?;
+                    }
+                    if let Some(response) = &record.response {
+                        record.summary.status = Some(response.status);
+                        if !response_head_only {
+                            record.summary.response_bytes = response.body.len() as u64;
+                        }
+                    }
+                }
+            }
+            FlowTransformOutput::ModifiedRequest(_) | FlowTransformOutput::ModifiedResponse(_) => {}
         }
         Ok(())
     }
@@ -213,20 +286,24 @@ impl State {
         let tokio_deadline = tokio::time::Instant::from_std(deadline);
         let hook_cancel = self.cancel.child_token();
         let _hook_cancel_guard = hook_cancel.clone().drop_guard();
-        let decision = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => return Err(ProxyError::Cancelled),
-            res = tokio::time::timeout_at(
-                tokio_deadline,
-                hook(
-                    record.clone(),
-                    response_stage,
-                    response_head_only,
-                    hook_cancel,
-                    deadline,
-                ),
-            ) => res.map_err(|_| ProxyError::Timeout)??,
+        let guard = RecordArcGuard::new(record);
+        let decision = {
+            let hook_fut = hook(
+                guard.arc(),
+                response_stage,
+                response_head_only,
+                hook_cancel,
+                deadline,
+            );
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(ProxyError::Cancelled),
+                res = tokio::time::timeout_at(tokio_deadline, hook_fut) => {
+                    res.map_err(|_| ProxyError::Timeout)??
+                }
+            }
         };
+        guard.restore();
         let force_intercept_decision =
             matches!(decision, FlowHookDecision::ForceIntercept { .. });
         match decision {
@@ -241,13 +318,13 @@ impl State {
                 if record.request != request {
                     *transformed = true;
                     *request_modified = true;
-                    if original_request.is_none() {
-                        *original_request = Some(record.request.clone());
-                    }
-                    record.summary.method = request.method.clone();
-                    record.summary.url = request.url.clone();
+                    record.summary.method.clone_from(&request.method);
+                    record.summary.url.clone_from(&request.url);
                     record.summary.request_bytes = request.body.len() as u64;
-                    record.request = request;
+                    let old_request = std::mem::replace(&mut record.request, request);
+                    if original_request.is_none() {
+                        *original_request = Some(old_request);
+                    }
                 }
                 *force_intercept = force_intercept_decision;
             }
@@ -259,14 +336,22 @@ impl State {
                 self.validate_intercepted_response(&response, response_head_only)?;
                 if record.response.as_ref() != Some(&response) {
                     if !response_head_only && !*transformed && record.response.is_some() {
-                        let backup = record.clone();
+                        let old_response = record.response.replace(response);
+                        let backup = FlowRecord {
+                            summary: record.summary.clone(),
+                            request: record.request.clone(),
+                            response: old_response,
+                        };
                         self.emit_backup_revision(backup, record, capture_metrics)
                             .await?;
+                    } else {
+                        record.response = Some(response);
                     }
                     *transformed = true;
-                    record.summary.status = Some(response.status);
-                    record.summary.response_bytes = response.body.len() as u64;
-                    record.response = Some(response);
+                    if let Some(resp) = &record.response {
+                        record.summary.status = Some(resp.status);
+                        record.summary.response_bytes = resp.body.len() as u64;
+                    }
                 }
                 *force_intercept = force_intercept_decision;
             }

@@ -386,11 +386,12 @@ mod tests {
         proxy.set_transform(Some(std::sync::Arc::new(
             move |record, response, _, _, _| {
                 if response {
-                    return Ok(false);
+                    return Ok(mio_proxy::FlowTransformOutput::Unchanged);
                 }
-                record.request.url = forwarded_url.clone();
-                record.request.version = HttpVersion::Http11;
-                Ok(true)
+                let mut req = record.request.clone();
+                req.url = forwarded_url.clone();
+                req.version = HttpVersion::Http11;
+                Ok(mio_proxy::FlowTransformOutput::ModifiedRequest(req))
             },
         )));
         let proxy_addr = proxy.address();

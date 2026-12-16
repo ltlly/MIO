@@ -33,7 +33,8 @@ pub use group_send::{RepeaterGroupSendMode, RepeaterGroupSendTicket, SinglePacke
 pub use route::{ProxyCredentials, ProxyEndpoint, UpstreamRoute, matches_bypass_host};
 pub use server::{
     AnnotationChecker, AsyncFlowHook, AsyncWebSocketHook, BoxHookFuture, ClientTlsFailureCallback,
-    DropOutOfScopeFn, FlowHookDecision, FlowTransform, InterceptDecision, InterceptEvalContext,
+    DropOutOfScopeFn, FlowHookDecision, FlowTransform, FlowTransformOutput, InterceptDecision,
+    InterceptEvalContext,
     InterceptFilter, InterceptFilterOutcome, ProxyConfig, ProxyEvent, ProxyHandle, ProxyHooks,
     ProxyHttpConfig, ProxyLimits, ProxyNetworkConfig, ProxySharedResources, ProxyTlsConfig,
     SslPassThroughMatcher, UpstreamRouteResolver, WebSocketHookDecision, WebSocketInjectorRegistry,

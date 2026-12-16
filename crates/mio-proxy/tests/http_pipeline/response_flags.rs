@@ -66,17 +66,18 @@ async fn response_predicate_receives_only_its_own_actual_hold_and_modification()
                         assert!(deadline > std::time::Instant::now());
                         assert_eq!(max, 128);
                         if response_stage {
-                            return Ok(false);
+                            return Ok(mio_proxy::FlowTransformOutput::Unchanged);
                         }
-                        record.request.body.push(0xa1);
+                        let mut req = record.request.clone();
+                        req.body.push(0xa1);
                         if !valid {
-                            record.request.method = "invalid method".into();
-                            record.request.headers.push(Header {
+                            req.method = "invalid method".into();
+                            req.headers.push(Header {
                                 name: "x-transform-rollback".into(),
                                 value: b"must-not-reach-origin".to_vec(),
                             });
                         }
-                        Ok(true)
+                        Ok(mio_proxy::FlowTransformOutput::ModifiedRequest(req))
                     },
                 )),
                 None => None,

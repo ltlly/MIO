@@ -197,12 +197,24 @@ fn proxy_message_unpack_settings_transform_real_bodies_before_matching_and_never
         build_flow_transform(Vec::new(), crate::ProxyMessageSettings::default())
             .unwrap()
             .unwrap();
-    assert!(!default_transform(&mut record, false, false, &cancel, limits).unwrap());
+    assert_eq!(
+        default_transform(&record, false, false, &cancel, limits).unwrap(),
+        mio_proxy::FlowTransformOutput::Unchanged
+    );
     assert_eq!(record, original);
-    let mut streamed = original.clone();
-    assert!(!default_transform(&mut streamed, true, true, &cancel, limits).unwrap());
+    let streamed = original.clone();
+    assert_eq!(
+        default_transform(&streamed, true, true, &cancel, limits).unwrap(),
+        mio_proxy::FlowTransformOutput::Unchanged
+    );
     assert_eq!(streamed, original);
-    assert!(default_transform(&mut record, true, false, &cancel, limits).unwrap());
+    let mio_proxy::FlowTransformOutput::ModifiedResponse(unpacked_resp) =
+        default_transform(&record, true, false, &cancel, limits).unwrap()
+    else {
+        panic!("expected ModifiedResponse from unpack");
+    };
+    record.summary.response_bytes = unpacked_resp.body.len() as u64;
+    record.response = Some(unpacked_resp);
     assert_eq!(record.request, original.request);
     assert_eq!(record.response.as_ref().unwrap().body, payload);
     assert_eq!(record.summary.response_bytes, payload.len() as u64);
@@ -230,7 +242,13 @@ fn proxy_message_unpack_settings_transform_real_bodies_before_matching_and_never
     )
     .unwrap()
     .unwrap();
-    assert!(request_transform(&mut record, false, false, &cancel, limits).unwrap());
+    let mio_proxy::FlowTransformOutput::ModifiedRequest(unpacked_req) =
+        request_transform(&record, false, false, &cancel, limits).unwrap()
+    else {
+        panic!("expected ModifiedRequest from unpack");
+    };
+    record.summary.request_bytes = unpacked_req.body.len() as u64;
+    record.request = unpacked_req;
     assert_eq!(record.request.body, payload);
     assert_eq!(record.summary.request_bytes, payload.len() as u64);
     assert_eq!(record.request.url, original.request.url);
@@ -251,12 +269,12 @@ fn proxy_message_unpack_settings_transform_real_bodies_before_matching_and_never
     let mut bad = original.clone();
     bad.response.as_mut().unwrap().body = b"notgzip".to_vec();
     let unchanged_bad = bad.clone();
-    assert!(default_transform(&mut bad, true, false, &cancel, limits).is_err());
+    assert!(default_transform(&bad, true, false, &cancel, limits).is_err());
     assert_eq!(bad, unchanged_bad);
-    let mut cancelled = original.clone();
+    let cancelled = original.clone();
     cancel.cancel();
     assert!(matches!(
-        default_transform(&mut cancelled, true, false, &cancel, limits),
+        default_transform(&cancelled, true, false, &cancel, limits),
         Err(mio_proxy::ProxyError::Cancelled)
     ));
     assert_eq!(cancelled, original);

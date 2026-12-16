@@ -32,6 +32,7 @@ pub use eval::{
 pub(super) use eval::version_from_script;
 pub(crate) use eval::{
     execute_http_match_replace_script_detailed, execute_http_match_replace_script_with_context,
+    execute_http_request_match_replace_script_detailed, execute_http_response_match_replace_script,
 };
 pub use highlight::script_keyword_ranges;
 pub(crate) use plugin_transform::ScriptTransformContext;

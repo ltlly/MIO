@@ -81,13 +81,14 @@ async fn conditional_filter_matches_before_accept_and_hot_update_does_not_releas
                 assert!(deadline > std::time::Instant::now());
                 assert_eq!(max, 128);
                 if response_stage {
-                    return Ok(false);
+                    return Ok(mio_proxy::FlowTransformOutput::Unchanged);
                 }
-                record.request.headers.push(Header {
+                let mut req = record.request.clone();
+                req.headers.push(Header {
                     name: "x-filter-transform".into(),
                     value: b"preserved".to_vec(),
                 });
-                Ok(true)
+                Ok(mio_proxy::FlowTransformOutput::ModifiedRequest(req))
             },
         );
         let retired_transform = Arc::downgrade(&initial_transform);

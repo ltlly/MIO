@@ -298,65 +298,84 @@ impl State {
             })
             .collect();
 
-        let scope = self
-            .store
-            .metadata()
-            .workspace_arc()
-            .map(|ws| ws.scope.clone())
-            .unwrap_or_default();
+        let scope = std::sync::Arc::new(
+            self.store
+                .metadata()
+                .workspace_arc()
+                .map(|ws| ws.scope.clone())
+                .unwrap_or_default(),
+        );
         let plugin_events = self.events.clone();
         let has_session_hooks = self.sessions.runtime.has_proxy_hooks();
         let sessions = self.sessions.runtime.clone();
         let provenance = self.storage.provenance.clone();
         let transform_dedup = self.plugins.transform_dedup.clone();
-        let flow_scope = scope.clone();
+        let http_handles = std::sync::Arc::<[_]>::from(http_handles);
+        let ws_handles = std::sync::Arc::<[_]>::from(ws_handles);
+        let flow_scope = std::sync::Arc::clone(&scope);
         let flow_events = plugin_events.clone();
         let flow_hook =
             (!http_handles.is_empty() || has_session_hooks).then(|| -> mio_proxy::AsyncFlowHook {
                 Arc::new(
-                    move |mut record, response_stage, response_head_only, cancel, deadline| {
-                        let handles = http_handles.clone();
+                    move |record: Arc<FlowRecord>,
+                          response_stage,
+                          response_head_only,
+                          cancel,
+                          deadline| {
+                        let handles = std::sync::Arc::clone(&http_handles);
                         let sessions = sessions.clone();
                         let provenance = provenance.clone();
                         let transform_dedup = transform_dedup.clone();
-                        let scope = flow_scope.clone();
+                        let scope = std::sync::Arc::clone(&flow_scope);
                         let events = flow_events.clone();
                         Box::pin(async move {
+                            let mut current_req: Option<HttpRequest> = None;
+                            let mut current_resp: Option<HttpResponse> = None;
                             let mut modified = false;
                             let mut force_intercept = false;
-                            let initial_req = record.request.clone();
-                            let initial_resp = record.response.clone();
                             if record.summary.source == TrafficSource::Proxy {
                                 if !response_stage {
-                                    let send_cfg = sessions.proxy_send_config();
-                                    match sessions
-                                        .apply_before_send_with_steps(
-                                            SessionTool::Proxy,
-                                            &mut record.request,
-                                            &send_cfg,
-                                            &cancel,
-                                            deadline,
-                                        )
-                                        .await
-                                    {
-                                        Ok((changed, steps)) => {
-                                            for (rule_name, snap) in steps {
-                                                provenance.record_request(
-                                                    record.summary.id,
-                                                    &initial_req,
-                                                    ProvenanceActor::SessionRule { rule_name },
-                                                    &snap,
-                                                );
+                                    if cancel.is_cancelled() {
+                                        return Err(mio_proxy::ProxyError::Cancelled);
+                                    }
+                                    if sessions.has_applicable_before_send(
+                                        SessionTool::Proxy,
+                                        &record.request,
+                                    ) {
+                                        let send_cfg = sessions.proxy_send_config();
+                                        let mut working_req = record.request.clone();
+                                        match sessions
+                                            .apply_before_send_with_steps(
+                                                SessionTool::Proxy,
+                                                &mut working_req,
+                                                &send_cfg,
+                                                &cancel,
+                                                deadline,
+                                            )
+                                            .await
+                                        {
+                                            Ok((changed, steps)) => {
+                                                for (rule_name, snap) in steps {
+                                                    provenance.record_request(
+                                                        record.summary.id,
+                                                        &record.request,
+                                                        ProvenanceActor::SessionRule { rule_name },
+                                                        &snap,
+                                                    );
+                                                }
+                                                if changed {
+                                                    current_req = Some(working_req);
+                                                    modified = true;
+                                                }
                                             }
-                                            modified |= changed;
-                                        }
-                                        Err(crate::sessions::SessionExecError::Cancelled) => {
-                                            return Err(mio_proxy::ProxyError::Cancelled);
-                                        }
-                                        Err(crate::sessions::SessionExecError::Failed(msg)) => {
-                                            return Err(mio_proxy::ProxyError::InvalidMessage(
-                                                format!("会话规则拒绝转发：{msg}"),
-                                            ));
+                                            Err(crate::sessions::SessionExecError::Cancelled) => {
+                                                return Err(mio_proxy::ProxyError::Cancelled);
+                                            }
+                                            Err(crate::sessions::SessionExecError::Failed(msg)) => {
+                                                return Err(mio_proxy::ProxyError::InvalidMessage(
+                                                    format!("会话规则拒绝转发：{msg}"),
+                                                ));
+                                            }
                                         }
                                     }
                                 } else if let Some(resp) = &record.response {
@@ -384,34 +403,47 @@ impl State {
                                     (protocol::SourceDto::Plugin as i32, id.clone())
                                 }
                             };
-                            let depth = match plugin_hook_depth(&record.request) {
+                            let depth = match plugin_hook_depth(
+                                current_req.as_ref().unwrap_or(&record.request),
+                            ) {
                                 0 => u8::from(source == protocol::SourceDto::Plugin as i32),
                                 d => d,
                             };
-                            if depth <= 1 {
+                            if depth <= 1 && !handles.is_empty() {
+                                enum HookStepOutcome {
+                                    Pass,
+                                    Drop,
+                                    InterceptOnly,
+                                    Request { req: HttpRequest, intercept: bool },
+                                    Response { resp: HttpResponse, intercept: bool },
+                                }
                                 let initial_request_fp = (!response_stage).then(|| {
                                     crate::http::mio_script::plugin_transform::request_fingerprint(
-                                        &record.request,
+                                        current_req.as_ref().unwrap_or(&record.request),
                                     )
                                 });
-                                for (hook_plugin_id, identity, handle, filter, counters) in handles {
+                                for (hook_plugin_id, identity, handle, filter, counters) in
+                                    handles.iter()
+                                {
                                     if let Some(fp) = initial_request_fp
                                         && transform_dedup.take_modified_if_matches(
                                             record.summary.id,
-                                            &hook_plugin_id,
+                                            hook_plugin_id,
                                             fp,
                                         )
                                     {
                                         counters.inc_filtered_skipped();
                                         continue;
                                     }
-                                    let resp_ct =
-                                        record.response.as_ref().and_then(response_content_type);
+                                    let cur_req = current_req.as_ref().unwrap_or(&record.request);
+                                    let cur_resp =
+                                        current_resp.as_ref().or(record.response.as_ref());
+                                    let resp_ct = cur_resp.and_then(response_content_type);
                                     if !filter.should_invoke_http(
-                                        &record.request.url,
+                                        &cur_req.url,
                                         response_stage,
                                         resp_ct,
-                                        Some(&scope),
+                                        Some(scope.as_ref()),
                                     ) {
                                         counters.inc_filtered_skipped();
                                         continue;
@@ -422,8 +454,8 @@ impl State {
                                         plugin_id.clone(),
                                         response_stage,
                                         response_head_only,
-                                        &record.request,
-                                        record.response.as_ref(),
+                                        cur_req,
+                                        cur_resp,
                                         handle.protocol_minor(),
                                         handle.supports_large_body(),
                                     ) else {
@@ -459,7 +491,7 @@ impl State {
                                                 counters.inc_fail_open_pass();
                                                 emit_fail_open_diagnostic(
                                                     Some(&events),
-                                                    identity,
+                                                    *identity,
                                                     if response_stage {
                                                         "Proxy HTTP 响应 Hook"
                                                     } else {
@@ -472,144 +504,176 @@ impl State {
                                             return Err(mio_proxy::ProxyError::InvalidMessage(msg));
                                         }
                                     };
-                                    let before_req = record.request.clone();
-                                    let before_resp = record.response.clone();
-                                    let apply_res: std::result::Result<(), String> = (|| {
+                                    let apply_res: std::result::Result<HookStepOutcome, String> = (|| {
                                         match protocol::HookAction::try_from(res.action) {
-                                            Ok(protocol::HookAction::Pass) => {}
+                                            Ok(protocol::HookAction::Pass) => {
+                                                Ok(HookStepOutcome::Pass)
+                                            }
                                             Ok(protocol::HookAction::Drop) => {
-                                                return Err("__DROP__".to_owned());
+                                                Ok(HookStepOutcome::Drop)
                                             }
                                             Ok(protocol::HookAction::Intercept) => {
-                                                if !response_stage
-                                                    && let Some(req) = res.request
-                                                {
-                                                    record.request = large_body::resolve_request_dto(
+                                                if !response_stage && let Some(req) = res.request {
+                                                    let resolved = large_body::resolve_request_dto(
                                                         req,
-                                                        &before_req.body,
+                                                        &cur_req.body,
                                                         &spill,
                                                     )?;
-                                                    modified = true;
+                                                    Ok(HookStepOutcome::Request {
+                                                        req: resolved,
+                                                        intercept: true,
+                                                    })
                                                 } else if response_stage
                                                     && let Some(resp) = res.response
                                                 {
-                                                    let orig_resp_body = before_resp
-                                                        .as_ref()
+                                                    let orig_resp_body = cur_resp
                                                         .map_or(&[][..], |r| r.body.as_slice());
-                                                    record.response = Some(
+                                                    let resolved =
                                                         large_body::resolve_response_dto(
                                                             resp,
                                                             orig_resp_body,
                                                             &spill,
-                                                        )?,
-                                                    );
-                                                    modified = true;
+                                                        )?;
+                                                    Ok(HookStepOutcome::Response {
+                                                        resp: resolved,
+                                                        intercept: true,
+                                                    })
+                                                } else {
+                                                    Ok(HookStepOutcome::InterceptOnly)
                                                 }
-                                                force_intercept = true;
                                             }
                                             Ok(protocol::HookAction::Modify) => {
                                                 if !response_stage {
                                                     let req = res.request.ok_or_else(|| {
                                                         "插件声明修改请求但未返回请求".to_owned()
                                                     })?;
-                                                    record.request = large_body::resolve_request_dto(
+                                                    let resolved = large_body::resolve_request_dto(
                                                         req,
-                                                        &before_req.body,
+                                                        &cur_req.body,
                                                         &spill,
                                                     )?;
-                                                    modified = true;
+                                                    Ok(HookStepOutcome::Request {
+                                                        req: resolved,
+                                                        intercept: false,
+                                                    })
                                                 } else {
                                                     let resp = res.response.ok_or_else(|| {
                                                         "插件声明修改响应但未返回响应".to_owned()
                                                     })?;
-                                                    let orig_resp_body = before_resp
-                                                        .as_ref()
+                                                    let orig_resp_body = cur_resp
                                                         .map_or(&[][..], |r| r.body.as_slice());
-                                                    record.response = Some(
+                                                    let resolved =
                                                         large_body::resolve_response_dto(
                                                             resp,
                                                             orig_resp_body,
                                                             &spill,
-                                                        )?,
-                                                    );
-                                                    modified = true;
+                                                        )?;
+                                                    Ok(HookStepOutcome::Response {
+                                                        resp: resolved,
+                                                        intercept: false,
+                                                    })
                                                 }
                                             }
-                                            Err(_) => {
-                                                return Err("插件返回未知 Hook 动作".to_owned());
-                                            }
+                                            Err(_) => Err("插件返回未知 Hook 动作".to_owned()),
                                         }
-                                        Ok(())
                                     })();
                                     drop(spill);
-                                    if let Err(err) = apply_res {
-                                        if err == "__DROP__" {
+                                    let outcome = match apply_res {
+                                        Ok(outcome) => outcome,
+                                        Err(err) => {
+                                            counters.inc_error_or_timeout();
+                                            if filter.failure_policy
+                                                == PluginHookFailurePolicy::FailOpen
+                                            {
+                                                counters.inc_fail_open_pass();
+                                                emit_fail_open_diagnostic(
+                                                    Some(&events),
+                                                    *identity,
+                                                    if response_stage {
+                                                        "Proxy HTTP 响应 Hook"
+                                                    } else {
+                                                        "Proxy HTTP 请求 Hook"
+                                                    },
+                                                    &err,
+                                                );
+                                                continue;
+                                            }
+                                            return Err(mio_proxy::ProxyError::InvalidMessage(err));
+                                        }
+                                    };
+                                    match outcome {
+                                        HookStepOutcome::Pass => {}
+                                        HookStepOutcome::Drop => {
                                             return Ok(mio_proxy::FlowHookDecision::Drop);
                                         }
-                                        counters.inc_error_or_timeout();
-                                        if filter.failure_policy
-                                            == PluginHookFailurePolicy::FailOpen
-                                        {
-                                            counters.inc_fail_open_pass();
-                                            emit_fail_open_diagnostic(
-                                                Some(&events),
-                                                identity,
-                                                if response_stage {
-                                                    "Proxy HTTP 响应 Hook"
-                                                } else {
-                                                    "Proxy HTTP 请求 Hook"
-                                                },
-                                                &err,
-                                            );
-                                            continue;
+                                        HookStepOutcome::InterceptOnly => {
+                                            force_intercept = true;
                                         }
-                                        return Err(mio_proxy::ProxyError::InvalidMessage(err));
-                                    }
-                                    let actor = ProvenanceActor::PluginHook {
-                                        plugin_id: hook_plugin_id,
-                                        hook: "http_hook".into(),
-                                    };
-                                    if !response_stage && record.request != before_req {
-                                        let updated_req = record.request.clone();
-                                        pre_send::sync_flow_request(&mut record, updated_req);
-                                        provenance.record_request(
-                                            record.summary.id,
-                                            &initial_req,
-                                            actor,
-                                            &record.request,
-                                        );
-                                        if plugin_hook_depth(&record.request) > 1 {
-                                            break;
+                                        HookStepOutcome::Request { req, intercept } => {
+                                            if intercept {
+                                                force_intercept = true;
+                                            }
+                                            let changed = req != *cur_req;
+                                            modified = true;
+                                            if changed {
+                                                let actor = ProvenanceActor::PluginHook {
+                                                    plugin_id: hook_plugin_id.clone(),
+                                                    hook: "http_hook".into(),
+                                                };
+                                                provenance.record_request(
+                                                    record.summary.id,
+                                                    &record.request,
+                                                    actor,
+                                                    &req,
+                                                );
+                                            }
+                                            let stop = changed && plugin_hook_depth(&req) > 1;
+                                            current_req = Some(req);
+                                            if stop {
+                                                break;
+                                            }
                                         }
-                                    } else if response_stage
-                                        && record.response != before_resp
-                                        && let (Some(orig), Some(cur)) =
-                                            (&initial_resp, &record.response)
-                                    {
-                                        provenance.record_response(
-                                            record.summary.id,
-                                            orig,
-                                            actor,
-                                            cur,
-                                        );
+                                        HookStepOutcome::Response { resp, intercept } => {
+                                            if intercept {
+                                                force_intercept = true;
+                                            }
+                                            let changed = cur_resp != Some(&resp);
+                                            modified = true;
+                                            if changed
+                                                && let Some(orig) = record.response.as_ref()
+                                            {
+                                                let actor = ProvenanceActor::PluginHook {
+                                                    plugin_id: hook_plugin_id.clone(),
+                                                    hook: "http_hook".into(),
+                                                };
+                                                provenance.record_response(
+                                                    record.summary.id,
+                                                    orig,
+                                                    actor,
+                                                    &resp,
+                                                );
+                                            }
+                                            current_resp = Some(resp);
+                                        }
                                     }
                                 }
                             }
                             Ok(if force_intercept {
                                 mio_proxy::FlowHookDecision::ForceIntercept {
                                     request: (!response_stage && modified)
-                                        .then_some(record.request),
+                                        .then(|| current_req.expect("modified request present")),
                                     response: (response_stage && modified)
-                                        .then_some(record.response)
-                                        .flatten(),
+                                        .then(|| current_resp.expect("modified response present")),
                                 }
                             } else if !modified {
                                 mio_proxy::FlowHookDecision::Pass
                             } else if !response_stage {
-                                mio_proxy::FlowHookDecision::ModifyRequest(record.request)
+                                mio_proxy::FlowHookDecision::ModifyRequest(
+                                    current_req.expect("modified request present"),
+                                )
                             } else {
                                 mio_proxy::FlowHookDecision::ModifyResponse(
-                                    record.response.expect("response present"),
+                                    current_resp.expect("modified response present"),
                                 )
                             })
                         })
@@ -623,14 +687,14 @@ impl State {
             (!ws_handles.is_empty()).then(|| -> mio_proxy::AsyncWebSocketHook {
                 Arc::new(
                     move |flow_id, msg_id, url, direction, kind, mut payload, cancel, deadline| {
-                        let handles = ws_handles.clone();
-                        let scope = ws_scope.clone();
+                        let handles = std::sync::Arc::clone(&ws_handles);
+                        let scope = std::sync::Arc::clone(&ws_scope);
                         let events = ws_events.clone();
                         Box::pin(async move {
                             let mut modified = false;
                             let mut force_intercept = false;
-                            for (identity, handle, filter, counters) in handles {
-                                if !filter.should_invoke_ws(&url, Some(&scope)) {
+                            for (identity, handle, filter, counters) in handles.iter() {
+                                if !filter.should_invoke_ws(&url, Some(scope.as_ref())) {
                                     counters.inc_filtered_skipped();
                                     continue;
                                 }
@@ -676,7 +740,7 @@ impl State {
                                             counters.inc_fail_open_pass();
                                             emit_fail_open_diagnostic(
                                                 Some(&events),
-                                                identity,
+                                                *identity,
                                                 "Proxy WebSocket Hook",
                                                 &msg,
                                             );
@@ -731,7 +795,7 @@ impl State {
                                         counters.inc_fail_open_pass();
                                         emit_fail_open_diagnostic(
                                             Some(&events),
-                                            identity,
+                                            *identity,
                                             "Proxy WebSocket Hook",
                                             &err,
                                         );

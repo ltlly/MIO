@@ -202,7 +202,7 @@ enum Output {
         project: ProjectKey,
         flow_id: FlowId,
         url: String,
-        response: Box<HttpResponse>,
+        response: std::sync::Arc<HttpResponse>,
         findings: Vec<protocol::PluginFindingDto>,
     },
     Retired {

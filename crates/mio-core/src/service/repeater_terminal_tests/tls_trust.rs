@@ -55,11 +55,12 @@ async fn run_tls_trust_test() {
             assert!(deadline > std::time::Instant::now());
             assert_eq!(max, 16 * 1024 * 1024);
             if response {
-                return Ok(false);
+                return Ok(mio_proxy::FlowTransformOutput::Unchanged);
             }
-            record.request.url = forwarded_target.clone();
-            record.request.version = HttpVersion::Http11;
-            Ok(true)
+            let mut req = record.request.clone();
+            req.url = forwarded_target.clone();
+            req.version = HttpVersion::Http11;
+            Ok(mio_proxy::FlowTransformOutput::ModifiedRequest(req))
         })));
         let origin = tokio::spawn(async move {
             for _ in 0..6 {

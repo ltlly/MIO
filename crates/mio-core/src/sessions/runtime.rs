@@ -238,6 +238,29 @@ impl SessionRuntime {
                 .any(|r| r.enabled && r.tools.matches(SessionTool::Proxy))
     }
 
+    pub fn has_applicable_before_send(&self, tool: SessionTool, request: &HttpRequest) -> bool {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tool == SessionTool::Proxy
+            && !guard.pending_browser_navigations.is_empty()
+            && let Some(req_origin) = origin_key(&request.url)
+            && guard.pending_browser_navigations.iter().any(|item| match item {
+                PendingBrowserNavigationSession::OriginalHeaders { origin, .. }
+                | PendingBrowserNavigationSession::CurrentCookieJar { origin } => {
+                    *origin == req_origin
+                }
+            })
+        {
+            return true;
+        }
+        guard
+            .rules
+            .iter()
+            .any(|r| rule_matches_request(r, tool, request, &guard.scope))
+    }
+
     pub fn stage_browser_navigation_session(
         &self,
         target_url: &str,
@@ -411,6 +434,9 @@ impl SessionRuntime {
     ) -> std::result::Result<(bool, Vec<(String, HttpRequest)>), SessionExecError> {
         if cancel.is_cancelled() {
             return Err(SessionExecError::Cancelled);
+        }
+        if !self.has_applicable_before_send(tool, request) {
+            return Ok((false, Vec::new()));
         }
         let before = request.clone();
         let mut rule_steps = Vec::new();
@@ -645,6 +671,16 @@ impl SessionRuntime {
         deadline: Instant,
         started: Instant,
     ) -> Option<(bool, Vec<(String, HttpRequest)>)> {
+        if cancel.is_cancelled() {
+            record.summary.state = FlowState::Cancelled;
+            record.summary.revision += 1;
+            record.summary.elapsed_ms =
+                started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            return None;
+        }
+        if !self.has_applicable_before_send(tool, &record.request) {
+            return Some((false, Vec::new()));
+        }
         let mut next_request = record.request.clone();
         match self
             .apply_before_send_with_steps(tool, &mut next_request, send_config, cancel, deadline)

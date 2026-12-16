@@ -308,7 +308,13 @@ fn proxy_intercept_param_rules_propagate_malformed_limits_and_collaborate_with_r
     )
     .unwrap()
     .unwrap();
-    assert!(unpack(&mut compressed, false, false, &cancel, limits).unwrap());
+    let mio_proxy::FlowTransformOutput::ModifiedRequest(unpacked_req) =
+        unpack(&compressed, false, false, &cancel, limits).unwrap()
+    else {
+        panic!("expected ModifiedRequest from unpack");
+    };
+    compressed.summary.request_bytes = unpacked_req.body.len() as u64;
+    compressed.request = unpacked_req;
     assert!(
         matcher(
             &compressed,

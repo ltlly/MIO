@@ -108,8 +108,9 @@ async fn interception_cpu_deadline_rejects_late_results_and_overflow_without_adm
                         assert_eq!(max_body, 128);
                         assert!(!callback_cancel.is_cancelled());
                         counted_transform.fetch_add(1, Ordering::SeqCst);
-                        record.request.body = b"expired mutation".to_vec();
-                        let checksum = std::hint::black_box(&record.request.body)
+                        let mut mutated = record.request.clone();
+                        mutated.body = b"expired mutation".to_vec();
+                        let checksum = std::hint::black_box(&mutated.body)
                             .iter()
                             .fold(0_u8, |total, byte| total.wrapping_add(*byte));
                         assert_ne!(std::hint::black_box(checksum), 0);
@@ -117,7 +118,7 @@ async fn interception_cpu_deadline_rejects_late_results_and_overflow_without_adm
                         if transform_error {
                             Err(ProxyError::InvalidMessage("late transform error".into()))
                         } else {
-                            Ok(true)
+                            Ok(FlowTransformOutput::ModifiedRequest(mutated))
                         }
                     },
                 )
@@ -235,10 +236,10 @@ async fn response_transform_and_filter_share_the_snapshot_before_capture_backpre
         let (entered, mut observed_transform) = mpsc::channel(1);
         let transformer: FlowTransform = Arc::new(move |record, response_stage, _, _, _| {
             assert!(response_stage);
-            record.response.as_mut().unwrap().body = vec![0, 0xfe, b'X'];
-            record.summary.response_bytes = 3;
+            let mut resp = record.response.as_ref().unwrap().clone();
+            resp.body = vec![0, 0xfe, b'X'];
             entered.try_send(()).unwrap();
-            Ok(true)
+            Ok(FlowTransformOutput::ModifiedResponse(resp))
         });
         let mut config = ProxyConfig::new(MitmAuthority::generate().unwrap());
         config.limits.max_body_bytes = 128;

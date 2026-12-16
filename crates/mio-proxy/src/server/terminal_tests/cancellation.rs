@@ -84,7 +84,7 @@ async fn interception_cancellation_prevents_callbacks_admission_and_preserves_te
                     assert!(deadline > Instant::now());
                     assert_eq!(max, 128);
                     counted_transform.fetch_add(1, Ordering::SeqCst);
-                    Ok(false)
+                    Ok(FlowTransformOutput::Unchanged)
                 });
                 let mut config = ProxyConfig::new(ca.clone());
                 config.limits.max_connections = 1;

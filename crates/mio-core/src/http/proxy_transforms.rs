@@ -241,45 +241,76 @@ pub fn build_websocket_transform_with_scope(
     )))
 }
 
-pub(crate) fn apply_response_modification(
-    record: &mut FlowRecord,
+pub(crate) fn apply_response_modification_cow(
+    response: &HttpResponse,
     settings: ProxyResponseModificationSettings,
     max_body: usize,
     cancel: &CancellationToken,
     deadline: Instant,
-) -> Result<bool> {
+) -> Result<Option<HttpResponse>> {
     if settings.is_default() {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(response) = &mut record.response else {
-        return Ok(false);
-    };
     let check = || check_intercept_control(cancel, deadline);
-    let mut changed = false;
+    let mut updated_headers: Option<Vec<Header>> = None;
     if settings.remove_secure_flag_from_cookies {
-        changed |= strip_secure_cookie_flag(&mut response.headers, &check)?;
+        let (regex, rule) = secure_cookie_rule();
+        if let Some(next) = replace_header_values_cow(
+            updated_headers.as_deref().unwrap_or(&response.headers),
+            "set-cookie",
+            rule,
+            regex,
+            &check,
+        )? {
+            updated_headers = Some(next);
+        }
     }
     if settings.convert_https_links_to_http {
-        changed |= convert_location_https_to_http(&mut response.headers, &check)?;
+        let (regex, rule) = https_scheme_rule();
+        if let Some(next) = replace_header_values_cow(
+            updated_headers.as_deref().unwrap_or(&response.headers),
+            "location",
+            rule,
+            regex,
+            &check,
+        )? {
+            updated_headers = Some(next);
+        }
     }
-    if response.body.is_empty() || response.body.len() > max_body.min(MAX_BODY) {
-        return Ok(changed);
-    }
-    if !is_html_response(&response.headers) {
-        return Ok(changed);
-    }
-    let Ok(html) = std::str::from_utf8(&response.body) else {
-        return Ok(changed);
-    };
-    let Some(modified) =
+    let cur_headers = updated_headers.as_deref().unwrap_or(&response.headers);
+    let modified_body = if !response.body.is_empty()
+        && response.body.len() <= max_body.min(MAX_BODY)
+        && is_html_response(cur_headers)
+        && let Ok(html) = std::str::from_utf8(&response.body)
+    {
         rewrite_html_form_controls(html, settings, max_body.min(MAX_BODY), &check)?
-    else {
-        return Ok(changed);
+    } else {
+        None
     };
-    response.body = modified.into_bytes();
-    record.summary.response_bytes = response.body.len() as u64;
-    match_replace::update_single_content_length(&mut response.headers, response.body.len());
-    Ok(true)
+    if let Some(modified_html) = modified_body {
+        let mut headers = updated_headers.unwrap_or_else(|| response.headers.clone());
+        let body = modified_html.into_bytes();
+        match_replace::update_single_content_length(&mut headers, body.len());
+        return Ok(Some(HttpResponse {
+            status: response.status,
+            version: response.version,
+            reason_phrase: response.reason_phrase.clone(),
+            headers,
+            body,
+            trailers: response.trailers.clone(),
+        }));
+    }
+    if let Some(headers) = updated_headers {
+        return Ok(Some(HttpResponse {
+            status: response.status,
+            version: response.version,
+            reason_phrase: response.reason_phrase.clone(),
+            headers,
+            body: response.body.clone(),
+            trailers: response.trailers.clone(),
+        }));
+    }
+    Ok(None)
 }
 
 fn static_regex_rule(pattern: &str, replace_with: &str) -> (Regex, MatchAndReplaceRule) {
@@ -319,52 +350,38 @@ fn embed_tag_rule() -> &'static (Regex, MatchAndReplaceRule) {
     RULE.get_or_init(|| static_regex_rule(r"(?is)<embed\b[^>]*>(?:.*?</embed\s*>)?", ""))
 }
 
-fn strip_secure_cookie_flag(
-    headers: &mut [Header],
+fn replace_header_values_cow(
+    headers: &[Header],
+    header_name: &str,
+    rule: &MatchAndReplaceRule,
+    regex: &Regex,
     check: &impl Fn() -> Result<()>,
-) -> Result<bool> {
-    let (regex, rule) = secure_cookie_rule();
-    let mut changed = false;
-    for header in headers.iter_mut() {
+) -> Result<Option<Vec<Header>>> {
+    let mut out: Option<Vec<Header>> = None;
+    for (idx, header) in headers.iter().enumerate() {
         check()?;
-        if !header.name.eq_ignore_ascii_case("set-cookie") {
-            continue;
-        }
-        let Ok(value) = std::str::from_utf8(&header.value) else {
-            continue;
-        };
-        if let Some(replaced) =
-            match_replace::replace_text_with_rule(value, rule, Some(regex), MAX_HEAD, check)?
+        let mut replaced_val = None;
+        if header.name.eq_ignore_ascii_case(header_name)
+            && let Ok(value) = std::str::from_utf8(&header.value)
         {
-            header.value = replaced.into_bytes();
-            changed = true;
+            replaced_val =
+                match_replace::replace_text_with_rule(value, rule, Some(regex), MAX_HEAD, check)?;
+        }
+        if let Some(replaced) = replaced_val {
+            let buf = out.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(headers.len());
+                v.extend_from_slice(&headers[..idx]);
+                v
+            });
+            buf.push(Header {
+                name: header.name.clone(),
+                value: replaced.into_bytes(),
+            });
+        } else if let Some(buf) = &mut out {
+            buf.push(header.clone());
         }
     }
-    Ok(changed)
-}
-
-fn convert_location_https_to_http(
-    headers: &mut [Header],
-    check: &impl Fn() -> Result<()>,
-) -> Result<bool> {
-    let (regex, rule) = https_scheme_rule();
-    let mut changed = false;
-    for header in headers.iter_mut() {
-        check()?;
-        if !header.name.eq_ignore_ascii_case("location") {
-            continue;
-        }
-        let Ok(value) = std::str::from_utf8(&header.value) else {
-            continue;
-        };
-        if let Some(replaced) =
-            match_replace::replace_text_with_rule(value, rule, Some(regex), MAX_HEAD, check)?
-        {
-            header.value = replaced.into_bytes();
-            changed = true;
-        }
-    }
-    Ok(changed)
+    Ok(out)
 }
 
 fn is_html_response(headers: &[Header]) -> bool {

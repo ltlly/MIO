@@ -62,14 +62,21 @@ struct TerminalRecord {
 
 type TerminalRecords = Arc<Mutex<Vec<TerminalRecord>>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowTransformOutput {
+    Unchanged,
+    ModifiedRequest(HttpRequest),
+    ModifiedResponse(HttpResponse),
+}
+
 pub type FlowTransform = Arc<
     dyn Fn(
-            &mut FlowRecord,
+            &FlowRecord,
             bool,
             bool,
             &CancellationToken,
             (Instant, usize),
-        ) -> Result<bool, ProxyError>
+        ) -> Result<FlowTransformOutput, ProxyError>
         + Send
         + Sync,
 >;
@@ -150,7 +157,7 @@ pub enum FlowHookDecision {
 
 pub type AsyncFlowHook = Arc<
     dyn Fn(
-            FlowRecord,
+            Arc<FlowRecord>,
             bool, // response_stage
             bool, // response_head_only
             CancellationToken,

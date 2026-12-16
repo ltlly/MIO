@@ -954,3 +954,154 @@ async fn connect_rejects_path_userinfo_and_zero_port() {
 
     proxy.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn flow_transform_and_async_hook_pass_through_and_invalid_rollback_do_not_clone_bodies() {
+    let project = ProjectKey {
+        id: Uuid::new_v4(),
+        generation: 1,
+    };
+    let (events, _receiver) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let shutdown = Shutdown::new(cancel.clone().cancelled_owned());
+    let tasks = TaskTracker::new();
+
+    let mut config = ProxyConfig::new(MitmAuthority::generate().unwrap());
+    config.limits.max_body_bytes = 64;
+    config.limits.request_timeout = Duration::from_secs(2);
+    config.limits.intercept_timeout = Duration::from_secs(2);
+    config.hooks.flow_transform = Some(Arc::new(|_, _, _, _, _| {
+        Ok(FlowTransformOutput::Unchanged)
+    }));
+    config.hooks.async_flow_hook = Some(Arc::new(|record, _, _, _, _| {
+        assert_eq!(Arc::strong_count(&record), 2);
+        Box::pin(async move { Ok(FlowHookDecision::Pass) })
+    }));
+    let (static_config, dynamic_init, _) = config.into_parts();
+    let (dynamic_tx, dynamic) = watch::channel(dynamic_init);
+    let state = Arc::new(State {
+        project,
+        listener_port: 49154,
+        config: static_config,
+        events,
+        cancel: cancel.clone(),
+        dynamic,
+        tasks: tasks.clone(),
+        requests: Arc::new(Semaphore::new(1)),
+        exec: Executor::graceful(shutdown.guard()),
+        terminal_records: TerminalRecords::default(),
+        injectors: WebSocketInjectorRegistry::new(),
+    });
+
+    let mut record = new_record(HttpRequest {
+        method: "POST".into(),
+        url: "http://127.0.0.1/zero-clone".into(),
+        version: HttpVersion::Http11,
+        headers: Vec::new(),
+        body: vec![b'A'; 32],
+        trailers: Vec::new(),
+    });
+    record.response = Some(HttpResponse {
+        status: 200,
+        version: HttpVersion::Http11,
+        reason_phrase: None,
+        headers: Vec::new(),
+        body: vec![b'B'; 48],
+        trailers: Vec::new(),
+    });
+    let original = record.clone();
+    let req_body_ptr = record.request.body.as_ptr();
+    let resp_body_ptr = record.response.as_ref().unwrap().body.as_ptr();
+
+    // 1. Pass-through on both request and response stages must preserve exact Vec buffers (zero clones).
+    for response_stage in [false, true] {
+        let outcome = state
+            .intercept(
+                &mut record,
+                response_stage,
+                None,
+                &CapturedFlowMetrics::default(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, (false, false));
+        assert_eq!(record, original);
+        assert_eq!(record.request.body.as_ptr(), req_body_ptr);
+        assert_eq!(record.response.as_ref().unwrap().body.as_ptr(), resp_body_ptr);
+    }
+
+    // 2. Invalid FlowTransform output rolls back cleanly without mutating or cloning the original record.
+    dynamic_tx.send_modify(|dyn_state| {
+        dyn_state.flow_transform = Some(Arc::new(|rec, response_stage, _, _, _| {
+            if !response_stage {
+                let mut oversized = rec.request.clone();
+                oversized.body = vec![b'X'; 128];
+                Ok(FlowTransformOutput::ModifiedRequest(oversized))
+            } else {
+                let mut oversized = rec.response.as_ref().unwrap().clone();
+                oversized.body = vec![b'Y'; 128];
+                Ok(FlowTransformOutput::ModifiedResponse(oversized))
+            }
+        }));
+    });
+    for response_stage in [false, true] {
+        let outcome = state
+            .intercept(
+                &mut record,
+                response_stage,
+                None,
+                &CapturedFlowMetrics::default(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, (false, false));
+        assert_eq!(record, original);
+        assert_eq!(record.request.body.as_ptr(), req_body_ptr);
+        assert_eq!(record.response.as_ref().unwrap().body.as_ptr(), resp_body_ptr);
+    }
+
+    // 3. Invalid AsyncFlowHook output returns error and leaves original record and buffers untouched.
+    dynamic_tx.send_modify(|dyn_state| {
+        dyn_state.flow_transform = None;
+        dyn_state.async_flow_hook = Some(Arc::new(|rec, response_stage, _, _, _| {
+            Box::pin(async move {
+                if !response_stage {
+                    let mut bad_req = rec.request.clone();
+                    bad_req.body = vec![b'Z'; 128];
+                    Ok(FlowHookDecision::ModifyRequest(bad_req))
+                } else {
+                    let mut bad_resp = rec.response.as_ref().unwrap().clone();
+                    bad_resp.body = vec![b'W'; 128];
+                    Ok(FlowHookDecision::ModifyResponse(bad_resp))
+                }
+            })
+        }));
+    });
+    for response_stage in [false, true] {
+        let err = state
+            .intercept(
+                &mut record,
+                response_stage,
+                None,
+                &CapturedFlowMetrics::default(),
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProxyError::BodyLimit { limit: 64 }));
+        assert_eq!(record, original);
+        assert_eq!(record.request.body.as_ptr(), req_body_ptr);
+        assert_eq!(record.response.as_ref().unwrap().body.as_ptr(), resp_body_ptr);
+    }
+
+    cancel.cancel();
+    tasks.close();
+    tasks.wait().await;
+    drop(state);
+    shutdown.shutdown().await;
+}

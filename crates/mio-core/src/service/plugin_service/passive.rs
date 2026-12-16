@@ -63,6 +63,9 @@ pub(in crate::service) fn convert_plugin_findings_for_phase(
     phase: AuditPhase,
     issue_id: &str,
 ) -> Vec<AuditFinding> {
+    if dtos.is_empty() {
+        return Vec::new();
+    }
     let host = Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(String::from))
@@ -162,12 +165,27 @@ impl State {
         {
             return;
         }
+        let available_slots = MAX_OPERATIONS.saturating_sub(self.plugins.operations.len());
         let resp_ct = super::hooks::response_content_type(response);
+        let mut eligible = Vec::new();
+        for (identity, handle, filter, counters) in handles {
+            if handle.protocol_minor() < protocol::V16_COMPAT_MINOR {
+                continue;
+            }
+            if !filter.should_invoke_http(&record.request.url, true, resp_ct, scope.as_ref()) {
+                counters.inc_filtered_skipped();
+                continue;
+            }
+            eligible.push((identity, handle, counters));
+        }
+        if eligible.is_empty() || available_slots == 0 {
+            return;
+        }
         let inline_fits = super::hooks::http_request_fits_inline_fast(&record.request)
             && super::hooks::http_response_fits_inline_fast(response);
         let flow_id = record.summary.id;
         let url = record.request.url.clone();
-        let wire_call = if inline_fits {
+        let mut wire_call = if inline_fits {
             let call = protocol::PassiveCheckCall {
                 flow_id: flow_id.as_bytes().to_vec(),
                 url: url.clone(),
@@ -184,17 +202,20 @@ impl State {
         } else {
             None
         };
+        if wire_call.is_some() && eligible.len() > available_slots {
+            eligible.truncate(available_slots);
+        }
+        let mut shared_response: Option<std::sync::Arc<HttpResponse>> = None;
         let project = self.project;
-        for (identity, handle, filter, counters) in handles {
-            if handle.protocol_minor() < protocol::V16_COMPAT_MINOR {
-                continue;
-            }
-            if !filter.should_invoke_http(&record.request.url, true, resp_ct, scope.as_ref()) {
-                counters.inc_filtered_skipped();
-                continue;
-            }
-            let (call, spill) = if let Some(call) = wire_call.as_ref() {
-                (call.clone(), super::hooks::large_body::HookSpillScope::default())
+        let total_eligible = eligible.len();
+        for (idx, (identity, handle, counters)) in eligible.into_iter().enumerate() {
+            let (call, spill) = if wire_call.is_some() {
+                let call = if idx + 1 == total_eligible {
+                    wire_call.take().expect("wire_call present")
+                } else {
+                    wire_call.as_ref().expect("wire_call present").clone()
+                };
+                (call, super::hooks::large_body::HookSpillScope::default())
             } else if let Some(prepared) = super::hooks::large_body::prepare_passive_check_call(
                 flow_id,
                 &url,
@@ -212,7 +233,9 @@ impl State {
                 break;
             }
             let (instance_id, url) = (identity.instance_id, url.clone());
-            let resp_copy = Box::new(response.clone());
+            let resp_copy = std::sync::Arc::clone(
+                shared_response.get_or_insert_with(|| std::sync::Arc::new(response.clone())),
+            );
             let op_id = Uuid::new_v4();
             let cancel = CancellationToken::new();
             let task_cancel = cancel.clone();
@@ -251,7 +274,7 @@ impl State {
         project: ProjectKey,
         flow_id: FlowId,
         url: String,
-        response: HttpResponse,
+        response: std::sync::Arc<HttpResponse>,
         findings: Vec<protocol::PluginFindingDto>,
     ) {
         if project != self.project

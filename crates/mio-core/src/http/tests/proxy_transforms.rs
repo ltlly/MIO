@@ -56,8 +56,13 @@ fn html_form_response_modification_unhides_enables_highlights_and_skips_non_html
     .unwrap()
     .unwrap();
 
-    assert!(transform(&mut record, true, false, &cancel, limits).unwrap());
+    let mio_proxy::FlowTransformOutput::ModifiedResponse(updated_resp) =
+        transform(&record, true, false, &cancel, limits).unwrap()
+    else {
+        panic!("expected ModifiedResponse");
+    };
     assert_eq!(original_snapshot.response.as_ref().unwrap().body, raw_html);
+    record.response = Some(updated_resp);
 
     let updated = record.response.as_ref().unwrap();
     let modified_html = std::str::from_utf8(&updated.body).unwrap();
@@ -95,7 +100,10 @@ fn html_form_response_modification_unhides_enables_highlights_and_skips_non_html
     }];
     json_resp.body = br#"{"html":"<input type=\"hidden\" disabled>"}"#.to_vec();
     let json_before = json_record.clone();
-    assert!(!transform(&mut json_record, true, false, &cancel, limits).unwrap());
+    assert_eq!(
+        transform(&json_record, true, false, &cancel, limits).unwrap(),
+        mio_proxy::FlowTransformOutput::Unchanged
+    );
     assert_eq!(json_record, json_before);
 
     let full_html = br#"<html><body>
@@ -148,7 +156,12 @@ fn html_form_response_modification_unhides_enables_highlights_and_skips_non_html
     )
     .unwrap()
     .unwrap();
-    assert!(full_transform(&mut full_record, true, false, &cancel, limits).unwrap());
+    let mio_proxy::FlowTransformOutput::ModifiedResponse(full_updated) =
+        full_transform(&full_record, true, false, &cancel, limits).unwrap()
+    else {
+        panic!("expected ModifiedResponse");
+    };
+    full_record.response = Some(full_updated);
     let out_resp = full_record.response.as_ref().unwrap();
     let out_html = std::str::from_utf8(&out_resp.body).unwrap();
     assert!(!out_html.contains("<script"));

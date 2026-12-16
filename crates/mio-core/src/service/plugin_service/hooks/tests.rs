@@ -405,7 +405,7 @@ async fn oversized_proxy_http_ws_and_pre_send_messages_bypass_plugin_hooks_witho
         response: None,
     };
     let decision = flow_hook(
-        small_record.clone(),
+        std::sync::Arc::new(small_record.clone()),
         false,
         false,
         CancellationToken::new(),
@@ -437,7 +437,7 @@ async fn oversized_proxy_http_ws_and_pre_send_messages_bypass_plugin_hooks_witho
         }),
     };
     let decision = flow_hook(
-        oversized_resp_record,
+        std::sync::Arc::new(oversized_resp_record),
         true,
         false,
         CancellationToken::new(),
@@ -468,7 +468,7 @@ async fn oversized_proxy_http_ws_and_pre_send_messages_bypass_plugin_hooks_witho
         }),
     };
     let decision = flow_hook(
-        combined_overflow_record,
+        std::sync::Arc::new(combined_overflow_record),
         true,
         false,
         CancellationToken::new(),
@@ -800,7 +800,13 @@ async fn pre_filter_short_circuits_irrelevant_traffic_and_records_metrics() {
                 trailers: Vec::new(),
             }),
         };
-        let decision = flow_hook(rec, resp_stage, false, CancellationToken::new(), dl)
+        let decision = flow_hook(
+            std::sync::Arc::new(rec),
+            resp_stage,
+            false,
+            CancellationToken::new(),
+            dl,
+        )
             .await
             .unwrap();
         assert!(matches!(decision, mio_proxy::FlowHookDecision::Pass));
@@ -847,7 +853,13 @@ async fn pre_filter_short_circuits_irrelevant_traffic_and_records_metrics() {
         response: None,
     };
     assert!(matches!(
-        flow_hook(big_rec, false, false, CancellationToken::new(), dl)
+        flow_hook(
+            std::sync::Arc::new(big_rec),
+            false,
+            false,
+            CancellationToken::new(),
+            dl,
+        )
             .await
             .unwrap(),
         mio_proxy::FlowHookDecision::Pass
@@ -875,7 +887,13 @@ async fn pre_filter_short_circuits_irrelevant_traffic_and_records_metrics() {
         response: None,
     };
     assert!(matches!(
-        flow_hook(ok_rec, false, false, CancellationToken::new(), dl)
+        flow_hook(
+            std::sync::Arc::new(ok_rec),
+            false,
+            false,
+            CancellationToken::new(),
+            dl,
+        )
             .await
             .unwrap(),
         mio_proxy::FlowHookDecision::ModifyRequest(_)
@@ -952,7 +970,13 @@ async fn fail_open_passes_errors_with_diagnostic_while_fail_closed_rejects() {
     let flow_hook = flow_hook.unwrap();
     let ws_hook = ws_hook.unwrap();
     assert!(
-        flow_hook(rec.clone(), false, false, CancellationToken::new(), dl)
+        flow_hook(
+            std::sync::Arc::new(rec.clone()),
+            false,
+            false,
+            CancellationToken::new(),
+            dl,
+        )
             .await
             .is_err()
     );
@@ -1008,7 +1032,13 @@ async fn fail_open_passes_errors_with_diagnostic_while_fail_closed_rejects() {
     let (flow_hook, ws_hook) = state.build_proxy_plugin_hooks();
     let flow_hook = flow_hook.unwrap();
     let ws_hook = ws_hook.unwrap();
-    let flow_dec = flow_hook(rec, false, false, CancellationToken::new(), dl)
+    let flow_dec = flow_hook(
+        std::sync::Arc::new(rec),
+        false,
+        false,
+        CancellationToken::new(),
+        dl,
+    )
         .await
         .unwrap();
     assert!(matches!(flow_dec, mio_proxy::FlowHookDecision::Pass));
@@ -1306,7 +1336,13 @@ async fn v17_large_body_spill_preserves_rewrites_and_rejects_escape() {
         request: big_req.clone(),
         response: None,
     };
-    let dec1 = flow_hook(rec1, false, false, CancellationToken::new(), dl)
+    let dec1 = flow_hook(
+        std::sync::Arc::new(rec1),
+        false,
+        false,
+        CancellationToken::new(),
+        dl,
+    )
         .await
         .unwrap();
     let mio_proxy::FlowHookDecision::ModifyRequest(mod_req) = dec1 else {
@@ -1353,7 +1389,13 @@ async fn v17_large_body_spill_preserves_rewrites_and_rejects_escape() {
         request: combined_req,
         response: Some(combined_resp.clone()),
     };
-    let dec2 = flow_hook(rec2, true, false, CancellationToken::new(), dl)
+    let dec2 = flow_hook(
+        std::sync::Arc::new(rec2),
+        true,
+        false,
+        CancellationToken::new(),
+        dl,
+    )
         .await
         .unwrap();
     let mio_proxy::FlowHookDecision::ModifyResponse(mod_resp) = dec2 else {
@@ -1386,7 +1428,13 @@ async fn v17_large_body_spill_preserves_rewrites_and_rejects_escape() {
         request: big_req.clone(),
         response: None,
     };
-    let dec3 = flow_hook(rec3, false, false, CancellationToken::new(), dl)
+    let dec3 = flow_hook(
+        std::sync::Arc::new(rec3),
+        false,
+        false,
+        CancellationToken::new(),
+        dl,
+    )
         .await
         .unwrap();
     let mio_proxy::FlowHookDecision::ModifyRequest(rewritten_req) = dec3 else {
@@ -1443,7 +1491,13 @@ async fn v17_large_body_spill_preserves_rewrites_and_rejects_escape() {
         response: None,
     };
     assert!(
-        flow_hook(rec5, false, false, CancellationToken::new(), dl)
+        flow_hook(
+            std::sync::Arc::new(rec5),
+            false,
+            false,
+            CancellationToken::new(),
+            dl,
+        )
             .await
             .is_err(),
         "forged spill path outside per-call dir must be rejected"
@@ -1496,4 +1550,187 @@ fn try_build_pair_reuses_read_only_request_spill_across_retry_iterations() {
     assert!(resp_dto.body_omitted);
     assert_eq!(req_dto.read_body_bytes().unwrap().as_ref(), req.body.as_slice());
     assert_eq!(resp_dto.read_body_bytes().unwrap().as_ref(), resp.body.as_slice());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flow_hook_records_provenance_for_session_rule_and_plugin_hook_without_eager_clones() {
+    let root = tempfile::tempdir().unwrap();
+    let (events, _rx) = mpsc::channel(128);
+    let mut state = State::new(events, CancellationToken::new()).unwrap();
+    let (package, _trust, worker, service_rx, worker_thread) = spawn_hook_worker(
+        root.path(),
+        state.project,
+        &["traffic.modify"],
+        vec![Permission::TrafficModify],
+        &["http_hook"],
+    )
+    .await;
+    let identity = worker.identity;
+    let panel = worker.initial_panel.clone();
+    let manifest_modified = package.manifest_modified;
+    let manifest_size = package.manifest_bytes.len() as u64;
+    let entry_modified = package.modified;
+    let entry_size = package.executable_size;
+    let info = LoadedPlugin {
+        identity,
+        directory: package.directory.clone(),
+        manifest: package.manifest.clone(),
+        grants: vec![Permission::TrafficModify],
+        tab_id: None,
+    };
+    state.plugins.instances.insert(
+        identity.instance_id,
+        Instance {
+            worker,
+            services: service_rx,
+            package,
+            manifest_modified,
+            manifest_size,
+            entry_modified,
+            entry_size,
+            auto_reload: false,
+            hook_filter: PluginHookFilter {
+                path_allowlist: vec!["/match".into()],
+                ..Default::default()
+            },
+            hook_counters: std::sync::Arc::new(PluginHookCounters::default()),
+            info,
+            panel,
+            resources: HashMap::new(),
+        },
+    );
+    state.plugins.order.push(identity.instance_id);
+
+    let mut ws = state.store.metadata().workspace().unwrap();
+    ws.sessions.cookie_jar.monitor_proxy = true;
+    ws.sessions.rules.push(SessionRule {
+        id: Uuid::new_v4(),
+        name: "Inject Session Header".into(),
+        enabled: true,
+        tools: SessionToolScope {
+            proxy: true,
+            ..Default::default()
+        },
+        condition: SessionRuleCondition {
+            url_scope: SessionUrlScope::CustomPrefixes(vec!["http://127.0.0.1/match".into()]),
+            ..Default::default()
+        },
+        actions: vec![SessionRuleAction::SetHeader {
+            name: "X-Session-Rule".into(),
+            value: "applied".into(),
+            only_if_present: false,
+        }],
+    });
+    state.sync_sessions_workspace(&ws);
+
+    let (flow_hook, _) = state.build_proxy_plugin_hooks();
+    let flow_hook = flow_hook.expect("flow_hook configured");
+    let dl = Instant::now() + Duration::from_secs(3);
+
+    // 1. Non-matching URL: session has_applicable_before_send is false and plugin filter skips -> Pass.
+    let mut skip_req = request();
+    skip_req.url = "http://127.0.0.1/unmatched".into();
+    let skip_id = Uuid::new_v4();
+    let skip_arc = std::sync::Arc::new(FlowRecord {
+        summary: FlowSummary {
+            id: skip_id,
+            revision: 1,
+            source: TrafficSource::Proxy,
+            method: skip_req.method.clone(),
+            url: skip_req.url.clone(),
+            status: None,
+            state: FlowState::Pending,
+            request_bytes: skip_req.body.len() as u64,
+            response_bytes: 0,
+            started_unix_ms: 0,
+            elapsed_ms: 0,
+        },
+        request: skip_req,
+        response: None,
+    });
+    let skip_decision = flow_hook(
+        std::sync::Arc::clone(&skip_arc),
+        false,
+        false,
+        CancellationToken::new(),
+        dl,
+    )
+    .await
+    .unwrap();
+    assert_eq!(skip_decision, mio_proxy::FlowHookDecision::Pass);
+    assert_eq!(std::sync::Arc::strong_count(&skip_arc), 1);
+    assert!(state.storage.provenance.get(skip_id).is_none());
+
+    // 2. Matching URL: both SessionRule and PluginHook modify in sequence and record provenance against original.
+    let mut match_req = request();
+    match_req.url = "http://127.0.0.1/match".into();
+    let original_req = match_req.clone();
+    let match_id = Uuid::new_v4();
+    let match_arc = std::sync::Arc::new(FlowRecord {
+        summary: FlowSummary {
+            id: match_id,
+            revision: 1,
+            source: TrafficSource::Proxy,
+            method: match_req.method.clone(),
+            url: match_req.url.clone(),
+            status: None,
+            state: FlowState::Pending,
+            request_bytes: match_req.body.len() as u64,
+            response_bytes: 0,
+            started_unix_ms: 0,
+            elapsed_ms: 0,
+        },
+        request: match_req,
+        response: None,
+    });
+    let decision = flow_hook(
+        std::sync::Arc::clone(&match_arc),
+        false,
+        false,
+        CancellationToken::new(),
+        dl,
+    )
+    .await
+    .unwrap();
+    let mio_proxy::FlowHookDecision::ModifyRequest(modified_req) = decision else {
+        panic!("expected ModifyRequest, got {decision:?}");
+    };
+    assert_eq!(std::sync::Arc::strong_count(&match_arc), 1);
+    assert!(
+        modified_req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("x-session-rule") && h.value == b"applied")
+    );
+    assert!(
+        modified_req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("x-mio-plugin-hook") && h.value == b"hooked")
+    );
+    let prov = state
+        .storage
+        .provenance
+        .get(match_id)
+        .expect("provenance must record session + plugin steps");
+    assert_eq!(prov.request_steps.len(), 3);
+    assert_eq!(prov.request_steps[0].actor, ProvenanceActor::Original);
+    assert_eq!(prov.request_steps[0].request, original_req);
+    assert_eq!(
+        prov.request_steps[1].actor,
+        ProvenanceActor::SessionRule {
+            rule_name: "Inject Session Header".into(),
+        }
+    );
+    assert_eq!(
+        prov.request_steps[2].actor,
+        ProvenanceActor::PluginHook {
+            plugin_id: "lab.hooks".into(),
+            hook: "http_hook".into(),
+        }
+    );
+    assert_eq!(prov.request_steps[2].request, modified_req);
+
+    state.stop_plugins().await.unwrap();
+    worker_thread.join().unwrap();
 }

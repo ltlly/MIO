@@ -506,34 +506,34 @@ pub(crate) fn execute_http_match_replace_script_with_context(
         .map(|(changed, _)| changed)
 }
 
-pub(crate) fn execute_http_match_replace_script_detailed(
+fn eval_http_match_replace_script_scope(
     script: &str,
-    record: &mut FlowRecord,
+    source: &TrafficSource,
+    request: &HttpRequest,
+    response: Option<&HttpResponse>,
     response_stage: bool,
     script_ctx: Option<ScriptTransformContext<'_>>,
-) -> Result<(bool, Vec<String>)> {
+) -> Result<(Scope<'static>, Option<String>, Option<String>, Option<ActiveTransformContext>)> {
     let compiled = compile_cached(script)?;
     let (req_map, original_req_raw) =
-        build_request_map(&record.request, None, compiled.requirements.needs_raw)?;
-    let (resp_map, original_resp_raw) = build_response_map(
-        record.response.as_ref(),
-        None,
-        compiled.requirements.needs_raw,
-    );
+        build_request_map(request, None, compiled.requirements.needs_raw)?;
+    let (resp_map, original_resp_raw) =
+        build_response_map(response, None, compiled.requirements.needs_raw);
 
     let mut scope = Scope::new();
     scope.push("request", req_map);
     scope.push("response", resp_map);
 
     let cancel_token = script_ctx.as_ref().and_then(|ctx| ctx.cancel.cloned());
+    let transformer = script_ctx.as_ref().and_then(|ctx| ctx.transformer.cloned());
     let transform_guard = ActiveTransformGuard::enter(ActiveTransformContext {
-        transformer: script_ctx.as_ref().and_then(|ctx| ctx.transformer.cloned()),
+        initial_request: (!response_stage && transformer.is_some()).then(|| request.clone()),
+        transformer,
         source: script_ctx
             .as_ref()
-            .map_or_else(|| record.summary.source.clone(), |ctx| ctx.source.clone()),
+            .map_or_else(|| source.clone(), |ctx| ctx.source.clone()),
         deadline: script_ctx.as_ref().and_then(|ctx| ctx.deadline),
         allow_plugin_transform: !response_stage,
-        initial_request: (!response_stage).then(|| record.request.clone()),
         initial_raw: original_req_raw.clone(),
         snapshots: VecDeque::new(),
     });
@@ -566,41 +566,106 @@ pub(crate) fn execute_http_match_replace_script_detailed(
         );
     }
 
-    let mut candidate = record.clone();
-    let mut applied_plugins = Vec::new();
-    if response_stage {
-        let response = candidate
-            .response
-            .as_mut()
-            .context("MioScript 响应阶段缺少响应")?;
-        let final_resp_map = scope
-            .get_value::<Map>("response")
-            .context("MioScript response 必须为 Map")?;
-        apply_response_map(response, &final_resp_map, original_resp_raw.as_deref())?;
-        candidate.summary.response_bytes = response.body.len() as u64;
-        candidate.summary.status = Some(response.status);
-    } else {
-        let final_req_map = scope
-            .get_value::<Map>("request")
-            .context("MioScript request 必须为 Map")?;
-        let (base_req, known_raw, plugins) = final_transform_ctx
-            .as_ref()
-            .map_or((None, original_req_raw.as_deref(), Vec::new()), |ctx| {
-                ctx.resolve_for_map(&final_req_map)
-            });
-        if let Some(base) = base_req {
-            candidate.request = base.clone();
-        }
-        apply_request_map(&mut candidate.request, &final_req_map, known_raw)?;
-        candidate.summary.request_bytes = candidate.request.body.len() as u64;
-        candidate.summary.method = candidate.request.method.clone();
-        candidate.summary.url = candidate.request.url.clone();
-        applied_plugins = plugins;
-    }
+    Ok((scope, original_req_raw, original_resp_raw, final_transform_ctx))
+}
 
-    let changed = candidate != *record;
-    *record = candidate;
-    Ok((changed, if changed { applied_plugins } else { Vec::new() }))
+pub(crate) fn execute_http_request_match_replace_script_detailed(
+    script: &str,
+    source: &TrafficSource,
+    request: &HttpRequest,
+    response: Option<&HttpResponse>,
+    script_ctx: Option<ScriptTransformContext<'_>>,
+) -> Result<(Option<HttpRequest>, Vec<String>)> {
+    let (scope, original_req_raw, _, final_transform_ctx) = eval_http_match_replace_script_scope(
+        script,
+        source,
+        request,
+        response,
+        false,
+        script_ctx,
+    )?;
+    let final_req_map = scope
+        .get_value::<Map>("request")
+        .context("MioScript request 必须为 Map")?;
+    let (base_req, known_raw, applied_plugins) = final_transform_ctx
+        .as_ref()
+        .map_or((None, original_req_raw.as_deref(), Vec::new()), |ctx| {
+            ctx.resolve_for_map(&final_req_map)
+        });
+    let mut candidate = base_req.unwrap_or(request).clone();
+    apply_request_map(&mut candidate, &final_req_map, known_raw)?;
+    if candidate != *request {
+        Ok((Some(candidate), applied_plugins))
+    } else {
+        Ok((None, Vec::new()))
+    }
+}
+
+pub(crate) fn execute_http_response_match_replace_script(
+    script: &str,
+    source: &TrafficSource,
+    request: &HttpRequest,
+    response: &HttpResponse,
+    script_ctx: Option<ScriptTransformContext<'_>>,
+) -> Result<Option<HttpResponse>> {
+    let (scope, _, original_resp_raw, _) = eval_http_match_replace_script_scope(
+        script,
+        source,
+        request,
+        Some(response),
+        true,
+        script_ctx,
+    )?;
+    let final_resp_map = scope
+        .get_value::<Map>("response")
+        .context("MioScript response 必须为 Map")?;
+    let mut candidate = response.clone();
+    apply_response_map(&mut candidate, &final_resp_map, original_resp_raw.as_deref())?;
+    Ok((candidate != *response).then_some(candidate))
+}
+
+pub(crate) fn execute_http_match_replace_script_detailed(
+    script: &str,
+    record: &mut FlowRecord,
+    response_stage: bool,
+    script_ctx: Option<ScriptTransformContext<'_>>,
+) -> Result<(bool, Vec<String>)> {
+    if response_stage {
+        let current_resp = record
+            .response
+            .as_ref()
+            .context("MioScript 响应阶段缺少响应")?;
+        if let Some(updated) = execute_http_response_match_replace_script(
+            script,
+            &record.summary.source,
+            &record.request,
+            current_resp,
+            script_ctx,
+        )? {
+            record.summary.response_bytes = updated.body.len() as u64;
+            record.summary.status = Some(updated.status);
+            record.response = Some(updated);
+            Ok((true, Vec::new()))
+        } else {
+            Ok((false, Vec::new()))
+        }
+    } else if let (Some(updated), applied_plugins) =
+        execute_http_request_match_replace_script_detailed(
+            script,
+            &record.summary.source,
+            &record.request,
+            record.response.as_ref(),
+            script_ctx,
+        )?
+    {
+        record.summary.request_bytes = updated.body.len() as u64;
+        record.summary.method.clone_from(&updated.method);
+        record.summary.url.clone_from(&updated.url);
+        record.request = updated;
+        Ok((true, applied_plugins))
+    } else {
+        Ok((false, Vec::new()))
+    }
 }
 
 fn parse_filter_url(method: &str, url: &str) -> Result<Url> {

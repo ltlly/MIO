@@ -444,7 +444,7 @@ impl State {
                         } => {
                             if !invalid {
                                 self.finish_passive_checked(
-                                    project, flow_id, url, *response, findings,
+                                    project, flow_id, url, response, findings,
                                 )
                                 .await;
                             }

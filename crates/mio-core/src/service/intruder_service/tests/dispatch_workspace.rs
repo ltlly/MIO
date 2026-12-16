@@ -232,10 +232,13 @@ async fn intruder_workspace_tls_trust_is_used_by_actual_send_and_strictly_reject
             assert!(!cancel.is_cancelled());
             assert!(deadline > std::time::Instant::now());
             assert_eq!(max, 16 * 1024 * 1024);
-            if response { return Ok(false); }
-            record.request.url = forwarded_target.clone();
-            record.request.version = HttpVersion::Http11;
-            Ok(true)
+            if response {
+                return Ok(mio_proxy::FlowTransformOutput::Unchanged);
+            }
+            let mut req = record.request.clone();
+            req.url = forwarded_target.clone();
+            req.version = HttpVersion::Http11;
+            Ok(mio_proxy::FlowTransformOutput::ModifiedRequest(req))
         })));
         let origin = tokio::spawn(async move {
             for _ in 0..3 {
