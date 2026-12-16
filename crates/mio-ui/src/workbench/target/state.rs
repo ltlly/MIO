@@ -33,12 +33,44 @@ pub(in crate::workbench) enum TargetRead {
     },
 }
 
+pub(in crate::workbench) struct TargetTreeRowsCacheKey {
+    pub(in crate::workbench) view_mode: SiteMapViewMode,
+    pub(in crate::workbench) hide_empty_folders: bool,
+    pub(in crate::workbench) nodes_ptr: usize,
+    pub(in crate::workbench) nodes_len: usize,
+    pub(in crate::workbench) nodes_sig: u64,
+    pub(in crate::workbench) expanded_len: usize,
+    pub(in crate::workbench) expanded_sig: u64,
+    pub(in crate::workbench) hidden_prefixes: Vec<String>,
+    pub(in crate::workbench) crawl_items_ptr: usize,
+    pub(in crate::workbench) crawl_items_len: usize,
+    pub(in crate::workbench) crawl_items_sig: u64,
+}
+
+pub(in crate::workbench) struct CachedTargetTreeRow {
+    pub(in crate::workbench) key: String,
+    pub(in crate::workbench) display_label: String,
+    pub(in crate::workbench) aria_text: String,
+    pub(in crate::workbench) depth: u8,
+    pub(in crate::workbench) kind: SiteMapNodeKind,
+    pub(in crate::workbench) is_https: bool,
+    pub(in crate::workbench) has_children: bool,
+    pub(in crate::workbench) expanded: bool,
+    pub(in crate::workbench) matched_row: Option<HistoryRow>,
+}
+
+pub(in crate::workbench) struct CachedTargetTreeRows {
+    pub(in crate::workbench) key: TargetTreeRowsCacheKey,
+    pub(in crate::workbench) rows: std::rc::Rc<Vec<CachedTargetTreeRow>>,
+}
+
 #[derive(Default)]
 pub(in crate::workbench) struct TargetTreeState {
     pub(in crate::workbench) nodes: Vec<SiteMapNode>,
     pub(in crate::workbench) expanded: HashSet<String>,
     pub(in crate::workbench) selected_key: Option<String>,
     pub(in crate::workbench) hidden_prefixes: Vec<String>,
+    pub(in crate::workbench) render_cache: std::cell::RefCell<Option<CachedTargetTreeRows>>,
 }
 
 impl TargetTreeState {
@@ -284,8 +316,7 @@ pub(in crate::workbench) struct TargetItemsCacheKey {
     pub(in crate::workbench) first_item: Option<(HistoryEntryId, Option<u16>, u64)>,
     pub(in crate::workbench) last_item: Option<(HistoryEntryId, Option<u16>, u64)>,
     pub(in crate::workbench) query_revision: u64,
-    pub(in crate::workbench) history_query_revision: u64,
-    pub(in crate::workbench) row_metadata_len: usize,
+    pub(in crate::workbench) target_metadata_sig: u64,
     pub(in crate::workbench) selected_id: Option<HistoryEntryId>,
     pub(in crate::workbench) selected_response_len: usize,
     pub(in crate::workbench) response_rev: crate::workbench::inspector::MessageEditorRevKey,
@@ -471,7 +502,7 @@ pub(super) struct TargetViewContext<'a> {
     pub(super) view_entity_id: gpui_kit::EntityId,
     pub(super) site_map_view_mode: SiteMapViewMode,
     pub(super) site_map_layout: SiteMapLayoutMode,
-    pub(super) tree_scroll: &'a ScrollHandle,
+    pub(super) tree_scroll: &'a UniformListScrollHandle,
     pub(super) items_v_scroll: &'a UniformListScrollHandle,
     pub(super) items_h_scroll: &'a ScrollHandle,
     pub(super) issues_list_scroll: &'a ScrollHandle,
@@ -482,7 +513,7 @@ pub(in crate::workbench) struct TargetView {
     workbench: WeakEntity<Workbench>,
     pub(super) site_map_view_mode: SiteMapViewMode,
     pub(super) site_map_layout: SiteMapLayoutMode,
-    tree_scroll: ScrollHandle,
+    tree_scroll: UniformListScrollHandle,
     items_v_scroll: UniformListScrollHandle,
     items_h_scroll: ScrollHandle,
     issues_list_scroll: ScrollHandle,
@@ -545,7 +576,7 @@ impl TargetView {
             workbench,
             site_map_view_mode: SiteMapViewMode::UrlView,
             site_map_layout: SiteMapLayoutMode::TreeLeftStackedRight,
-            tree_scroll: ScrollHandle::new(),
+            tree_scroll: UniformListScrollHandle::new(),
             items_v_scroll: UniformListScrollHandle::new(),
             items_h_scroll: ScrollHandle::new(),
             issues_list_scroll: ScrollHandle::new(),

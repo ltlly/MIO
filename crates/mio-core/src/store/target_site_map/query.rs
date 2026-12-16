@@ -1,22 +1,20 @@
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::archive::{ARCHIVE_SERVICE, active_ext_source, build_ext_history_row, table_exists};
 use super::tree::{EntryFilters, SiteMapTree, SnapshotBuilder, parse_site_map_url};
 use super::{
-    MAX_PENDING_ENTRIES, MAX_SITE_MAP_SUMMARY_BYTES, SiteMapEntryDetail, SiteMapItem, SiteMapQuery,
-    SiteMapSnapshot,
+    MAX_PENDING_ENTRIES, MAX_SITE_MAP_SUMMARY_BYTES, SiteMapItem, SiteMapQuery, SiteMapSnapshot,
 };
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct SiteMapCacheKey {
     data_version: i64,
     schema_version: i64,
-    total_changes: i64,
 }
 
 struct CachedSiteMapLiveFlow {
@@ -43,7 +41,8 @@ pub(in crate::store) struct CachedSiteMapBase {
     explicit_entries: Vec<(crate::HistoryEntryId, crate::Uuid, u64)>,
     explicit_referers: HashMap<crate::HistoryEntryId, String>,
     explicit_redirect_sources: HashMap<String, String>,
-    live_flows: Vec<CachedSiteMapLiveFlow>,
+    live_flows: BTreeMap<(Reverse<i64>, crate::FlowId), CachedSiteMapLiveFlow>,
+    live_flow_started: HashMap<crate::FlowId, i64>,
     ext_items: Vec<CachedSiteMapExtItem>,
 }
 
@@ -51,6 +50,33 @@ pub(in crate::store) struct CachedSiteMapBase {
 struct HeadHeadersOnly {
     #[serde(default)]
     headers: Vec<crate::Header>,
+}
+
+#[derive(serde::Deserialize)]
+struct SiteMapDetailRequestHeadersOnly {
+    url: String,
+    #[serde(default)]
+    headers: Vec<crate::Header>,
+}
+
+#[derive(serde::Deserialize)]
+struct SiteMapDetailResponseHeadersOnly {
+    status: u16,
+    #[serde(default)]
+    headers: Vec<crate::Header>,
+}
+
+#[derive(serde::Deserialize)]
+struct SiteMapDetailRecordHeadersOnly {
+    request: SiteMapDetailRequestHeadersOnly,
+    #[serde(default)]
+    response: Option<SiteMapDetailResponseHeadersOnly>,
+}
+
+#[derive(serde::Deserialize)]
+struct SiteMapDetailHeadersOnly {
+    row_id: crate::HistoryEntryId,
+    record: SiteMapDetailRecordHeadersOnly,
 }
 
 fn bytes_may_contain_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
@@ -72,6 +98,35 @@ fn bytes_may_contain_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
                 .all(|(a, b)| a.to_ascii_lowercase() == *b)
         {
             return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn bytes_may_contain_site_map_header_names(haystack: &[u8]) -> bool {
+    let len = haystack.len();
+    let mut i = 0;
+    while i < len {
+        match haystack[i] {
+            b'\\' => {
+                if i + 1 < len && matches!(haystack[i + 1], b'u' | b'U') {
+                    return true;
+                }
+            }
+            b'r' | b'R' => {
+                if (i + 7 <= len && haystack[i..i + 7].eq_ignore_ascii_case(b"referer"))
+                    || (i + 8 <= len && haystack[i..i + 8].eq_ignore_ascii_case(b"referrer"))
+                {
+                    return true;
+                }
+            }
+            b'l' | b'L' => {
+                if i + 8 <= len && haystack[i..i + 8].eq_ignore_ascii_case(b"location") {
+                    return true;
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -123,14 +178,18 @@ fn live_order(started_unix_ms: i64, flow_id: crate::FlowId) -> (Reverse<i64>, cr
     (Reverse(started_unix_ms), flow_id)
 }
 
-fn load_site_map_base(
+type ExplicitSiteMapData = (
+    HashMap<crate::HistoryEntryId, (crate::Uuid, u64, crate::HistoryRow)>,
+    Vec<(crate::HistoryEntryId, crate::Uuid, u64)>,
+    HashMap<crate::HistoryEntryId, String>,
+    HashMap<String, String>,
+);
+
+fn load_explicit_site_map_entries(
     transaction: &Transaction<'_>,
-    key: SiteMapCacheKey,
-    skip_pending_ids: Option<&HashSet<crate::FlowId>>,
-) -> Result<CachedSiteMapBase> {
-    let source_info = active_ext_source(transaction)?;
-    let has_notes_table = table_exists(transaction, "ext_http_notes")?;
-    let has_highlights_table = table_exists(transaction, "ext_http_highlights")?;
+    has_notes_table: bool,
+    has_highlights_table: bool,
+) -> Result<ExplicitSiteMapData> {
     let mut explicit_rows =
         HashMap::<crate::HistoryEntryId, (crate::Uuid, u64, crate::HistoryRow)>::new();
     let mut explicit_referers = HashMap::<crate::HistoryEntryId, String>::new();
@@ -186,10 +245,13 @@ fn load_site_map_base(
         )?;
         let mut d_rows = d_stmt.query([super::MAX_ENTRY_BYTES as i64])?;
         while let Some(d_raw) = d_rows.next()? {
-            let Some(d_bytes) = d_raw.get::<_, Option<Vec<u8>>>(0)? else {
+            let rusqlite::types::ValueRef::Blob(d_bytes) = d_raw.get_ref(0)? else {
                 continue;
             };
-            if let Ok(detail) = serde_json::from_slice::<SiteMapEntryDetail>(&d_bytes) {
+            if !bytes_may_contain_site_map_header_names(d_bytes) {
+                continue;
+            }
+            if let Ok(detail) = serde_json::from_slice::<SiteMapDetailHeadersOnly>(d_bytes) {
                 if let Some(ref_url) = SiteMapItem::extract_referer_from_headers(
                     &detail.record.request.url,
                     &detail.record.request.headers,
@@ -220,6 +282,258 @@ fn load_site_map_base(
         .map(|(&id, &(entry_id, revision, _))| (id, entry_id, revision))
         .collect();
     explicit_entries.sort_by_key(|(_, entry_id, _)| *entry_id);
+    Ok((
+        explicit_rows,
+        explicit_entries,
+        explicit_referers,
+        explicit_redirect_sources,
+    ))
+}
+
+fn apply_message_head_row(
+    entry: &mut RawSiteMapFlow,
+    side: i64,
+    head_is_blob: bool,
+    head_len: i64,
+    head_value: rusqlite::types::ValueRef<'_>,
+    max_head: i64,
+) {
+    if !head_is_blob || head_len > max_head {
+        return;
+    }
+    match side {
+        0 | 2 => {
+            entry.has_req_head = true;
+            if let rusqlite::types::ValueRef::Blob(bytes) = head_value {
+                if bytes_may_contain_ascii_icase(bytes, b"referer")
+                    || bytes_may_contain_ascii_icase(bytes, b"referrer")
+                {
+                    if let Ok(parsed) = serde_json::from_slice::<HeadHeadersOnly>(bytes) {
+                        entry.referer =
+                            SiteMapItem::extract_referer_from_headers(&entry.url, &parsed.headers);
+                    }
+                } else if side == 2
+                    && entry.referer.is_some()
+                    && serde_json::from_slice::<HeadHeadersOnly>(bytes).is_ok()
+                {
+                    entry.referer = None;
+                }
+            }
+        }
+        1 | 3 => {
+            if entry.col_status.is_none_or(|code| (300..=399).contains(&code))
+                && let rusqlite::types::ValueRef::Blob(bytes) = head_value
+            {
+                if bytes_may_contain_ascii_icase(bytes, b"location") {
+                    if let Ok(parsed) = serde_json::from_slice::<HeadHeadersOnly>(bytes) {
+                        entry.location_headers = Some(parsed.headers);
+                    }
+                } else if side == 3
+                    && entry.location_headers.is_some()
+                    && serde_json::from_slice::<HeadHeadersOnly>(bytes).is_ok()
+                {
+                    entry.location_headers = None;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_raw_flow_summary(item: &RawSiteMapFlow) -> Result<crate::FlowSummary> {
+    let bytes = item
+        .summary_bytes
+        .as_deref()
+        .context("HTTP 流量摘要损坏或超过 1 MiB；未省略可筛选流量")?;
+    let summary: crate::FlowSummary =
+        serde_json::from_slice(bytes).context("HTTP 流量摘要 JSON 损坏")?;
+    ensure!(
+        summary.id == item.flow_id
+            && summary.revision == item.revision
+            && summary.started_unix_ms == item.started_unix_ms
+            && summary.url == item.url
+            && summary.method == item.method
+            && !summary.url.is_empty()
+            && crate::http::token(summary.method.as_bytes()),
+        "HTTP 流量摘要与表列或归属不一致"
+    );
+    Ok(summary)
+}
+
+fn build_live_redirect_target(
+    summary: &crate::FlowSummary,
+    location_headers: Option<&[crate::Header]>,
+) -> Option<(Option<String>, String)> {
+    if summary.status.is_some_and(|code| (300..=399).contains(&code))
+        && let Some(headers) = location_headers
+        && let Some(loc) = SiteMapItem::extract_redirect_location_from_headers(
+            &summary.url,
+            summary.status,
+            headers,
+        )
+    {
+        let parsed_key = parse_site_map_url(&loc).map(|p| p.full_key);
+        Some((parsed_key, loc))
+    } else {
+        None
+    }
+}
+
+fn is_shadowed_by_explicit(
+    explicit_rows: &HashMap<crate::HistoryEntryId, (crate::Uuid, u64, crate::HistoryRow)>,
+    flow_id: crate::FlowId,
+    started_unix_ms: i64,
+) -> bool {
+    matches!(
+        explicit_rows.get(&crate::HistoryEntryId::Live(flow_id)),
+        Some((_, _, crate::HistoryRow::Live(explicit)))
+            if live_order(explicit.started_unix_ms, explicit.id)
+                <= live_order(started_unix_ms, flow_id)
+    )
+}
+
+fn apply_site_map_deltas(
+    transaction: &Transaction<'_>,
+    base: &mut CachedSiteMapBase,
+    mut dirty_flows: HashSet<crate::FlowId>,
+    explicit_dirty: bool,
+) -> Result<()> {
+    if explicit_dirty {
+        let (new_rows, new_entries, new_referers, new_redirect_sources) =
+            load_explicit_site_map_entries(
+                transaction,
+                base.has_notes_table,
+                base.has_highlights_table,
+            )?;
+        for (entry_id, (_, _, old_row)) in &base.explicit_rows {
+            if let crate::HistoryRow::Live(old_summary) = old_row {
+                let unshadowed = match new_rows.get(entry_id) {
+                    Some((_, _, crate::HistoryRow::Live(new_summary))) => {
+                        live_order(new_summary.started_unix_ms, new_summary.id)
+                            > live_order(old_summary.started_unix_ms, old_summary.id)
+                    }
+                    _ => true,
+                };
+                if unshadowed {
+                    dirty_flows.insert(old_summary.id);
+                }
+            }
+        }
+        for (_, (_, _, new_row)) in &new_rows {
+            if let crate::HistoryRow::Live(explicit) = new_row
+                && let Some(&live_started) = base.live_flow_started.get(&explicit.id)
+                && live_order(explicit.started_unix_ms, explicit.id)
+                    <= live_order(live_started, explicit.id)
+            {
+                base.live_flow_started.remove(&explicit.id);
+                base.live_flows
+                    .remove(&live_order(live_started, explicit.id));
+            }
+        }
+        base.explicit_rows = new_rows;
+        base.explicit_entries = new_entries;
+        base.explicit_referers = new_referers;
+        base.explicit_redirect_sources = new_redirect_sources;
+    }
+
+    if !dirty_flows.is_empty() {
+        let max_summary = MAX_SITE_MAP_SUMMARY_BYTES as i64;
+        let max_head = crate::store::MAX_MESSAGE_HEAD_BYTES as i64;
+        let mut flow_stmt = transaction.prepare(
+            "SELECT revision,started,url,method,status,
+                CASE WHEN typeof(summary)='blob' AND length(summary)<=?2 THEN summary END
+             FROM flows WHERE id=?1",
+        )?;
+        let mut msg_stmt = transaction.prepare(
+            "SELECT side, typeof(head), length(head),
+                CASE WHEN typeof(head)='blob' AND length(head)<=?2 THEN head END
+             FROM messages WHERE flow=?1 ORDER BY side",
+        )?;
+        for flow_id in dirty_flows {
+            if let Some(old_started) = base.live_flow_started.remove(&flow_id) {
+                base.live_flows.remove(&live_order(old_started, flow_id));
+            }
+            let flow_key = flow_id.to_string();
+            let raw_flow = flow_stmt
+                .query_row(params![&flow_key, max_summary], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<u16>>(4)?,
+                        row.get::<_, Option<Vec<u8>>>(5)?,
+                    ))
+                })
+                .optional()?;
+            let Some((raw_rev, started_unix_ms, url, method, col_status, summary_bytes)) = raw_flow
+            else {
+                continue;
+            };
+            let revision = u64::try_from(raw_rev).context("流量 revision 溢出")?;
+            if is_shadowed_by_explicit(&base.explicit_rows, flow_id, started_unix_ms) {
+                continue;
+            }
+            let mut item = RawSiteMapFlow {
+                flow_id,
+                revision,
+                started_unix_ms,
+                url,
+                method,
+                col_status,
+                summary_bytes,
+                has_req_head: false,
+                referer: None,
+                location_headers: None,
+            };
+            {
+                let mut msg_rows = msg_stmt.query(params![&flow_key, max_head])?;
+                while let Some(row) = msg_rows.next()? {
+                    let side: i64 = row.get(0)?;
+                    let head_is_blob = row.get_ref(1)?.as_str().ok() == Some("blob");
+                    let head_len: i64 = row.get(2).unwrap_or(i64::MAX);
+                    apply_message_head_row(
+                        &mut item,
+                        side,
+                        head_is_blob,
+                        head_len,
+                        row.get_ref(3)?,
+                        max_head,
+                    );
+                }
+            }
+            if !item.has_req_head {
+                continue;
+            }
+            let summary = parse_raw_flow_summary(&item)?;
+            let redirect_target =
+                build_live_redirect_target(&summary, item.location_headers.as_deref());
+            let order_key = live_order(summary.started_unix_ms, summary.id);
+            base.live_flow_started
+                .insert(summary.id, summary.started_unix_ms);
+            base.live_flows.insert(
+                order_key,
+                CachedSiteMapLiveFlow {
+                    summary,
+                    referer: item.referer,
+                    redirect_target,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn load_site_map_base(
+    transaction: &Transaction<'_>,
+    key: SiteMapCacheKey,
+    skip_pending_ids: Option<&HashSet<crate::FlowId>>,
+) -> Result<CachedSiteMapBase> {
+    let source_info = active_ext_source(transaction)?;
+    let has_notes_table = table_exists(transaction, "ext_http_notes")?;
+    let has_highlights_table = table_exists(transaction, "ext_http_highlights")?;
+    let (explicit_rows, explicit_entries, explicit_referers, explicit_redirect_sources) =
+        load_explicit_site_map_entries(transaction, has_notes_table, has_highlights_table)?;
 
     let mut raw_flows: Vec<RawSiteMapFlow> = Vec::new();
     let mut id_to_idx: HashMap<String, usize> = HashMap::new();
@@ -279,47 +593,14 @@ fn load_site_map_base(
             let side: i64 = row.get(1)?;
             let head_is_blob = row.get_ref(2)?.as_str().ok() == Some("blob");
             let head_len: i64 = row.get(3).unwrap_or(i64::MAX);
-            if !head_is_blob || head_len > max_head {
-                continue;
-            }
-            let entry = &mut raw_flows[idx];
-            match side {
-                0 | 2 => {
-                    entry.has_req_head = true;
-                    if let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(4)? {
-                        if bytes_may_contain_ascii_icase(bytes, b"referer") {
-                            if let Ok(parsed) = serde_json::from_slice::<HeadHeadersOnly>(bytes) {
-                                entry.referer = SiteMapItem::extract_referer_from_headers(
-                                    &entry.url,
-                                    &parsed.headers,
-                                );
-                            }
-                        } else if side == 2
-                            && entry.referer.is_some()
-                            && serde_json::from_slice::<HeadHeadersOnly>(bytes).is_ok()
-                        {
-                            entry.referer = None;
-                        }
-                    }
-                }
-                1 | 3 => {
-                    if entry.col_status.is_none_or(|code| (300..=399).contains(&code))
-                        && let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(4)?
-                    {
-                        if bytes_may_contain_ascii_icase(bytes, b"location") {
-                            if let Ok(parsed) = serde_json::from_slice::<HeadHeadersOnly>(bytes) {
-                                entry.location_headers = Some(parsed.headers);
-                            }
-                        } else if side == 3
-                            && entry.location_headers.is_some()
-                            && serde_json::from_slice::<HeadHeadersOnly>(bytes).is_ok()
-                        {
-                            entry.location_headers = None;
-                        }
-                    }
-                }
-                _ => {}
-            }
+            apply_message_head_row(
+                &mut raw_flows[idx],
+                side,
+                head_is_blob,
+                head_len,
+                row.get_ref(4)?,
+                max_head,
+            );
         }
     }
     drop(id_to_idx);
@@ -332,34 +613,11 @@ fn load_site_map_base(
         if skip_pending_ids.is_some_and(|ids| ids.contains(&item.flow_id)) {
             continue;
         }
-        if let Some((_, _, crate::HistoryRow::Live(explicit))) =
-            explicit_rows.get(&crate::HistoryEntryId::Live(item.flow_id))
-            && live_order(explicit.started_unix_ms, explicit.id)
-                <= live_order(item.started_unix_ms, item.flow_id)
-        {
+        if is_shadowed_by_explicit(&explicit_rows, item.flow_id, item.started_unix_ms) {
             continue;
         }
         valid_indices.push(idx);
     }
-    let parse_item_summary = |item: &RawSiteMapFlow| -> Result<crate::FlowSummary> {
-        let bytes = item
-            .summary_bytes
-            .as_deref()
-            .context("HTTP 流量摘要损坏或超过 1 MiB；未省略可筛选流量")?;
-        let summary: crate::FlowSummary =
-            serde_json::from_slice(bytes).context("HTTP 流量摘要 JSON 损坏")?;
-        ensure!(
-            summary.id == item.flow_id
-                && summary.revision == item.revision
-                && summary.started_unix_ms == item.started_unix_ms
-                && summary.url == item.url
-                && summary.method == item.method
-                && !summary.url.is_empty()
-                && crate::http::token(summary.method.as_bytes()),
-            "HTTP 流量摘要与表列或归属不一致"
-        );
-        Ok(summary)
-    };
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(1);
@@ -374,7 +632,7 @@ fn load_site_map_base(
                         scope.spawn(move || {
                             let mut out = Vec::with_capacity(chunk.len());
                             for &idx in chunk {
-                                out.push(parse_item_summary(&raw_ref[idx]));
+                                out.push(parse_raw_flow_summary(&raw_ref[idx]));
                             }
                             out
                         })
@@ -389,30 +647,26 @@ fn load_site_map_base(
         } else {
             valid_indices
                 .iter()
-                .map(|&idx| parse_item_summary(&raw_flows[idx]))
+                .map(|&idx| parse_raw_flow_summary(&raw_flows[idx]))
                 .collect()
         };
-    let mut live_flows = Vec::with_capacity(valid_indices.len());
+    let mut live_flows = BTreeMap::new();
+    let mut live_flow_started = HashMap::with_capacity(valid_indices.len());
     for (&idx, summary_res) in valid_indices.iter().zip(parsed_summaries) {
         let item = &raw_flows[idx];
         let summary = summary_res?;
-        let redirect_target = if summary.status.is_some_and(|code| (300..=399).contains(&code))
-            && let Some(headers) = &item.location_headers
-            && let Some(loc) = SiteMapItem::extract_redirect_location_from_headers(
-                &summary.url,
-                summary.status,
-                headers,
-            ) {
-            let parsed_key = parse_site_map_url(&loc).map(|p| p.full_key);
-            Some((parsed_key, loc))
-        } else {
-            None
-        };
-        live_flows.push(CachedSiteMapLiveFlow {
-            summary,
-            referer: item.referer.clone(),
-            redirect_target,
-        });
+        let redirect_target =
+            build_live_redirect_target(&summary, item.location_headers.as_deref());
+        let order_key = live_order(summary.started_unix_ms, summary.id);
+        live_flow_started.insert(summary.id, summary.started_unix_ms);
+        live_flows.insert(
+            order_key,
+            CachedSiteMapLiveFlow {
+                summary,
+                referer: item.referer.clone(),
+                redirect_target,
+            },
+        );
     }
 
     let mut ext_items = Vec::new();
@@ -522,16 +776,42 @@ fn load_site_map_base(
         explicit_referers,
         explicit_redirect_sources,
         live_flows,
+        live_flow_started,
         ext_items,
     })
 }
 
-fn build_snapshot_from_base(
+fn refresh_explicit_ext_row_annotations(
     transaction: &Transaction<'_>,
-    base: &CachedSiteMapBase,
+    explicit: &crate::ExtHistoryRow,
+    has_notes_table: bool,
+    has_highlights_table: bool,
+) -> Result<crate::HistoryRow> {
+    let mut updated = explicit.clone();
+    if (has_notes_table || has_highlights_table)
+        && let crate::HistoryRow::ExtProxy(fresh) = build_ext_history_row(
+            transaction,
+            updated.item.source_id,
+            updated.item.id,
+            has_notes_table,
+            has_highlights_table,
+        )?
+    {
+        updated.notes_revision = fresh.notes_revision;
+        updated.notes_preview = fresh.notes_preview;
+        updated.notes_error = fresh.notes_error;
+        updated.highlight = fresh.highlight;
+        updated.highlight_error = fresh.highlight_error;
+    }
+    Ok(crate::HistoryRow::ExtProxy(Box::new(updated)))
+}
+
+fn build_snapshot_from_base<'a>(
+    transaction: &Transaction<'_>,
+    base: &'a CachedSiteMapBase,
     scope: &crate::TargetScope,
     query: &SiteMapQuery,
-    pending: &[crate::HttpHistoryPending],
+    pending: &'a [crate::HttpHistoryPending],
 ) -> Result<SiteMapSnapshot> {
     let filters = EntryFilters::new(scope, &query.filter);
     let selected_key = query.selected_raw().map(|key| {
@@ -550,50 +830,46 @@ fn build_snapshot_from_base(
         total_items: 0,
         page_rows: Vec::with_capacity(query.limit),
     };
-    let mut pending_rows: Vec<crate::HttpHistoryPending> = pending.to_vec();
-    let mut emitted = HashSet::<crate::HistoryEntryId>::new();
-    let mut explicit_live: Vec<&crate::FlowSummary> = base
+    let mut pending_rows: Vec<&'a crate::FlowSummary> = pending.iter().map(|p| &p.summary).collect();
+    pending_rows.sort_by_key(|summary| live_order(summary.started_unix_ms, summary.id));
+    let pending_ids: HashSet<crate::FlowId> =
+        pending_rows.iter().map(|summary| summary.id).collect();
+    let mut emitted = HashSet::<crate::HistoryEntryId>::with_capacity(
+        base.live_flows.len() + pending_rows.len() + base.explicit_rows.len(),
+    );
+    let mut explicit_live: Vec<&'a crate::FlowSummary> = base
         .explicit_rows
         .values()
         .filter_map(|(_, _, row)| match row {
-            crate::HistoryRow::Live(summary)
-                if !pending_rows.iter().any(|p| p.summary.id == summary.id) =>
-            {
-                Some(summary)
-            }
+            crate::HistoryRow::Live(summary) if !pending_ids.contains(&summary.id) => Some(summary),
             _ => None,
         })
         .collect();
     explicit_live.sort_by_key(|l| live_order(l.started_unix_ms, l.id));
     let mut explicit_index = 0usize;
-    pending_rows.sort_by(|left, right| {
-        live_order(left.summary.started_unix_ms, left.summary.id)
-            .cmp(&live_order(right.summary.started_unix_ms, right.summary.id))
-    });
-    let pending_ids: HashSet<crate::FlowId> =
-        pending_rows.iter().map(|row| row.summary.id).collect();
     let mut pending_index = 0usize;
-    let mut direct_referers = base.explicit_referers.clone();
-    let mut redirect_sources = base.explicit_redirect_sources.clone();
-    let mut ordered_urls = Vec::<(crate::HistoryEntryId, String)>::new();
+    let mut live_referers: HashMap<crate::HistoryEntryId, &'a str> = HashMap::new();
+    let mut live_redirect_sources: HashMap<&'a str, &'a str> = HashMap::new();
+    let mut ordered_urls: Vec<(crate::HistoryEntryId, &'a str)> = Vec::with_capacity(
+        base.live_flows.len() + pending_rows.len() + explicit_live.len(),
+    );
     let mut flush_pending =
         |builder: &mut SnapshotBuilder<'_>,
          emitted: &mut HashSet<crate::HistoryEntryId>,
-         ordered_urls: &mut Vec<(crate::HistoryEntryId, String)>,
+         ordered_urls: &mut Vec<(crate::HistoryEntryId, &'a str)>,
          order: (Reverse<i64>, crate::FlowId)| {
             while pending_index < pending_rows.len() {
+                let pending_summary = pending_rows[pending_index];
                 let summary = base
                     .explicit_rows
-                    .get(&crate::HistoryEntryId::Live(
-                        pending_rows[pending_index].summary.id,
-                    ))
+                    .get(&crate::HistoryEntryId::Live(pending_summary.id))
                     .and_then(|(_, _, row)| row.live())
-                    .unwrap_or(&pending_rows[pending_index].summary);
+                    .unwrap_or(pending_summary);
                 if live_order(summary.started_unix_ms, summary.id) > order {
                     break;
                 }
                 emitted.insert(crate::HistoryEntryId::Live(summary.id));
-                ordered_urls.push((crate::HistoryEntryId::Live(summary.id), summary.url.clone()));
+                ordered_urls.push((crate::HistoryEntryId::Live(summary.id), summary.url.as_str()));
                 builder.push_live(summary);
                 pending_index += 1;
             }
@@ -606,14 +882,14 @@ fn build_snapshot_from_base(
                 if emitted.insert(crate::HistoryEntryId::Live(summary.id)) {
                     ordered_urls.push((
                         crate::HistoryEntryId::Live(summary.id),
-                        summary.url.clone(),
+                        summary.url.as_str(),
                     ));
                     builder.push_live(summary);
                 }
             }
         };
 
-    for flow in &base.live_flows {
+    for flow in base.live_flows.values() {
         let summary = &flow.summary;
         flush_pending(
             &mut builder,
@@ -626,35 +902,41 @@ fn build_snapshot_from_base(
             continue;
         }
         builder.push_live(summary);
-        if let Some(r) = &flow.referer {
-            direct_referers.entry(live_id).or_insert_with(|| r.clone());
+        if let Some(r) = flow.referer.as_deref()
+            && !base.explicit_referers.contains_key(&live_id)
+        {
+            live_referers.entry(live_id).or_insert(r);
         }
         if let Some((parsed_loc_key, loc)) = &flow.redirect_target {
-            if let Some(full_key) = parsed_loc_key {
-                redirect_sources
-                    .entry(full_key.clone())
-                    .or_insert_with(|| summary.url.clone());
+            if let Some(full_key) = parsed_loc_key.as_deref()
+                && !base.explicit_redirect_sources.contains_key(full_key)
+            {
+                live_redirect_sources
+                    .entry(full_key)
+                    .or_insert(summary.url.as_str());
             }
-            redirect_sources
-                .entry(loc.clone())
-                .or_insert_with(|| summary.url.clone());
+            if !base.explicit_redirect_sources.contains_key(loc.as_str()) {
+                live_redirect_sources
+                    .entry(loc.as_str())
+                    .or_insert(summary.url.as_str());
+            }
         }
-        ordered_urls.push((live_id, summary.url.clone()));
+        ordered_urls.push((live_id, summary.url.as_str()));
     }
-    for pending_row in &pending_rows[pending_index..] {
+    for &pending_summary in &pending_rows[pending_index..] {
         let summary = base
             .explicit_rows
-            .get(&crate::HistoryEntryId::Live(pending_row.summary.id))
+            .get(&crate::HistoryEntryId::Live(pending_summary.id))
             .and_then(|(_, _, row)| row.live())
-            .unwrap_or(&pending_row.summary);
+            .unwrap_or(pending_summary);
         if emitted.insert(crate::HistoryEntryId::Live(summary.id)) {
-            ordered_urls.push((crate::HistoryEntryId::Live(summary.id), summary.url.clone()));
+            ordered_urls.push((crate::HistoryEntryId::Live(summary.id), summary.url.as_str()));
             builder.push_live(summary);
         }
     }
     for &summary in &explicit_live[explicit_index..] {
         if emitted.insert(crate::HistoryEntryId::Live(summary.id)) {
-            ordered_urls.push((crate::HistoryEntryId::Live(summary.id), summary.url.clone()));
+            ordered_urls.push((crate::HistoryEntryId::Live(summary.id), summary.url.as_str()));
             builder.push_live(summary);
         }
     }
@@ -692,7 +974,14 @@ fn build_snapshot_from_base(
                     &url,
                     method,
                     resp.and_then(|r| r.status).or(item.status),
-                    || Ok(crate::HistoryRow::ExtProxy(explicit.clone())),
+                    || {
+                        refresh_explicit_ext_row_annotations(
+                            transaction,
+                            explicit,
+                            base.has_notes_table,
+                            base.has_highlights_table,
+                        )
+                    },
                 )?;
                 continue;
             }
@@ -731,20 +1020,35 @@ fn build_snapshot_from_base(
                 target.to_owned()
             };
             builder.push_candidate(&url, method, resp.and_then(|r| r.status), || {
-                Ok(row.clone())
+                refresh_explicit_ext_row_annotations(
+                    transaction,
+                    archive,
+                    base.has_notes_table,
+                    base.has_highlights_table,
+                )
             })?;
         }
     }
 
     let (nodes, truncated_nodes) = builder.tree.into_nodes(scope);
-    let resolve_referer = |entry_id: crate::HistoryEntryId, url: &str| -> Option<String> {
-        direct_referers
+    let resolve_referer = |entry_id: crate::HistoryEntryId, url: &str| -> Option<&str> {
+        base.explicit_referers
             .get(&entry_id)
-            .cloned()
-            .or_else(|| redirect_sources.get(url).cloned())
+            .map(String::as_str)
+            .or_else(|| live_referers.get(&entry_id).copied())
             .or_else(|| {
-                parse_site_map_url(url)
-                    .and_then(|parsed| redirect_sources.get(&parsed.full_key).cloned())
+                base.explicit_redirect_sources
+                    .get(url)
+                    .map(String::as_str)
+                    .or_else(|| live_redirect_sources.get(url).copied())
+            })
+            .or_else(|| {
+                parse_site_map_url(url).and_then(|parsed| {
+                    base.explicit_redirect_sources
+                        .get(&parsed.full_key)
+                        .map(String::as_str)
+                        .or_else(|| live_redirect_sources.get(parsed.full_key.as_str()).copied())
+                })
             })
     };
     let site_map_items: Vec<SiteMapItem> = builder
@@ -771,20 +1075,19 @@ fn build_snapshot_from_base(
                     }
                 }
             };
-            let referer_url = resolve_referer(row.id(), url);
+            let referer_url = resolve_referer(row.id(), url).map(str::to_owned);
             SiteMapItem {
                 row: row.clone(),
                 referer_url,
             }
         })
         .collect();
-    let mut seen_edges = HashSet::<(Option<String>, String)>::new();
-    let mut crawl_edges = Vec::new();
+    let mut seen_edges = HashSet::<(Option<&str>, &str)>::with_capacity(ordered_urls.len());
+    let mut crawl_edges = Vec::with_capacity(ordered_urls.len());
     for (entry_id, url) in ordered_urls {
-        let referer_url = resolve_referer(entry_id, &url);
-        let edge = (referer_url, url);
-        if seen_edges.insert(edge.clone()) {
-            crawl_edges.push(edge);
+        let referer_url = resolve_referer(entry_id, url);
+        if seen_edges.insert((referer_url, url)) {
+            crawl_edges.push((referer_url.map(str::to_owned), url.to_owned()));
         }
     }
     Ok(SiteMapSnapshot {
@@ -797,6 +1100,16 @@ fn build_snapshot_from_base(
         offset: query.offset,
         explicit_entries: base.explicit_entries.clone(),
     })
+}
+
+enum CacheResolution {
+    Hit(Arc<CachedSiteMapBase>),
+    Incremental {
+        base: Arc<CachedSiteMapBase>,
+        dirty_flows: HashSet<crate::FlowId>,
+        explicit_dirty: bool,
+    },
+    Miss,
 }
 
 impl<S: std::ops::Deref<Target = crate::store::ProjectStore>> crate::store::SiteMapRepo<S> {
@@ -822,25 +1135,79 @@ impl<S: std::ops::Deref<Target = crate::store::ProjectStore>> crate::store::Site
         let cache_key = SiteMapCacheKey {
             data_version: dv,
             schema_version: sv,
-            total_changes: tc,
         };
-        let cached = self
-            .0
-            .cache
-            .lock()
-            .ok()
-            .and_then(|g| g.site_map_base.as_ref().filter(|b| b.key == cache_key).cloned());
-        let base = if let Some(base) = cached {
-            base
-        } else if pending.is_empty() {
-            let loaded = Arc::new(load_site_map_base(&transaction, cache_key, None)?);
-            if let Ok(mut g) = self.0.cache.lock() {
-                g.site_map_base = Some(Arc::clone(&loaded));
+        let resolution = self.0.cache.lock().ok().map_or(CacheResolution::Miss, |mut g| {
+            let key_matches = g.site_map_base.as_ref().is_some_and(|b| b.key == cache_key);
+            if key_matches
+                && g.site_map_deltas.accounted_tc == Some(tc)
+                && !g.site_map_deltas.force_full_rebuild
+            {
+                if g.site_map_deltas.dirty_flows.is_empty() && !g.site_map_deltas.explicit_dirty {
+                    CacheResolution::Hit(Arc::clone(g.site_map_base.as_ref().expect("checked")))
+                } else {
+                    let base = g.site_map_base.take().expect("checked");
+                    let dirty_flows = std::mem::take(&mut g.site_map_deltas.dirty_flows);
+                    let explicit_dirty =
+                        std::mem::replace(&mut g.site_map_deltas.explicit_dirty, false);
+                    g.site_map_deltas.accounted_tc = None;
+                    CacheResolution::Incremental {
+                        base,
+                        dirty_flows,
+                        explicit_dirty,
+                    }
+                }
+            } else {
+                CacheResolution::Miss
             }
-            loaded
-        } else {
-            let skip_ids: HashSet<crate::FlowId> = pending.iter().map(|p| p.summary.id).collect();
-            Arc::new(load_site_map_base(&transaction, cache_key, Some(&skip_ids))?)
+        });
+        let base = match resolution {
+            CacheResolution::Hit(base) => base,
+            CacheResolution::Incremental {
+                base: base_arc,
+                dirty_flows,
+                explicit_dirty,
+            } => match Arc::try_unwrap(base_arc) {
+                Ok(mut owned) => {
+                    apply_site_map_deltas(&transaction, &mut owned, dirty_flows, explicit_dirty)?;
+                    let updated = Arc::new(owned);
+                    if let Ok(mut g) = self.0.cache.lock() {
+                        g.site_map_base = Some(Arc::clone(&updated));
+                        g.site_map_deltas.accounted_tc = Some(tc);
+                        g.site_map_deltas.dirty_flows.clear();
+                        g.site_map_deltas.explicit_dirty = false;
+                        g.site_map_deltas.force_full_rebuild = false;
+                    }
+                    updated
+                }
+                Err(_) => {
+                    let loaded = Arc::new(load_site_map_base(&transaction, cache_key, None)?);
+                    if let Ok(mut g) = self.0.cache.lock() {
+                        g.site_map_base = Some(Arc::clone(&loaded));
+                        g.site_map_deltas.accounted_tc = Some(tc);
+                        g.site_map_deltas.dirty_flows.clear();
+                        g.site_map_deltas.explicit_dirty = false;
+                        g.site_map_deltas.force_full_rebuild = false;
+                    }
+                    loaded
+                }
+            },
+            CacheResolution::Miss => {
+                if pending.is_empty() {
+                    let loaded = Arc::new(load_site_map_base(&transaction, cache_key, None)?);
+                    if let Ok(mut g) = self.0.cache.lock() {
+                        g.site_map_base = Some(Arc::clone(&loaded));
+                        g.site_map_deltas.accounted_tc = Some(tc);
+                        g.site_map_deltas.dirty_flows.clear();
+                        g.site_map_deltas.explicit_dirty = false;
+                        g.site_map_deltas.force_full_rebuild = false;
+                    }
+                    loaded
+                } else {
+                    let skip_ids: HashSet<crate::FlowId> =
+                        pending.iter().map(|p| p.summary.id).collect();
+                    Arc::new(load_site_map_base(&transaction, cache_key, Some(&skip_ids))?)
+                }
+            }
         };
         let snapshot = build_snapshot_from_base(&transaction, &base, scope, query, pending)?;
         transaction.commit()?;

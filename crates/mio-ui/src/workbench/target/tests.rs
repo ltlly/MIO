@@ -671,3 +671,197 @@ fn add_to_site_map_from_repeater_navigates_reads_detail_and_transfers(cx: &mut T
             )
     )));
 }
+
+#[gpui_kit::test]
+fn target_tree_virtualizes_large_tree_caches_rows_and_preserves_fold_selection_and_crawl_mode(
+    cx: &mut TestAppContext,
+) {
+    let mut fixture = fixture(cx, Vec::new(), 64);
+    drain(&mut fixture.commands);
+    open_target(&fixture, cx);
+
+    let origin_key = "https://virt.example.invalid:443".to_owned();
+    let mut nodes = Vec::with_capacity(201);
+    nodes.push(SiteMapNode {
+        key: origin_key.clone(),
+        parent_key: None,
+        label: "virt.example.invalid".into(),
+        url_prefix: "https://virt.example.invalid".into(),
+        kind: SiteMapNodeKind::Origin,
+        depth: 0,
+        in_scope: true,
+        direct_count: 0,
+        subtree_count: 200,
+    });
+    for i in 0..200usize {
+        nodes.push(SiteMapNode {
+            key: format!("{origin_key}/item-{i:03}"),
+            parent_key: Some(origin_key.clone()),
+            label: format!("item-{i:03}"),
+            url_prefix: format!("https://virt.example.invalid/item-{i:03}"),
+            kind: SiteMapNodeKind::File,
+            depth: 1,
+            in_scope: true,
+            direct_count: 1,
+            subtree_count: 1,
+        });
+    }
+
+    fixture.view.update(cx, |view, cx| {
+        view.target_pane.tree_state.nodes = nodes;
+        view.target_pane.tree_state.ensure_origins();
+        cx.notify();
+    });
+
+    // Verify cached tree rows hit the exact same Rc across repeated resolutions.
+    fixture.view.update(cx, |view, _| {
+        let r1 = view.resolve_cached_target_tree_rows(SiteMapViewMode::UrlView);
+        let r2 = view.resolve_cached_target_tree_rows(SiteMapViewMode::UrlView);
+        assert_eq!(r1.len(), 201);
+        assert!(std::rc::Rc::ptr_eq(&r1, &r2));
+    });
+
+    // Render frame and verify virtualization: top rows exist, far-off row 199 is NOT materialized.
+    fixture
+        .window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("target-sitemap-node", 0usize)).is_some());
+            assert!(window.try_find(("target-sitemap-node", 1usize)).is_some());
+            assert!(
+                window.try_find(("target-sitemap-node", 199usize)).is_none(),
+                "virtualized tree must not materialize off-screen row 199 at top scroll"
+            );
+            // Click node 1 to select it.
+            window.click(("target-sitemap-node", 1usize), cx);
+        })
+        .unwrap();
+    fixture.view.update(cx, |view, _| {
+        assert_eq!(
+            view.target_pane.tree_state.selected_key.as_deref(),
+            Some("https://virt.example.invalid:443/item-000")
+        );
+    });
+
+    // Click fold toggle on origin -> collapses 200 children and invalidates tree row cache.
+    fixture
+        .window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("target-sitemap-fold", 0usize), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(("target-sitemap-node", 0usize)).is_some());
+            assert!(window.try_find(("target-sitemap-node", 1usize)).is_none());
+        })
+        .unwrap();
+    fixture.view.update(cx, |view, _| {
+        let collapsed = view.resolve_cached_target_tree_rows(SiteMapViewMode::UrlView);
+        assert_eq!(collapsed.len(), 1);
+    });
+
+    // Click empty area below the single collapsed row inside target-sitemap-tree -> deselects node.
+    fixture
+        .window
+        .update(cx, |_, window, cx| {
+            let tree_bounds = window.find("target-sitemap-tree").bounds();
+            let empty_point = gpui_kit::point(
+                tree_bounds.origin.x + px(20.),
+                tree_bounds.origin.y + tree_bounds.size.height - px(20.),
+            );
+            window.pointer_down(empty_point, MouseButton::Left, cx);
+            window.pointer_up(empty_point, MouseButton::Left, cx);
+        })
+        .unwrap();
+    fixture.view.update(cx, |view, _| {
+        assert_eq!(view.target_pane.tree_state.selected_key, None);
+    });
+
+    // Re-expand and switch to CrawlPathsView -> verify labels and cache reuse.
+    fixture
+        .window
+        .update(cx, |_, window, cx| {
+            window.click(("target-sitemap-fold", 0usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    fixture.view.update(cx, |view, _| {
+        let c1 = view.resolve_cached_target_tree_rows(SiteMapViewMode::CrawlPathsView);
+        let c2 = view.resolve_cached_target_tree_rows(SiteMapViewMode::CrawlPathsView);
+        assert_eq!(c1.len(), 201);
+        assert!(std::rc::Rc::ptr_eq(&c1, &c2));
+        assert!(c1[0].display_label.starts_with("[Direct] → "));
+        assert!(c1[1].display_label.starts_with("↳ GET /item-000"));
+    });
+}
+
+#[gpui_kit::test]
+fn target_items_cache_survives_unrelated_history_refresh_and_invalidates_on_matching_metadata(
+    cx: &mut TestAppContext,
+) {
+    let mut fixture = fixture(cx, Vec::new(), 64);
+    drain(&mut fixture.commands);
+    open_target(&fixture, cx);
+
+    let mut r1 = crate::workbench::tests::record("https://meta.example.invalid/one", "");
+    r1.summary.status = Some(200);
+    let mut r2 = crate::workbench::tests::record("https://meta.example.invalid/two", "");
+    r2.summary.status = Some(200);
+    let r1_id = HistoryEntryId::Live(r1.summary.id);
+    let unrelated_id = HistoryEntryId::Live(Uuid::new_v4());
+
+    fixture.view.update(cx, |view, cx| {
+        view.target_pane.items = vec![
+            HistoryRow::Live(r1.summary.clone()),
+            HistoryRow::Live(r2.summary.clone()),
+        ];
+        view.target_pane.total_items = 2;
+
+        let first = view.resolve_cached_target_rows(cx);
+        assert_eq!(first.len(), 2);
+
+        // Unrelated HTTP history refresh: bumps query_revision AND inserts unrelated metadata.
+        view.query_revision = view.query_revision.wrapping_add(7);
+        view.history.update(cx, |state, _| {
+            state.delegate_mut().row_metadata.insert(
+                unrelated_id,
+                mio_core::HttpHistoryRowMetadata {
+                    title: "Unrelated".into(),
+                    ..Default::default()
+                },
+            );
+        });
+        let after_unrelated = view.resolve_cached_target_rows(cx);
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &after_unrelated),
+            "unrelated HTTP history refresh must not invalidate target items cache"
+        );
+
+        // Inserting metadata for an item in target_pane.items invalidates cache immediately.
+        view.history.update(cx, |state, _| {
+            state.delegate_mut().row_metadata.insert(
+                r1_id,
+                mio_core::HttpHistoryRowMetadata {
+                    title: "First Title".into(),
+                    ..Default::default()
+                },
+            );
+        });
+        let after_insert = view.resolve_cached_target_rows(cx);
+        assert!(!std::rc::Rc::ptr_eq(&first, &after_insert));
+        assert_eq!(after_insert[0].1.title, "First Title");
+
+        // Updating existing metadata in place (same row_metadata.len()) also invalidates cache.
+        view.history.update(cx, |state, _| {
+            state.delegate_mut().row_metadata.insert(
+                r1_id,
+                mio_core::HttpHistoryRowMetadata {
+                    title: "Updated Title".into(),
+                    ..Default::default()
+                },
+            );
+        });
+        let after_update = view.resolve_cached_target_rows(cx);
+        assert!(!std::rc::Rc::ptr_eq(&after_insert, &after_update));
+        assert_eq!(after_update[0].1.title, "Updated Title");
+    });
+}

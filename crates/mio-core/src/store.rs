@@ -237,6 +237,45 @@ pub(in crate::store) struct HistoryDeltaTracker {
     deltas: VecDeque<(u64, FlowId)>,
 }
 
+pub(in crate::store) const MAX_SITE_MAP_DELTA_FLOWS: usize = 4096;
+
+#[derive(Default)]
+pub(in crate::store) struct SiteMapDeltaState {
+    pub(in crate::store) accounted_tc: Option<i64>,
+    pub(in crate::store) dirty_flows: HashSet<FlowId>,
+    pub(in crate::store) explicit_dirty: bool,
+    pub(in crate::store) force_full_rebuild: bool,
+}
+
+impl SiteMapDeltaState {
+    fn advance_unrelated(&mut self, before_tc: i64, after_tc: i64) {
+        if after_tc != before_tc && self.accounted_tc == Some(before_tc) {
+            self.accounted_tc = Some(after_tc);
+        }
+    }
+
+    fn record_flow_changes(&mut self, before_tc: i64, after_tc: i64, flow_ids: &[FlowId]) {
+        if after_tc != before_tc && self.accounted_tc == Some(before_tc) {
+            if !self.force_full_rebuild {
+                if self.dirty_flows.len() + flow_ids.len() <= MAX_SITE_MAP_DELTA_FLOWS {
+                    self.dirty_flows.extend(flow_ids.iter().copied());
+                } else {
+                    self.force_full_rebuild = true;
+                    self.dirty_flows.clear();
+                }
+            }
+            self.accounted_tc = Some(after_tc);
+        }
+    }
+
+    fn record_explicit_change(&mut self, before_tc: i64, after_tc: i64) {
+        if after_tc != before_tc && self.accounted_tc == Some(before_tc) {
+            self.explicit_dirty = true;
+            self.accounted_tc = Some(after_tc);
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::store) struct ValidatedIntruderRunKey {
     pub data_version: i64,
@@ -276,6 +315,7 @@ pub(in crate::store) struct StoreCache {
     pub(in crate::store) validated_intruder_runs:
         std::collections::HashMap<Uuid, ValidatedIntruderRunKey>,
     pub(in crate::store) site_map_base: Option<Arc<target_site_map::CachedSiteMapBase>>,
+    pub(in crate::store) site_map_deltas: SiteMapDeltaState,
 }
 
 pub(in crate::store) fn query_total_changes(conn: &Connection) -> Result<i64> {
@@ -349,10 +389,43 @@ impl ProjectStore {
         let after_tc = query_total_changes(&self.connection)?;
         if after_tc != before_tc
             && let Ok(mut g) = self.cache.lock()
-            && g.history_deltas.initialized
-            && g.history_deltas.accounted_tc == before_tc
         {
-            g.history_deltas.accounted_tc = after_tc;
+            if g.history_deltas.initialized && g.history_deltas.accounted_tc == before_tc {
+                g.history_deltas.accounted_tc = after_tc;
+            }
+            g.site_map_deltas.advance_unrelated(before_tc, after_tc);
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn record_non_proxy_flow_changes(
+        &self,
+        before_tc: i64,
+        flow_ids: &[FlowId],
+    ) -> Result<()> {
+        let after_tc = query_total_changes(&self.connection)?;
+        if after_tc != before_tc
+            && let Ok(mut g) = self.cache.lock()
+        {
+            if g.history_deltas.initialized && g.history_deltas.accounted_tc == before_tc {
+                g.history_deltas.accounted_tc = after_tc;
+            }
+            g.site_map_deltas
+                .record_flow_changes(before_tc, after_tc, flow_ids);
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn record_site_map_entries_change(&self, before_tc: i64) -> Result<()> {
+        let after_tc = query_total_changes(&self.connection)?;
+        if after_tc != before_tc
+            && let Ok(mut g) = self.cache.lock()
+        {
+            if g.history_deltas.initialized && g.history_deltas.accounted_tc == before_tc {
+                g.history_deltas.accounted_tc = after_tc;
+            }
+            g.site_map_deltas
+                .record_explicit_change(before_tc, after_tc);
         }
         Ok(())
     }
@@ -377,6 +450,8 @@ impl ProjectStore {
                 }
                 tracker.accounted_tc = after_tc;
             }
+            g.site_map_deltas
+                .record_flow_changes(before_tc, after_tc, flow_ids);
         }
         Ok(())
     }

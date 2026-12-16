@@ -128,8 +128,49 @@ fn render_target_item_row(
         .into_any_element()
 }
 
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn target_items_metadata_sig(
+    items: &[HistoryRow],
+    row_metadata: &HashMap<HistoryEntryId, HttpHistoryRowMetadata>,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    if row_metadata.is_empty() {
+        return hash;
+    }
+    for (idx, row) in items.iter().enumerate() {
+        if let Some(meta) = row_metadata.get(&row.id()) {
+            hash = fnv1a_update(hash, &(idx as u64).to_le_bytes());
+            hash = fnv1a_update(hash, &[1]);
+            hash = fnv1a_update(hash, &(meta.mime_type.len() as u64).to_le_bytes());
+            hash = fnv1a_update(hash, meta.mime_type.as_bytes());
+            hash = fnv1a_update(hash, &(meta.title.len() as u64).to_le_bytes());
+            hash = fnv1a_update(hash, meta.title.as_bytes());
+            match meta.response_length {
+                Some(len) => {
+                    hash = fnv1a_update(hash, &[1]);
+                    hash = fnv1a_update(hash, &len.to_le_bytes());
+                }
+                None => {
+                    hash = fnv1a_update(hash, &[0]);
+                }
+            }
+            let params_text = meta.params_cell_text();
+            hash = fnv1a_update(hash, &(params_text.len() as u64).to_le_bytes());
+            hash = fnv1a_update(hash, params_text.as_bytes());
+        }
+    }
+    hash
+}
+
 impl Workbench {
-    fn resolve_cached_target_rows(
+    pub(in crate::workbench::target) fn resolve_cached_target_rows(
         &self,
         cx: &Context<Self>,
     ) -> Rc<Vec<(usize, mime::TargetRowSummary)>> {
@@ -152,8 +193,8 @@ impl Workbench {
             .last()
             .map(|r| (r.id(), row_status_code(r), row_response_length(r)));
         let query_revision = self.target_pane.query_revision;
-        let history_query_revision = self.query_revision;
-        let row_metadata_len = self.history.read(cx).delegate().row_metadata.len();
+        let row_metadata = &self.history.read(cx).delegate().row_metadata;
+        let target_metadata_sig = target_items_metadata_sig(&self.target_pane.items, row_metadata);
         let selected_response_len = self.target_pane.selected_response_bytes.len();
         let response_rev =
             crate::workbench::inspector::message_editor_rev_key(&self.target_pane.response, cx);
@@ -183,8 +224,7 @@ impl Workbench {
                 && k.first_item == first_item
                 && k.last_item == last_item
                 && k.query_revision == query_revision
-                && k.history_query_revision == history_query_revision
-                && k.row_metadata_len == row_metadata_len
+                && k.target_metadata_sig == target_metadata_sig
                 && k.selected_id == selected_id
                 && k.selected_response_len == selected_response_len
                 && k.response_rev == response_rev
@@ -209,7 +249,6 @@ impl Workbench {
             let raw = self.target_pane.response.raw.read(cx).value();
             (!raw.is_empty()).then(|| raw.as_bytes().to_vec())
         });
-        let row_metadata = &self.history.read(cx).delegate().row_metadata;
         let built = Rc::new(build_sorted_target_rows_with_metadata(
             &self.target_pane.items,
             selected_id,
@@ -229,8 +268,7 @@ impl Workbench {
                 first_item,
                 last_item,
                 query_revision,
-                history_query_revision,
-                row_metadata_len,
+                target_metadata_sig,
                 selected_id,
                 selected_response_len,
                 response_rev,

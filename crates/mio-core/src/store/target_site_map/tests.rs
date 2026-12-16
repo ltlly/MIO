@@ -411,3 +411,308 @@ fn site_map_snapshot_caches_base_across_node_and_filter_changes_and_invalidates_
         .unwrap();
     assert_eq!(s3.total_items, 2);
 }
+
+#[test]
+fn site_map_cache_survives_unrelated_writes_with_zero_table_reads() {
+    let mut store = crate::store::ProjectStore::create(None).unwrap();
+    let f1 = live_flow(
+        "https://survive.example.invalid:443/api/a",
+        "GET",
+        Some(200),
+        TrafficSource::Proxy,
+        FlowState::Complete,
+    );
+    let f2 = live_flow(
+        "https://survive.example.invalid:443/api/b",
+        "POST",
+        Some(201),
+        TrafficSource::Repeater,
+        FlowState::Complete,
+    );
+    store.put(&f1).unwrap();
+    store.put(&f2).unwrap();
+
+    let s1 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &SiteMapQuery::default(), &[])
+        .unwrap();
+    assert_eq!(s1.total_items, 2);
+
+    // Unrelated legitimate writes: workspace + audit state.
+    let mut ws = store.metadata().workspace().unwrap();
+    ws.revision += 1;
+    store.save_workspace(&ws).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let audit_state = store.audit().read_state().unwrap();
+    store.audit_mut().write_state(&audit_state, &cancel).unwrap();
+
+    // Deny ALL reads to flows, messages, and site_map_entries -> cache MUST survive with 0 reads!
+    store.connection.authorizer(Some(|context: AuthContext<'_>| {
+        if matches!(
+            context.action,
+            AuthAction::Read {
+                table_name: "flows" | "messages" | "site_map_entries",
+                ..
+            }
+        ) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }));
+    let s2 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &SiteMapQuery::default(), &[])
+        .unwrap();
+    assert_eq!(s2.total_items, 2);
+    store
+        .connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+}
+
+#[test]
+fn site_map_incremental_flow_delta_updates_add_non_proxy_and_delete_without_rescanning_explicit() {
+    let mut store = crate::store::ProjectStore::create(None).unwrap();
+    let mut f1 = live_flow(
+        "https://delta.example.invalid:443/v1/start",
+        "GET",
+        Some(200),
+        TrafficSource::Proxy,
+        FlowState::Complete,
+    );
+    f1.summary.started_unix_ms = 100;
+    let mut f2 = live_flow(
+        "https://delta.example.invalid:443/v1/old",
+        "GET",
+        Some(200),
+        TrafficSource::Proxy,
+        FlowState::Complete,
+    );
+    f2.summary.started_unix_ms = 200;
+    store.put(&f1).unwrap();
+    store.put(&f2).unwrap();
+
+    let s1 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &SiteMapQuery::default(), &[])
+        .unwrap();
+    assert_eq!(s1.total_items, 2);
+
+    // Add a non-proxy (Repeater) flow with a 302 redirect and a new Proxy flow with Referer.
+    let mut f3 = live_flow(
+        "https://delta.example.invalid:443/v1/redirect",
+        "POST",
+        Some(302),
+        TrafficSource::Repeater,
+        FlowState::Complete,
+    );
+    f3.summary.started_unix_ms = 300;
+    if let Some(resp) = f3.response.as_mut() {
+        resp.headers.push(crate::Header {
+            name: "Location".into(),
+            value: b"/v1/landed".to_vec(),
+        });
+    }
+    store.put(&f3).unwrap();
+
+    let mut f4 = live_flow(
+        "https://delta.example.invalid:443/v1/landed",
+        "GET",
+        Some(200),
+        TrafficSource::Proxy,
+        FlowState::Complete,
+    );
+    f4.summary.started_unix_ms = 400;
+    f4.request.headers.push(crate::Header {
+        name: "Referer".into(),
+        value: b"https://delta.example.invalid:443/v1/start".to_vec(),
+    });
+    store.put(&f4).unwrap();
+
+    // Deny reads on site_map_entries to prove incremental flow delta does NOT do a cold reload.
+    store.connection.authorizer(Some(|context: AuthContext<'_>| {
+        if matches!(
+            context.action,
+            AuthAction::Read {
+                table_name: "site_map_entries",
+                ..
+            }
+        ) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }));
+    let s2 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &SiteMapQuery::default(), &[])
+        .unwrap();
+    assert_eq!(s2.total_items, 4);
+    assert_eq!(s2.items[0].id(), crate::HistoryEntryId::Live(f4.summary.id));
+    assert_eq!(s2.items[1].id(), crate::HistoryEntryId::Live(f3.summary.id));
+    assert_eq!(
+        s2.referer_for(crate::HistoryEntryId::Live(f4.summary.id)),
+        Some("https://delta.example.invalid/v1/start")
+    );
+    store
+        .connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+
+    // Delete f1 via live proxy admin API -> incremental delete removes only f1.
+    store.delete_live_proxy_flows(&[f1.summary.id]).unwrap();
+    store.connection.authorizer(Some(|context: AuthContext<'_>| {
+        if matches!(
+            context.action,
+            AuthAction::Read {
+                table_name: "site_map_entries",
+                ..
+            }
+        ) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }));
+    let s3 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &SiteMapQuery::default(), &[])
+        .unwrap();
+    assert_eq!(s3.total_items, 3);
+    assert!(
+        !s3.items
+            .iter()
+            .any(|row| row.id() == crate::HistoryEntryId::Live(f1.summary.id))
+    );
+    store
+        .connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+}
+
+#[test]
+fn site_map_explicit_entry_delta_skips_flow_scan_and_extracts_headers_lightweight() {
+    let mut store = crate::store::ProjectStore::create(None).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let f1 = live_flow(
+        "https://explicit.example.invalid:443/base",
+        "GET",
+        Some(200),
+        TrafficSource::Proxy,
+        FlowState::Complete,
+    );
+    store.put(&f1).unwrap();
+    let s1 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &SiteMapQuery::default(), &[])
+        .unwrap();
+    assert_eq!(s1.total_items, 1);
+
+    // Add explicit draft with Referer header and a second draft with no Referer/Location.
+    let owner_with_ref = crate::Uuid::new_v4();
+    let draft_with_ref = crate::Draft {
+        revision: 1,
+        target: "https://explicit.example.invalid:443".into(),
+        raw: b"GET /child HTTP/1.1\r\nHost: explicit.example.invalid\r\nReferer: https://explicit.example.invalid/base\r\n\r\n".to_vec(),
+        version: HttpVersion::Http11,
+    };
+    let detail_with_ref = SiteMapEntryDetail::from_draft(
+        owner_with_ref,
+        TrafficSource::Repeater,
+        &draft_with_ref,
+        None,
+    )
+    .unwrap();
+    let receipt_ref = store
+        .add_site_map_entry(
+            0,
+            &format!("draft:Repeater:{owner_with_ref}"),
+            crate::HistoryRow::Live(detail_with_ref.record.summary.clone()),
+            detail_with_ref,
+            true,
+            &cancel,
+        )
+        .unwrap();
+
+    let owner_plain = crate::Uuid::new_v4();
+    let draft_plain = crate::Draft {
+        revision: 1,
+        target: "https://explicit.example.invalid:443".into(),
+        raw: b"POST /plain HTTP/1.1\r\nHost: explicit.example.invalid\r\nContent-Length: 4\r\n\r\nbody".to_vec(),
+        version: HttpVersion::Http11,
+    };
+    let detail_plain = SiteMapEntryDetail::from_draft(
+        owner_plain,
+        TrafficSource::Repeater,
+        &draft_plain,
+        None,
+    )
+    .unwrap();
+    store
+        .add_site_map_entry(
+            0,
+            &format!("draft:Repeater:{owner_plain}"),
+            crate::HistoryRow::Live(detail_plain.record.summary.clone()),
+            detail_plain,
+            true,
+            &cancel,
+        )
+        .unwrap();
+
+    // Deny ALL reads to flows & messages -> explicit_dirty reloads ONLY site_map_entries!
+    store.connection.authorizer(Some(|context: AuthContext<'_>| {
+        if matches!(
+            context.action,
+            AuthAction::Read {
+                table_name: "flows" | "messages",
+                ..
+            }
+        ) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }));
+    let s2 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &SiteMapQuery::default(), &[])
+        .unwrap();
+    assert_eq!(s2.total_items, 3);
+    assert_eq!(
+        s2.referer_for(crate::HistoryEntryId::Live(receipt_ref.entry_id)),
+        Some("https://explicit.example.invalid/base")
+    );
+    store
+        .connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+}
+
+#[test]
+fn site_map_raw_sqlite_tamper_invalidates_cache_even_after_subsequent_legitimate_write() {
+    let mut store = crate::store::ProjectStore::create(None).unwrap();
+    let f1 = live_flow(
+        "https://tamper.example.invalid:443/ok",
+        "GET",
+        Some(200),
+        TrafficSource::Proxy,
+        FlowState::Complete,
+    );
+    store.put(&f1).unwrap();
+    let s1 = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &SiteMapQuery::default(), &[])
+        .unwrap();
+    assert_eq!(s1.total_items, 1);
+
+    // Raw SQLite tamper outside ProjectStore methods mutates `flows` without updating tracker.
+    store
+        .connection
+        .execute(
+            "UPDATE flows SET url = 'https://tamper.example.invalid:443/forged' WHERE id = ?1",
+            [f1.summary.id.to_string()],
+        )
+        .unwrap();
+
+    // A subsequent legitimate unrelated write must NOT re-sync accounted_tc or mask the tamper.
+    let mut ws = store.metadata().workspace().unwrap();
+    ws.revision += 1;
+    store.save_workspace(&ws).unwrap();
+
+    let err = store
+        .target_site_map_snapshot(&crate::TargetScope::default(), &SiteMapQuery::default(), &[])
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("摘要与表列或归属不一致"),
+        "unexpected error: {err}"
+    );
+}

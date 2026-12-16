@@ -235,7 +235,7 @@ impl crate::store::SiteMapRepo<&mut crate::store::ProjectStore> {
                     std::sync::Arc::make_mut(&mut summary.owners).insert(owner);
                 }
             }
-            self.0.record_non_proxy_history_changes(before_tc)?;
+            self.0.record_site_map_entries_change(before_tc)?;
         }
         let node_key = tree::parse_site_map_url(&detail.record.request.url).context("站点地图 URL 无效")?.full_key;
         Ok(SiteMapEntryReceipt { entry_id, revision, node_key, row })
@@ -369,7 +369,7 @@ impl crate::store::SiteMapRepo<&mut crate::store::ProjectStore> {
                 summary.total_detail_bytes = total_detail_bytes;
                 std::sync::Arc::make_mut(&mut summary.owners).extend(added_owners);
             }
-            self.0.record_non_proxy_history_changes(before_tc)?;
+            self.0.record_site_map_entries_change(before_tc)?;
         }
         Ok(added)
     }
