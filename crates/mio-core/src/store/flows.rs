@@ -94,7 +94,9 @@ impl FlowsRepo<&mut ProjectStore> {
         let tx = self.0.connection.transaction()?;
         let changed = finish_pending_records(&tx, crashed, only_proxy)?;
         tx.commit()?;
-        self.0.advance_workspace_cache_changes(before_tc)?;
+        if only_proxy || changed == 0 {
+            self.0.advance_workspace_cache_changes(before_tc)?;
+        }
         Ok(changed)
     }
 }

@@ -266,7 +266,7 @@ impl crate::store::ExtArchiveRepo<&mut ProjectStore> {
             )?;
             ensure!(!cancel.is_cancelled(), "外部归档 HTTP 备注修改已取消");
             transaction.commit()?;
-            self.0.record_non_proxy_history_changes(before_tc)?;
+            self.0.record_site_map_entries_change(before_tc)?;
             Ok(saved)
         })();
         result.map_err(|error: anyhow::Error| ExtHttpNotesError {

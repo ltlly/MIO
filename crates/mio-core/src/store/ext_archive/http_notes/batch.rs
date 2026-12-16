@@ -158,6 +158,7 @@ impl crate::store::ExtArchiveRepo<&mut ProjectStore> {
                     .all(|&(_, _, revision)| revision <= i64::MAX as u64),
                 "外部归档 HTTP 备注 revision 无效"
             );
+            let before_tc = crate::store::query_total_changes(&self.0.connection)?;
             let transaction = self
                 .0
                 .connection
@@ -204,6 +205,11 @@ impl crate::store::ExtArchiveRepo<&mut ProjectStore> {
             }
             ensure!(!cancel.is_cancelled(), "外部归档 HTTP 批量备注修改已取消");
             transaction.commit()?;
+            if changes.iter().any(|&(source, _, _)| !source.is_nil()) {
+                self.0.record_site_map_entries_change(before_tc)?;
+            } else {
+                self.0.record_non_proxy_history_changes(before_tc)?;
+            }
             Ok(receipts)
         })();
         result.map_err(|error: anyhow::Error| ExtHttpNotesBatchError {

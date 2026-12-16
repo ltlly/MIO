@@ -607,14 +607,21 @@ impl ProjectStore {
         tx.commit()?;
         if let Some(workspace) = workspace {
             self.update_workspace_cache(workspace);
-        } else if !records.is_empty()
-            || !websocket_records.is_empty()
-            || !pending_provenance.is_empty()
+        } else if intruder_mutations.is_empty()
+            && (!records.is_empty()
+                || !websocket_records.is_empty()
+                || !pending_provenance.is_empty())
         {
             self.advance_workspace_cache_changes(before_tc)?;
         }
-        if records.is_empty() && websocket_records.is_empty() {
-            self.record_non_proxy_history_changes(before_tc)?;
+        if records.is_empty() && websocket_records.is_empty() && intruder_mutations.is_empty() {
+            let has_ext_annotations = http_notes.iter().any(|n| !n.source_id.is_nil())
+                || highlights.iter().any(|h| !h.source_id.is_nil());
+            if has_ext_annotations {
+                self.record_site_map_entries_change(before_tc)?;
+            } else {
+                self.record_non_proxy_history_changes(before_tc)?;
+            }
         }
         Ok((receipts, http_receipts, highlight_receipts))
     }
