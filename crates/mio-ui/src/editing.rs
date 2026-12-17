@@ -740,6 +740,21 @@ pub(crate) fn status_code_color(status: u16, dark: bool, highlighted: bool) -> g
     .into()
 }
 
+pub(crate) fn snapshot_revision_if_unmarked(
+    editor: &Entity<EditorState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<u64, &'static str> {
+    editor.update(cx, |state, cx| {
+        // Clearing a marked range is not confirmation by the native input method.
+        if state.marked_text_range(window, cx).is_some() {
+            // Snapshots also inspect hidden editors; they must not move native focus.
+            return Err(COMPOSITION_PENDING);
+        }
+        Ok(state.document_revision())
+    })
+}
+
 pub(crate) fn snapshot(
     editor: &Entity<EditorState>,
     window: &mut Window,

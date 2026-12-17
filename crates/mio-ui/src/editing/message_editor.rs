@@ -1059,11 +1059,13 @@ impl MessageEditor {
             (s.view, s.pretty_active)
         };
         if pretty_active {
-            let text = snapshot(&self.raw, window, cx).map_err(str::to_owned)?;
-            let raw_rev = self.raw.read(cx).document_revision();
-            if self.pretty_baseline_revision == Some(raw_rev)
-                || self.pretty_baseline_text.as_deref() == Some(text.as_ref())
-            {
+            let raw_rev =
+                snapshot_revision_if_unmarked(&self.raw, window, cx).map_err(str::to_owned)?;
+            if self.pretty_baseline_revision == Some(raw_rev) {
+                return Ok(self.shared.borrow().wire_bytes.clone());
+            }
+            let text = self.raw.read(cx).value();
+            if self.pretty_baseline_text.as_deref() == Some(text.as_ref()) {
                 return Ok(self.shared.borrow().wire_bytes.clone());
             }
             let wire = self.shared.borrow().wire_bytes.clone();
@@ -1077,13 +1079,14 @@ impl MessageEditor {
             MessageView::Raw => &self.raw,
             MessageView::Hex => &self.hex,
         };
-        let text = snapshot(source, window, cx).map_err(str::to_owned)?;
-        let rev = source.read(cx).document_revision();
+        let rev = snapshot_revision_if_unmarked(source, window, cx).map_err(str::to_owned)?;
         match view {
             MessageView::Raw => {
-                if self.raw_baseline_revision == Some(rev)
-                    || self.raw_baseline_text.as_deref() == Some(text.as_ref())
-                {
+                if self.raw_baseline_revision == Some(rev) {
+                    return Ok(self.shared.borrow().wire_bytes.clone());
+                }
+                let text = source.read(cx).value();
+                if self.raw_baseline_text.as_deref() == Some(text.as_ref()) {
                     return Ok(self.shared.borrow().wire_bytes.clone());
                 }
                 let wire = self.shared.borrow().wire_bytes.clone();
@@ -1100,7 +1103,8 @@ impl MessageEditor {
                     return Ok(s.wire_bytes.clone());
                 }
                 drop(s);
-                hex_decode(&text)
+                let text = source.read(cx).value();
+                hex_decode(text.as_ref())
             }
         }
     }
@@ -1154,7 +1158,7 @@ impl MessageEditor {
                 self.raw_charset_pref = crate::theme::message_editor_charset();
                 self.raw_baseline_text = Some(raw_text.clone());
                 let rev = self.raw.update(cx, |state, cx| {
-                    if state.value().as_ref() != raw_text {
+                    if state.text().len() != raw_text.len() || state.value().as_ref() != raw_text {
                         state.set_value(raw_text, window, cx);
                     }
                     state.set_line_number_mapping(None, cx);
@@ -1202,7 +1206,7 @@ impl MessageEditor {
                 self.raw_charset_pref = crate::theme::message_editor_charset();
                 self.raw_baseline_text = Some(value.clone());
                 let rev = self.raw.update(cx, |state, cx| {
-                    if state.value().as_ref() != value {
+                    if state.text().len() != value.len() || state.value().as_ref() != value {
                         state.set_value(value, window, cx);
                     }
                     state.set_line_number_mapping(None, cx);
@@ -1216,7 +1220,7 @@ impl MessageEditor {
             MessageView::Hex => {
                 let value = hex_encode(&bytes);
                 let rev = self.hex.update(cx, |state, cx| {
-                    if state.value().as_ref() != value {
+                    if state.text().len() != value.len() || state.value().as_ref() != value {
                         state.set_value(value, window, cx);
                     }
                     state.document_revision()

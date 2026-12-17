@@ -1,0 +1,4 @@
+# Timing-budget tests measure wall-clock latency; run them without sibling CPU contention.
+[[profile.default.overrides]]
+filter = "test(tests_large_perf)"
+threads-required = "num-cpus"

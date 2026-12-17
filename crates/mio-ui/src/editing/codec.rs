@@ -596,14 +596,15 @@ pub(crate) fn format_non_printable_preview_with_badges(
     (out, badges)
 }
 
-fn ascii_hex_encode_bytes(bytes: &[u8]) -> String {
-    use std::fmt::Write;
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+fn ascii_hex_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
     for &byte in bytes {
-        write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+        out.push(HEX_LOWER[(byte >> 4) as usize]);
+        out.push(HEX_LOWER[(byte & 0x0f) as usize]);
     }
-    out
+    String::from_utf8(out).expect("HEX_LOWER produces valid UTF-8")
 }
 
 fn ascii_hex_encode(input: &str) -> String {
@@ -619,16 +620,18 @@ fn ascii_hex_decode(input: &str) -> Result<String, String> {
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-
-    let mut text = String::with_capacity(bytes.len().saturating_mul(3));
-    for (index, byte) in bytes.iter().enumerate() {
-        if index > 0 {
-            text.push(if index % 16 == 0 { '\n' } else { ' ' });
-        }
-        write!(text, "{byte:02x}").expect("writing to a String cannot fail");
+    if bytes.is_empty() {
+        return String::new();
     }
-    text
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(3).saturating_sub(1));
+    for (index, &byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            out.push(if index & 15 == 0 { b'\n' } else { b' ' });
+        }
+        out.push(HEX_LOWER[(byte >> 4) as usize]);
+        out.push(HEX_LOWER[(byte & 0x0f) as usize]);
+    }
+    String::from_utf8(out).expect("HEX_LOWER produces valid UTF-8")
 }
 
 pub(crate) fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
