@@ -282,7 +282,10 @@ pub(crate) async fn finished(
         sent.summary.request_bytes == REQUEST_BODY.len() as u64,
         "wrong request byte count"
     );
-    let response = sent.response.as_ref().context("SendFinished response")?;
+    let response = sent
+        .response
+        .as_ref()
+        .with_context(|| format!("SendFinished response (state={:?})", sent.summary.state))?;
     ensure!(
         sent.summary.status == Some(response.status),
         "summary status differs"

@@ -316,12 +316,12 @@ async fn repeater_send_respects_normalize_http1_line_endings_setting() {
         Ok::<_, anyhow::Error>(())
     })
     .await;
-    if !matches!(&observed, Ok(Ok(()))) {
+    if !matches!(&observed, Ok(Ok(()))) && !origin.is_finished() {
         origin.abort();
     }
     let reaped = reap(runtime, client, origin, &requests, 2, deadline).await;
-    observed
-        .expect("exchange deadline")
-        .expect("Repeater normalize_http1_line_endings roundtrip");
+    if let Err(error) = observed.expect("exchange deadline") {
+        panic!("Repeater normalize_http1_line_endings roundtrip: {error:#}; reap={reaped:?}");
+    }
     reaped.expect("bounded Runtime/origin cleanup without retry");
 }

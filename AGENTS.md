@@ -6,7 +6,7 @@
 - **No third-party trademarks or PII**: Do not include third-party product trademarks, personal filesystem paths, credentials, or captured third-party traffic/hosts in repository files, fixtures, or commit history. Tests and fixtures must use neutral synthetic values (`127.0.0.1`, `example.invalid`, `lab.*`).
 
 ## Build & Test Conventions
-- **Disk hygiene**: Always pass `CARGO_INCREMENTAL=0` when invoking `cargo check`, `cargo test`, or `cargo build`.
+- **Disk hygiene**: Pass `CARGO_INCREMENTAL=0` for CI, packaging, and full verification runs (`cargo check`, `cargo test`, `cargo build`) to avoid unbounded `target/` growth; local interactive iteration may use default incremental `dev` or `--profile release-fast` (`lto = false`) and run `cargo clean` when `target/` grows large.
 - **UI test stack size**: Set `RUST_MIN_STACK=33554432` when running `cargo test -p mio-ui` in unoptimized debug builds.
 - **Test isolation**: Isolated core runtimes (`Runtime::start()`, `State::new()`) and UI tests must never read from or mutate the user's real home/config directory (`~`, preferences, or persistent plugin store). Use explicit temp paths or env overrides in tests.
 

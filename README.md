@@ -6,9 +6,13 @@ Pure Rust + GPUI (`gpui-kit = "=0.9.0"`) + Rama `0.4` (`rustls` + `ring`) cross-
 
 ## Build, Test & Packaging
 
-All `cargo` commands require `CARGO_INCREMENTAL=0`; unoptimized debug `mio-ui` tests require `RUST_MIN_STACK=33554432`:
+CI, packaging scripts, and disk-bounded test runs pass `CARGO_INCREMENTAL=0`; unoptimized debug `mio-ui` tests require `RUST_MIN_STACK=33554432`. For fast local iteration, default `dev` keeps external dependencies at `debug = 0` while giving workspace crates `line-tables-only` incremental rebuilds, and `--profile release-fast` skips ThinLTO without invalidating `target/release/`:
 
 ```sh
+# Fast local iteration (default incremental dev / non-LTO release)
+cargo build -p mio-app --bin mio --locked
+cargo build --profile release-fast -p mio-app -p mio-cli --bins --locked
+
 # Workspace check & full test suite (runs under scripts/test.sh)
 CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets --locked --no-deps -- -D warnings
 CARGO_INCREMENTAL=0 cargo test -p mio-plugin-api -p mio-plugin-sdk -p mio-proxy -p mio-core -p mio-cli -p mio-protocol-lab --locked
