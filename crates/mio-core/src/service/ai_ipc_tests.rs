@@ -1084,3 +1084,46 @@ async fn ai_ipc_headless_response_interception_captures_ordinary_json_response_i
     drop(client);
     runtime.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn ai_ipc_shutdown_always_flushes_reply_before_runtime_exit() {
+    #[cfg(unix)]
+    let dir = tempfile::Builder::new()
+        .prefix("mio-ipc-sd-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("mio-ipc-sd-")
+        .tempdir()
+        .unwrap();
+
+    for idx in 0..8 {
+        let sock_path = dir.path().join(format!("sd-{idx}.sock"));
+        let (runtime, mut client) = Runtime::start_with_ipc_socket(sock_path.clone()).unwrap();
+        let _ = recv_until(&mut client.events, |ev| match ev {
+            Event::ProjectOpened { project, .. } => Some(project),
+            _ => None,
+        })
+        .await;
+        let sock_clone = sock_path.clone();
+        let (env, _) = tokio::task::spawn_blocking(move || {
+            call_ai_ipc(&sock_clone, &AiIpcRequest::Shutdown, Duration::from_secs(5))
+        })
+        .await
+        .unwrap()
+        .unwrap_or_else(|err| panic!("shutdown reply lost on iteration {idx}: {err:#}"));
+        assert!(env.ok);
+        assert!(matches!(
+            env.payload,
+            Some(AiIpcPayload::Shutdown {
+                shutting_down: true
+            })
+        ));
+        drop(client);
+        tokio::task::spawn_blocking(move || runtime.join())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

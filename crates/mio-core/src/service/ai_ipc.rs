@@ -405,16 +405,26 @@ impl Drop for OwnedSocketGuard {
 pub(in crate::service) struct AiIpcServer {
     cancel: CancellationToken,
     accept_task: Option<JoinHandle<()>>,
+    permits: Arc<Semaphore>,
     guard: Option<OwnedSocketGuard>,
 }
 
 impl AiIpcServer {
-    pub async fn shutdown(&mut self) {
+    pub async fn stop_accepting(&mut self) {
         self.cancel.cancel();
         if let Some(task) = self.accept_task.take() {
             let _ = task.await;
         }
         self.guard.take();
+    }
+
+    pub async fn drain_clients(&mut self) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.permits
+                .acquire_many(MAX_CONCURRENT_IPC_CLIENTS as u32),
+        )
+        .await;
     }
 }
 
@@ -674,6 +684,7 @@ pub(in crate::service) fn start_ipc_server(
         let cancel = parent_cancel.child_token();
         let loop_cancel = cancel.clone();
         let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
+        let accept_permits = permits.clone();
         let euid = current_euid();
         let accept_task = tokio::spawn(async move {
             loop {
@@ -691,7 +702,7 @@ pub(in crate::service) fn start_ipc_server(
                 if cred.uid() != euid {
                     continue;
                 }
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                let Ok(permit) = accept_permits.clone().try_acquire_owned() else {
                     continue;
                 };
                 let tx = tx.clone();
@@ -707,6 +718,7 @@ pub(in crate::service) fn start_ipc_server(
             AiIpcServer {
                 cancel,
                 accept_task: Some(accept_task),
+                permits,
                 guard: Some(guard),
             },
             rx,
@@ -719,6 +731,7 @@ pub(in crate::service) fn start_ipc_server(
         let cancel = parent_cancel.child_token();
         let loop_cancel = cancel.clone();
         let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
+        let accept_permits = permits.clone();
         let handshake_permits = Arc::new(Semaphore::new(MAX_UNAUTHENTICATED_HANDSHAKES));
         let expected_token = Arc::<str>::from(token);
         let accept_task = tokio::spawn(async move {
@@ -740,7 +753,7 @@ pub(in crate::service) fn start_ipc_server(
                 let tx = tx.clone();
                 let conn_cancel = loop_cancel.clone();
                 let tok = expected_token.clone();
-                let client_permits = permits.clone();
+                let client_permits = accept_permits.clone();
                 tokio::spawn(async move {
                     let (r, w) = TcpStream::into_split(stream);
                     let _ = serve_ipc_split(
@@ -759,6 +772,7 @@ pub(in crate::service) fn start_ipc_server(
             AiIpcServer {
                 cancel,
                 accept_task: Some(accept_task),
+                permits,
                 guard: Some(guard),
             },
             rx,
@@ -860,7 +874,7 @@ where
         encoded.push(b'\n');
         tokio::time::timeout(IPC_IO_TIMEOUT, writer_half.write_all(&encoded)).await??;
         tokio::time::timeout(IPC_IO_TIMEOUT, writer_half.flush()).await??;
-        if over_limit {
+        if over_limit || cancel.is_cancelled() {
             return Ok(());
         }
     }

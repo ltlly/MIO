@@ -172,11 +172,15 @@ impl State {
             }
         }
         self.cancel.cancel();
-        if let Some(mut ipc_server) = self.ai_ipc.server.take() {
-            ipc_server.shutdown().await;
+        let mut ipc_server = self.ai_ipc.server.take();
+        if let Some(server) = ipc_server.as_mut() {
+            server.stop_accepting().await;
         }
         self.ai_ipc.rx = None;
         self.stop_ipc_jobs().await;
+        if let Some(server) = ipc_server.as_mut() {
+            server.drain_clients().await;
+        }
         // Shutdown must still persist terminal states after query cancellation.
         self.store.cancel_queries_with(CancellationToken::new());
         let result = Box::pin(self.stop_resources()).await;
