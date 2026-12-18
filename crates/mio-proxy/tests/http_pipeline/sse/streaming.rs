@@ -1,7 +1,16 @@
 use super::*;
 async fn stream_roundtrip(tls: bool, ingress_h2: bool, egress_h2: bool, stop: bool) {
     let mut origin = SseOrigin::start(tls.then_some(egress_h2), None).await;
-    let (mut proxy, ca, mut events) = start_proxy(&origin, |_| {}, 64).await;
+    let (mut proxy, ca, mut events) = start_proxy(
+        &origin,
+        |config| {
+            if !ingress_h2 && egress_h2 {
+                config.http.default_to_http2 = true;
+            }
+        },
+        64,
+    )
+    .await;
     let mut client = SseClient::start(proxy.address(), origin.url(), ca, tls, ingress_h2);
     match origin.next().await {
         OriginEvent::Request { version, alpn, .. } => {

@@ -115,7 +115,13 @@ fn proxy_message_transform_rejects_missing_actual_response_without_mutation() {
     record.response = None;
     let original = record.clone();
     for (rules, messages) in [
-        (Vec::new(), crate::ProxyMessageSettings::default()),
+        (
+            Vec::new(),
+            crate::ProxyMessageSettings {
+                unpack_compressed_responses: true,
+                ..Default::default()
+            },
+        ),
         (
             vec![rule],
             crate::ProxyMessageSettings {

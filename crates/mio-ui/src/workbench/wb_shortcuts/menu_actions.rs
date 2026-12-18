@@ -352,15 +352,21 @@ impl Workbench {
                 return;
             }
         };
-        let Ok(raw_utf8) = std::str::from_utf8(&bytes) else {
+        let formatted = if let Ok(pretty) = mio_core::format_pretty_message(&bytes) {
+            pretty
+        } else if let Ok(raw_utf8) = std::str::from_utf8(&bytes) {
+            raw_utf8.to_owned()
+        } else if let Some(decompressed) = mio_core::decompress_http_message_for_display(&bytes)
+            && let Ok(text) = std::str::from_utf8(&decompressed)
+        {
+            text.to_owned()
+        } else {
             self.fail(
                 "消息包含非 UTF-8 二进制字节，无法复制美化报文；请切换到 Hex 视图复制。",
                 cx,
             );
             return;
         };
-        let formatted =
-            mio_core::format_pretty_message(&bytes).unwrap_or_else(|_| raw_utf8.to_owned());
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(formatted));
         self.error = None;
         self.status = "已复制美化报文到剪贴板。".into();

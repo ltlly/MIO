@@ -187,16 +187,26 @@ fn proxy_message_unpack_settings_transform_real_bodies_before_matching_and_never
         .unwrap()
         .should_intercept()
     );
+    assert!(
+        build_flow_transform(Vec::new(), crate::ProxyMessageSettings::default())
+            .unwrap()
+            .is_none()
+    );
     let off = crate::ProxyMessageSettings {
         unpack_compressed_requests: false,
         unpack_compressed_responses: false,
         ..Default::default()
     };
     assert!(build_flow_transform(Vec::new(), off).unwrap().is_none());
-    let default_transform =
-        build_flow_transform(Vec::new(), crate::ProxyMessageSettings::default())
-            .unwrap()
-            .unwrap();
+    let default_transform = build_flow_transform(
+        Vec::new(),
+        crate::ProxyMessageSettings {
+            unpack_compressed_responses: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         default_transform(&record, false, false, &cancel, limits).unwrap(),
         mio_proxy::FlowTransformOutput::Unchanged
@@ -271,6 +281,41 @@ fn proxy_message_unpack_settings_transform_real_bodies_before_matching_and_never
     let unchanged_bad = bad.clone();
     assert!(default_transform(&bad, true, false, &cancel, limits).is_err());
     assert_eq!(bad, unchanged_bad);
+
+    let mut unsupported_resp = original.clone();
+    unsupported_resp.response.as_mut().unwrap().headers = vec![
+        Header {
+            name: "Content-Encoding".into(),
+            value: b"UTF-8".to_vec(),
+        },
+        Header {
+            name: "Content-Length".into(),
+            value: b"5".to_vec(),
+        },
+    ];
+    unsupported_resp.response.as_mut().unwrap().body = b"hello".to_vec();
+    assert_eq!(
+        default_transform(&unsupported_resp, true, false, &cancel, limits).unwrap(),
+        mio_proxy::FlowTransformOutput::Unchanged
+    );
+
+    let mut unsupported_req = original.clone();
+    unsupported_req.request.headers = vec![
+        Header {
+            name: "Content-Encoding".into(),
+            value: b"custom-x".to_vec(),
+        },
+        Header {
+            name: "Content-Length".into(),
+            value: b"5".to_vec(),
+        },
+    ];
+    unsupported_req.request.body = b"hello".to_vec();
+    assert_eq!(
+        request_transform(&unsupported_req, false, false, &cancel, limits).unwrap(),
+        mio_proxy::FlowTransformOutput::Unchanged
+    );
+
     let cancelled = original.clone();
     cancel.cancel();
     assert!(matches!(

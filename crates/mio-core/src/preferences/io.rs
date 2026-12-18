@@ -81,6 +81,14 @@ pub(super) fn validate_loaded_preferences(preferences: &UserPreferences) -> Resu
     preferences.message_editor.validate()?;
     preferences.misc.validate()?;
     validate_tls_certificates(&preferences.custom_ca_ders)?;
+    if let Some(preset_id) = &preferences.preferred_ca_preset {
+        ensure!(
+            !preset_id.trim().is_empty()
+                && preset_id.len() <= 128
+                && !preset_id.chars().any(char::is_control),
+            "内置 CA 预设标识无效；原文件未修改"
+        );
+    }
     if let Some(default_config) = &preferences.startup.default_config {
         validate_startup_config(default_config)?;
     }

@@ -136,17 +136,22 @@ pub(crate) fn build_flow_transform_with_scope_and_provenance(
                 let mut staged_dedup_plugins: Vec<String> = Vec::new();
                 let mut changed = false;
 
-                if unpack_requests
-                    && let Some(request) =
-                        unpack_request(&record.request, limits.1, cancel, limits.0)
-                            .map_err(|error| intercept_control_error(error.into()))?
-                {
-                    if tracker.is_some() {
-                        staged_req_steps
-                            .push((crate::ProvenanceActor::UnpackCompressed, request.clone()));
+                if unpack_requests {
+                    match unpack_request(&record.request, limits.1, cancel, limits.0) {
+                        Ok(Some(request)) => {
+                            if tracker.is_some() {
+                                staged_req_steps.push((
+                                    crate::ProvenanceActor::UnpackCompressed,
+                                    request.clone(),
+                                ));
+                            }
+                            working_req = Some(request);
+                            changed = true;
+                        }
+                        Ok(None) => {}
+                        Err(error) if error.is_unsupported_coding() => {}
+                        Err(error) => return Err(intercept_control_error(error.into())),
                     }
-                    working_req = Some(request);
-                    changed = true;
                 }
 
                 let cur_url = &working_req.as_ref().unwrap_or(&record.request).url;
@@ -240,23 +245,28 @@ pub(crate) fn build_flow_transform_with_scope_and_provenance(
                 let mut staged_resp_steps: Vec<(crate::ProvenanceActor, HttpResponse)> = Vec::new();
                 let mut changed = false;
 
-                if !response_head_only
-                    && unpack_responses
-                    && let Some(response) = unpack_response(
+                if !response_head_only && unpack_responses {
+                    match unpack_response(
                         initial_resp,
                         &record.request.method,
                         limits.1,
                         cancel,
                         limits.0,
-                    )
-                    .map_err(|error| intercept_control_error(error.into()))?
-                {
-                    if tracker.is_some() {
-                        staged_resp_steps
-                            .push((crate::ProvenanceActor::UnpackCompressed, response.clone()));
+                    ) {
+                        Ok(Some(response)) => {
+                            if tracker.is_some() {
+                                staged_resp_steps.push((
+                                    crate::ProvenanceActor::UnpackCompressed,
+                                    response.clone(),
+                                ));
+                            }
+                            working_resp = Some(response);
+                            changed = true;
+                        }
+                        Ok(None) => {}
+                        Err(error) if error.is_unsupported_coding() => {}
+                        Err(error) => return Err(intercept_control_error(error.into())),
                     }
-                    working_resp = Some(response);
-                    changed = true;
                 }
 
                 if !response_modification.is_default() {

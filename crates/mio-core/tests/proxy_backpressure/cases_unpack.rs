@@ -14,8 +14,9 @@ async fn response_cookie_body_relations_preserve_gzip_and_do_not_negate_decoder_
         let (runtime, mut client) = Runtime::start().unwrap();
         let Event::ProjectOpened { project, mut workspace, .. } = event(&mut client, |event| matches!(event, Event::ProjectOpened { .. })).await else { unreachable!() };
         assert!(!workspace.proxy_messages.unpack_compressed_requests);
-        assert!(workspace.proxy_messages.unpack_compressed_responses);
+        assert!(!workspace.proxy_messages.unpack_compressed_responses);
         workspace.revision += 1;
+        workspace.proxy_messages.unpack_compressed_responses = true;
         workspace.proxy_interception.request.enabled = false;
         workspace.proxy_interception.response.enabled = true;
         workspace.proxy_interception.response.rules = vec![

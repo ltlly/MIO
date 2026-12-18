@@ -54,7 +54,7 @@ impl Default for ProxyHttpConfig {
     fn default() -> Self {
         Self {
             enable_http2: true,
-            default_to_http2: true,
+            default_to_http2: false,
             use_http10_in_requests: false,
             use_http10_in_responses: false,
             http1_keep_alive: true,

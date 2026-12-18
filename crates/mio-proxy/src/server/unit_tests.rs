@@ -514,6 +514,29 @@ fn tunnel_prefix_classifier_and_authority_formatter_handle_edge_cases() {
         b"ABCDEFGHIJKLMNOPQ"
     ));
 
+    assert!(listener::looks_like_tls_client_hello_prefix(&[0x16]));
+    assert!(listener::looks_like_tls_client_hello_prefix(&[0x16, 0x03]));
+    assert!(listener::looks_like_tls_client_hello_prefix(&[0x16, 0x03, 0x01]));
+    assert!(listener::looks_like_tls_client_hello_prefix(&[
+        0x16, 0x03, 0x01, 0x02, 0x00, 0x01
+    ]));
+    assert!(listener::looks_like_tls_client_hello_prefix(&[
+        0x16, 0x03, 0x03, 0x00, 0x80, 0x01
+    ]));
+    assert!(!listener::looks_like_tls_client_hello_prefix(b""));
+    assert!(!listener::looks_like_tls_client_hello_prefix(b"\x01\x02\x03\x04RAW\n"));
+    assert!(!listener::looks_like_tls_client_hello_prefix(&[0x16, 0x00, 0x01]));
+    assert!(!listener::looks_like_tls_client_hello_prefix(&[0x16, 0x03, 0x09]));
+    assert!(!listener::looks_like_tls_client_hello_prefix(&[
+        0x16, 0x03, 0x01, 0x00, 0x00, 0x01
+    ]));
+    assert!(!listener::looks_like_tls_client_hello_prefix(&[
+        0x16, 0x03, 0x01, 0x00, 0x20, 0x02
+    ]));
+    assert!(!listener::looks_like_tls_client_hello_prefix(&[
+        0x80, 0x02, 0x00, 0x01, 0x00, 0x00
+    ]));
+
     assert_eq!(
         listener::format_tunnel_authority("localhost", 443, 443),
         "localhost"

@@ -27,10 +27,10 @@ pub use download::{
     DownloadConfig, DownloadOutcome, DownloadRouteResolver, DownloadSink, download_to_sink,
     download_to_writer,
 };
-pub(crate) use exchange::{exchange, exchange_with_metrics};
+pub(crate) use exchange::{IngressFingerprintHints, exchange, exchange_with_metrics};
 #[cfg(test)]
 use send::{collect_response, send_owned};
-pub(crate) use send::exchange_model_with_auth;
+pub(crate) use send::{exchange_model_with_auth, exchange_model_with_auth_and_hints};
 pub use send::{prepare_send, send, send_streaming};
 pub use websocket::send_websocket;
 pub(crate) use websocket::{validate_websocket_payload, websocket_config, websocket_outgoing_message};

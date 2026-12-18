@@ -150,7 +150,7 @@ where
 {
     let parsed_host: Host = crate::route::strip_host_brackets(host)
         .parse()
-        .map_err(|_| ProxyError::invalid("SOCKS5 透传目标主机无效"))?;
+        .map_err(|_| ProxyError::invalid("透传目标主机无效"))?;
     let cancel = state.cancel.child_token();
     let _cancel_guard = cancel.clone().drop_guard();
     let mut egress =

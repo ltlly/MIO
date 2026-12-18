@@ -166,10 +166,11 @@ impl State {
                     .flatten();
                 let request_raw_text =
                     Some(String::from_utf8_lossy(&request_to_raw(&record.request)).into_owned());
-                let response_raw_text = record
-                    .response
-                    .as_ref()
-                    .map(|r| String::from_utf8_lossy(&response_to_raw(r)).into_owned());
+                let response_raw_text = record.response.as_ref().map(|r| {
+                    let raw = response_to_raw(r);
+                    let display = crate::decompress_http_message_for_display(&raw).unwrap_or(raw);
+                    String::from_utf8_lossy(&display).into_owned()
+                });
                 let _ = done
                     .reply
                     .send(AiIpcEnvelope::ok(AiIpcPayload::FlowsGet(Box::new(
@@ -435,10 +436,11 @@ impl State {
             .flow_number_for(resolved_id, &recovery)?;
         let request_raw_text =
             Some(String::from_utf8_lossy(&request_to_raw(&record.request)).into_owned());
-        let response_raw_text = record
-            .response
-            .as_ref()
-            .map(|r| String::from_utf8_lossy(&response_to_raw(r)).into_owned());
+        let response_raw_text = record.response.as_ref().map(|r| {
+            let raw = response_to_raw(r);
+            let display = crate::decompress_http_message_for_display(&raw).unwrap_or(raw);
+            String::from_utf8_lossy(&display).into_owned()
+        });
         Ok(AiIpcPayload::FlowsGet(Box::new(AiIpcFlowDetail {
             number,
             tab_id: None,
@@ -830,7 +832,7 @@ impl State {
         let trimmed = preset_id.trim();
         if trimmed.eq_ignore_ascii_case("auto") {
             let local_ca = self.local_authority().await?;
-            self.proxy.preferred_ca_preset = None;
+            self.set_preferred_ca_preset(None).await;
             let (primary, fallbacks) = self.build_authority_pool_from_local(local_ca.clone()).await?;
             for proxy in self.proxy.handles() {
                 proxy.set_authority_pool(primary.clone(), fallbacks.clone());
@@ -851,7 +853,7 @@ impl State {
         }
         let preset = resolve_ca_preset(trimmed)?;
         let local_ca = self.local_authority().await?;
-        self.proxy.preferred_ca_preset = Some(preset);
+        self.set_preferred_ca_preset(Some(preset)).await;
         let (primary, fallbacks) = self.build_authority_pool_from_local(local_ca).await?;
         for proxy in self.proxy.handles() {
             proxy.set_authority_pool(primary.clone(), fallbacks.clone());

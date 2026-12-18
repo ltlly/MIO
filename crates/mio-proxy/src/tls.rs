@@ -286,6 +286,104 @@ fn resolve_ring_cipher_suite(
     }
 }
 
+fn ring_cipher_suite_by_id(id: u16) -> Option<(TlsVersion, rustls::SupportedCipherSuite)> {
+    use rustls::crypto::ring::cipher_suite;
+    match id {
+        0x1301 => Some((TlsVersion::Tls13, cipher_suite::TLS13_AES_128_GCM_SHA256)),
+        0x1302 => Some((TlsVersion::Tls13, cipher_suite::TLS13_AES_256_GCM_SHA384)),
+        0x1303 => Some((
+            TlsVersion::Tls13,
+            cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        )),
+        0xc02b => Some((
+            TlsVersion::Tls12,
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        )),
+        0xc02c => Some((
+            TlsVersion::Tls12,
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        )),
+        0xcca9 => Some((
+            TlsVersion::Tls12,
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        )),
+        0xc02f => Some((
+            TlsVersion::Tls12,
+            cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        )),
+        0xc030 => Some((
+            TlsVersion::Tls12,
+            cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        )),
+        0xcca8 => Some((
+            TlsVersion::Tls12,
+            cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        )),
+        _ => None,
+    }
+}
+
+fn ring_kx_group_by_id(id: u16) -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
+    use rustls::crypto::ring::kx_group;
+    match id {
+        0x001d => Some(kx_group::X25519),
+        0x0017 => Some(kx_group::SECP256R1),
+        0x0018 => Some(kx_group::SECP384R1),
+        _ => None,
+    }
+}
+
+/// Relative TLS cipher suite, key-exchange group, and protocol-version preferences
+/// observed from the incoming client's `ClientHello`, used to mirror preferences
+/// onto outbound upstream TLS handshakes within `rustls + ring`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ClientTlsFingerprintHint {
+    pub(crate) cipher_suites: Vec<u16>,
+    pub(crate) kx_groups: Vec<u16>,
+    pub(crate) offers_tls13: bool,
+    pub(crate) offers_tls12: bool,
+}
+
+impl ClientTlsFingerprintHint {
+    pub(crate) fn from_client_hello(hello: &rustls::server::ClientHello<'_>) -> Option<Self> {
+        let mut cipher_suites = Vec::new();
+        let mut offers_tls13 = false;
+        let mut offers_tls12 = false;
+        for suite in hello.cipher_suites() {
+            let code = u16::from(*suite);
+            if is_grease_u16(code) || matches!(code, 0x00ff | 0x5600) {
+                continue;
+            }
+            if (0x1301..=0x1305).contains(&code) {
+                offers_tls13 = true;
+            } else {
+                offers_tls12 = true;
+            }
+            if ring_cipher_suite_by_id(code).is_some() && !cipher_suites.contains(&code) {
+                cipher_suites.push(code);
+            }
+        }
+        let mut kx_groups = Vec::new();
+        if let Some(groups) = hello.named_groups() {
+            for group in groups {
+                let code = u16::from(*group);
+                if ring_kx_group_by_id(code).is_some() && !kx_groups.contains(&code) {
+                    kx_groups.push(code);
+                }
+            }
+        }
+        if cipher_suites.is_empty() && kx_groups.is_empty() && !offers_tls13 && !offers_tls12 {
+            return None;
+        }
+        Some(Self {
+            cipher_suites,
+            kx_groups,
+            offers_tls13,
+            offers_tls12,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum UpstreamTlsProtocolMode {
     #[default]
@@ -1219,6 +1317,16 @@ impl AutoCaSelectorState {
             self.hosts.remove(pos);
         }
     }
+
+    fn verified_for_peer_ip(&self, peer_ip: IpAddr, count: usize) -> Option<usize> {
+        self.clients
+            .iter()
+            .rev()
+            .find(|(k, entry)| {
+                k.peer_ip == peer_ip && entry.verified_idx.is_some_and(|idx| idx < count)
+            })
+            .and_then(|(_, entry)| entry.verified_idx)
+    }
 }
 
 fn first_untried_candidate(len: usize, rejected_mask: u64, hint: Option<usize>) -> usize {
@@ -1327,10 +1435,20 @@ impl MitmAuthorityPool {
             tls_profile_hash: client_hello_profile_hash(hello),
         };
         let ca_hint = match_certificate_authorities_hint(&self.authorities, hello);
+        self.select_for_client_key(client_key, ca_hint, &host_key)
+    }
+
+    fn select_for_client_key(
+        &self,
+        client_key: ClientCaKey,
+        ca_hint: Option<usize>,
+        host_key: &str,
+    ) -> (MitmAuthority, SelectedCaAttempt) {
+        let count = self.authorities.len();
         let now = Instant::now();
         let mut state = crate::lock_unpoison(&self.selector);
         let generation = state.generation;
-        let chosen = if let Some(host_entry) = state.get_host_mut(client_key, &host_key) {
+        let chosen = if let Some(host_entry) = state.get_host_mut(client_key, host_key) {
             if host_entry
                 .exhausted_at
                 .is_some_and(|t| now.saturating_duration_since(t) >= AUTO_CA_EXHAUSTED_COOLDOWN)
@@ -1359,7 +1477,13 @@ impl MitmAuthorityPool {
                 first_untried_candidate(count, client_entry.rejected_mask, ca_hint)
             }
         } else {
-            ca_hint.unwrap_or(0)
+            ca_hint
+                .or_else(|| {
+                    (!client_key.peer_ip.is_loopback())
+                        .then(|| state.verified_for_peer_ip(client_key.peer_ip, count))
+                        .flatten()
+                })
+                .unwrap_or(0)
         };
         drop(state);
         (
@@ -1367,7 +1491,7 @@ impl MitmAuthorityPool {
             SelectedCaAttempt {
                 generation,
                 client_key,
-                target_host: host_key,
+                target_host: host_key.to_owned(),
                 candidate_index: chosen,
                 candidate_count: count,
             },
@@ -1508,6 +1632,7 @@ impl MitmAuthorityPool {
         peer_ip: IpAddr,
         options: &ListenerTlsOptions,
         observed_sni: Arc<std::sync::Mutex<Option<String>>>,
+        observed_client_tls: Arc<std::sync::Mutex<Option<ClientTlsFingerprintHint>>>,
         selected_attempt: Arc<std::sync::Mutex<Option<SelectedCaAttempt>>>,
     ) -> TlsServerConfig {
         let name = crate::route::normalize_host(host);
@@ -1522,6 +1647,7 @@ impl MitmAuthorityPool {
             fallback_host: name,
             enforce_sni_match,
             observed_sni,
+            observed_client_tls,
             selected_attempt,
         }))
     }
@@ -1532,6 +1658,7 @@ impl MitmAuthorityPool {
         options: ListenerTlsOptions,
         fallback_host: String,
         observed_sni: Arc<std::sync::Mutex<Option<String>>>,
+        observed_client_tls: Arc<std::sync::Mutex<Option<ClientTlsFingerprintHint>>>,
         selected_attempt: Arc<std::sync::Mutex<Option<SelectedCaAttempt>>>,
     ) -> TlsServerConfig {
         TlsServerConfig::new().with_dynamic_config(Arc::new(DynamicMitmCertificate {
@@ -1542,6 +1669,7 @@ impl MitmAuthorityPool {
             fallback_host: crate::route::normalize_host(&fallback_host),
             enforce_sni_match: false,
             observed_sni,
+            observed_client_tls,
             selected_attempt,
         }))
     }
@@ -1643,6 +1771,7 @@ struct DynamicMitmCertificate {
     fallback_host: String,
     enforce_sni_match: bool,
     observed_sni: Arc<std::sync::Mutex<Option<String>>>,
+    observed_client_tls: Arc<std::sync::Mutex<Option<ClientTlsFingerprintHint>>>,
     selected_attempt: Arc<std::sync::Mutex<Option<SelectedCaAttempt>>>,
 }
 
@@ -1651,6 +1780,8 @@ impl DynamicConfigProvider for DynamicMitmCertificate {
         &self,
         hello: rustls::server::ClientHello<'_>,
     ) -> Result<Arc<ServerConfig>, rama::error::BoxError> {
+        *crate::lock_unpoison(&self.observed_client_tls) =
+            ClientTlsFingerprintHint::from_client_hello(&hello);
         let sni = hello
             .server_name()
             .map(crate::route::normalize_host)
@@ -1841,6 +1972,7 @@ pub(crate) struct ClientTlsCacheKey {
     pub(crate) options: UpstreamTlsOptions,
     pub(crate) client_cert_sha256: Option<[u8; 32]>,
     pub(crate) store_server_cert_chain: bool,
+    pub(crate) client_tls_hint: Option<ClientTlsFingerprintHint>,
 }
 
 struct CachedClientTls {
@@ -1914,7 +2046,16 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCustomCertVerifier {
 
 fn build_custom_root_store(
     trust: &UpstreamTls,
-) -> Result<rustls::RootCertStore, ProxyError> {
+) -> Result<Arc<rustls::RootCertStore>, ProxyError> {
+    if matches!(trust, UpstreamTls::System) {
+        static SYSTEM_ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
+        return Ok(Arc::clone(SYSTEM_ROOTS.get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            let anchors = rama::crypto::native_certs::shared_native_trust_anchors();
+            let (_, _) = roots.add_parsable_certificates(anchors.iter().cloned());
+            Arc::new(roots)
+        })));
+    }
     let mut roots = rustls::RootCertStore::empty();
     let include_system = match trust {
         UpstreamTls::System => true,
@@ -1935,7 +2076,134 @@ fn build_custom_root_store(
         let anchors = rama::crypto::native_certs::shared_native_trust_anchors();
         let (_, _) = roots.add_parsable_certificates(anchors.iter().cloned());
     }
-    Ok(roots)
+    Ok(Arc::new(roots))
+}
+
+fn resolve_mirrored_ring_provider(
+    explicit_versions: Option<&[TlsVersion]>,
+    hint: &ClientTlsFingerprintHint,
+) -> Option<(
+    rustls::crypto::CryptoProvider,
+    Vec<&'static rustls::SupportedProtocolVersion>,
+)> {
+    use rustls::crypto::ring::cipher_suite;
+
+    let mut versions = if let Some(explicit) = explicit_versions {
+        explicit.to_vec()
+    } else {
+        match (hint.offers_tls13, hint.offers_tls12) {
+            (true, true) | (false, false) => vec![TlsVersion::Tls13, TlsVersion::Tls12],
+            (true, false) => vec![TlsVersion::Tls13],
+            (false, true) => vec![TlsVersion::Tls12],
+        }
+    };
+    let mut suites = Vec::with_capacity(hint.cipher_suites.len());
+    let mut has_tls13 = false;
+    let mut has_tls12 = false;
+    for &id in &hint.cipher_suites {
+        if let Some((proto, suite)) = ring_cipher_suite_by_id(id)
+            && versions.contains(&proto)
+            && !suites.contains(&suite)
+        {
+            match proto {
+                TlsVersion::Tls13 => has_tls13 = true,
+                TlsVersion::Tls12 => has_tls12 = true,
+            }
+            suites.push(suite);
+        }
+    }
+    if versions.contains(&TlsVersion::Tls13)
+        && !has_tls13
+        && (hint.offers_tls13 || explicit_versions.is_some())
+    {
+        suites.extend_from_slice(&[
+            cipher_suite::TLS13_AES_128_GCM_SHA256,
+            cipher_suite::TLS13_AES_256_GCM_SHA384,
+            cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ]);
+        has_tls13 = true;
+    }
+    if versions.contains(&TlsVersion::Tls12)
+        && !has_tls12
+        && (hint.offers_tls12 || explicit_versions.is_some())
+    {
+        suites.extend_from_slice(&[
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        ]);
+        has_tls12 = true;
+    }
+    versions.retain(|version| match version {
+        TlsVersion::Tls13 => has_tls13,
+        TlsVersion::Tls12 => has_tls12,
+    });
+    if suites.is_empty() || versions.is_empty() {
+        return None;
+    }
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = suites;
+    let mirrored_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = hint
+        .kx_groups
+        .iter()
+        .filter_map(|&id| ring_kx_group_by_id(id))
+        .collect();
+    if !mirrored_groups.is_empty() {
+        provider.kx_groups = mirrored_groups;
+    }
+    let rustls_versions = versions
+        .into_iter()
+        .map(|v| match v {
+            TlsVersion::Tls13 => &rustls::version::TLS13,
+            TlsVersion::Tls12 => &rustls::version::TLS12,
+        })
+        .collect();
+    Some((provider, rustls_versions))
+}
+
+fn apply_ring_provider_override(
+    config: TlsClientConfig,
+    trust: &UpstreamTls,
+    provider: rustls::crypto::CryptoProvider,
+    rustls_versions: Vec<&'static rustls::SupportedProtocolVersion>,
+    disable_resumption: bool,
+) -> Result<TlsClientConfig, ProxyError> {
+    let provider = Arc::new(provider);
+    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match trust {
+        UpstreamTls::Insecure => Arc::new(InsecureCustomCertVerifier(
+            provider
+                .signature_verification_algorithms
+                .supported_schemes(),
+        )),
+        UpstreamTls::System | UpstreamTls::CustomRoots { .. } => {
+            let roots = build_custom_root_store(trust)?;
+            rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
+                .build()
+                .map_err(ProxyError::tls)?
+        }
+    };
+    Ok(config.with_modify_rustls_config(move |incoming| {
+        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&rustls_versions)
+            .map_err(rama::error::BoxError::from)?;
+        let mut next = builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_client_cert_resolver(incoming.client_auth_cert_resolver);
+        next.alpn_protocols = incoming.alpn_protocols;
+        next.key_log = incoming.key_log;
+        next.enable_sni = incoming.enable_sni;
+        next.enable_secret_extraction = incoming.enable_secret_extraction;
+        if disable_resumption {
+            next.resumption = rustls::client::Resumption::disabled();
+        } else {
+            next.resumption = incoming.resumption;
+        }
+        Ok(next)
+    }))
 }
 
 fn build_tls_client_config(
@@ -1944,6 +2212,7 @@ fn build_tls_client_config(
     options: &UpstreamTlsOptions,
     client_identity: Option<&crate::ParsedClientIdentity>,
     store_server_cert_chain: bool,
+    client_tls_hint: Option<&ClientTlsFingerprintHint>,
 ) -> Result<TlsClientConfig, ProxyError> {
     trust.validate()?;
     let tls_versions = options.resolved_tls_versions()?;
@@ -1992,7 +2261,6 @@ fn build_tls_client_config(
     if options.protocol_mode == UpstreamTlsProtocolMode::Custom && !custom_suites.is_empty() {
         let mut provider = rustls::crypto::ring::default_provider();
         provider.cipher_suites = custom_suites;
-        let provider = Arc::new(provider);
         let rustls_versions: Vec<&'static rustls::SupportedProtocolVersion> = tls_versions
             .unwrap_or_else(|| vec![TlsVersion::Tls13, TlsVersion::Tls12])
             .into_iter()
@@ -2001,38 +2269,27 @@ fn build_tls_client_config(
                 TlsVersion::Tls12 => &rustls::version::TLS12,
             })
             .collect();
-        let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match trust {
-            UpstreamTls::Insecure => Arc::new(InsecureCustomCertVerifier(
-                provider.signature_verification_algorithms.supported_schemes(),
-            )),
-            UpstreamTls::System | UpstreamTls::CustomRoots { .. } => {
-                let roots = build_custom_root_store(trust)?;
-                rustls::client::WebPkiServerVerifier::builder_with_provider(
-                    Arc::new(roots),
-                    provider.clone(),
-                )
-                .build()
-                .map_err(ProxyError::tls)?
-            }
-        };
-        let disable_resumption = options.disable_session_resume;
-        config = config.with_modify_rustls_config(move |incoming| {
-            let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_protocol_versions(&rustls_versions)
-                .map_err(rama::error::BoxError::from)?;
-            let mut next = builder
-                .dangerous()
-                .with_custom_certificate_verifier(verifier.clone())
-                .with_client_cert_resolver(incoming.client_auth_cert_resolver);
-            next.alpn_protocols = incoming.alpn_protocols;
-            next.key_log = incoming.key_log;
-            if disable_resumption {
-                next.resumption = rustls::client::Resumption::disabled();
-            } else {
-                next.resumption = incoming.resumption;
-            }
-            Ok(next)
-        });
+        config = apply_ring_provider_override(
+            config,
+            trust,
+            provider,
+            rustls_versions,
+            options.disable_session_resume,
+        )?;
+    } else if matches!(
+        options.protocol_mode,
+        UpstreamTlsProtocolMode::Default | UpstreamTlsProtocolMode::AllSupported
+    ) && let Some(hint) = client_tls_hint
+        && let Some((provider, rustls_versions)) =
+            resolve_mirrored_ring_provider(tls_versions.as_deref(), hint)
+    {
+        config = apply_ring_provider_override(
+            config,
+            trust,
+            provider,
+            rustls_versions,
+            options.disable_session_resume,
+        )?;
     } else if options.disable_session_resume {
         config = config.with_modify_rustls_config(|mut cfg| {
             cfg.resumption = rustls::client::Resumption::disabled();
@@ -2065,8 +2322,31 @@ impl UpstreamTls {
         client_identity: Option<&crate::ParsedClientIdentity>,
         store_server_cert_chain: bool,
     ) -> Result<(TlsClientConfig, ClientTlsCacheKey), ProxyError> {
+        self.config_and_key_with_hint(
+            version,
+            options,
+            client_identity,
+            store_server_cert_chain,
+            None,
+        )
+    }
+
+    pub(crate) fn config_and_key_with_hint(
+        &self,
+        version: Option<mio_plugin_api::HttpVersion>,
+        options: &UpstreamTlsOptions,
+        client_identity: Option<&crate::ParsedClientIdentity>,
+        store_server_cert_chain: bool,
+        client_tls_hint: Option<&ClientTlsFingerprintHint>,
+    ) -> Result<(TlsClientConfig, ClientTlsCacheKey), ProxyError> {
         options.validate()?;
         let alpn = ClientAlpnMode::from_http_version(version);
+        let effective_hint = matches!(
+            options.protocol_mode,
+            UpstreamTlsProtocolMode::Default | UpstreamTlsProtocolMode::AllSupported
+        )
+        .then(|| client_tls_hint.cloned())
+        .flatten();
         let trust_key = match self {
             Self::System => TrustModeKey::System,
             Self::Insecure => TrustModeKey::Insecure,
@@ -2087,6 +2367,7 @@ impl UpstreamTls {
             options: options.clone(),
             client_cert_sha256: client_identity.map(hash_client_identity),
             store_server_cert_chain,
+            client_tls_hint: effective_hint.clone(),
         };
         {
             let mut cache = crate::lock_unpoison(client_tls_cache());
@@ -2103,6 +2384,7 @@ impl UpstreamTls {
             options,
             client_identity,
             store_server_cert_chain,
+            effective_hint.as_ref(),
         )?;
         {
             let mut cache = crate::lock_unpoison(client_tls_cache());
@@ -2839,5 +3121,133 @@ mod tests {
         assert_eq!(crate::route::normalize_host("[0:0:0:0:0:0:0:1]"), "::1");
         assert_eq!(crate::route::normalize_host("[::1]"), "::1");
         assert_eq!(crate::route::normalize_host("EXAMPLE.INVALID."), "example.invalid");
+    }
+
+    #[test]
+    fn client_tls_fingerprint_hint_mirrors_ciphers_groups_and_versions() {
+        for id in [
+            0x1301u16, 0x1302, 0x1303, 0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8,
+        ] {
+            let (_, suite) = ring_cipher_suite_by_id(id).expect("ring suite id");
+            assert_eq!(u16::from(suite.suite()), id);
+        }
+        for id in [0x001du16, 0x0017, 0x0018] {
+            let group = ring_kx_group_by_id(id).expect("ring kx group id");
+            assert_eq!(u16::from(group.name()), id);
+        }
+        assert!(is_grease_u16(0x0a0a));
+        assert!(is_grease_u16(0x1a1a));
+        assert!(is_grease_u16(0xfafa));
+        assert!(!is_grease_u16(0x1a2a));
+        assert!(!is_grease_u16(0x1301));
+        assert!(!is_grease_u16(0x00ff));
+
+        // 1. Modern client preferring AES-128 before AES-256 and SECP256R1 before X25519
+        let hint = ClientTlsFingerprintHint {
+            cipher_suites: vec![0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f],
+            kx_groups: vec![0x0017, 0x001d],
+            offers_tls13: true,
+            offers_tls12: true,
+        };
+        let (provider, versions) =
+            resolve_mirrored_ring_provider(None, &hint).expect("mirrored provider");
+        let suite_ids: Vec<u16> = provider
+            .cipher_suites
+            .iter()
+            .map(|s| u16::from(s.suite()))
+            .collect();
+        assert_eq!(suite_ids, vec![0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f]);
+        let group_ids: Vec<u16> = provider
+            .kx_groups
+            .iter()
+            .map(|g| u16::from(g.name()))
+            .collect();
+        assert_eq!(group_ids, vec![0x0017, 0x001d]);
+        assert_eq!(versions.len(), 2);
+
+        // 2. TLS 1.2-only client stays TLS 1.2 upstream
+        let tls12_hint = ClientTlsFingerprintHint {
+            cipher_suites: vec![0xc02f, 0xc02b],
+            kx_groups: vec![0x0017],
+            offers_tls13: false,
+            offers_tls12: true,
+        };
+        let (provider12, versions12) =
+            resolve_mirrored_ring_provider(None, &tls12_hint).expect("tls12 provider");
+        assert_eq!(versions12.len(), 1);
+        assert_eq!(versions12[0].version, rustls::ProtocolVersion::TLSv1_2);
+        let suite_ids12: Vec<u16> = provider12
+            .cipher_suites
+            .iter()
+            .map(|s| u16::from(s.suite()))
+            .collect();
+        assert_eq!(suite_ids12, vec![0xc02f, 0xc02b]);
+
+        // 3. Explicit TLS 1.3 minimum override takes precedence over client hint
+        let (provider_explicit, versions_explicit) =
+            resolve_mirrored_ring_provider(Some(&[TlsVersion::Tls13]), &hint)
+                .expect("explicit tls13 provider");
+        assert_eq!(versions_explicit.len(), 1);
+        assert_eq!(
+            versions_explicit[0].version,
+            rustls::ProtocolVersion::TLSv1_3
+        );
+        let suite_ids_explicit: Vec<u16> = provider_explicit
+            .cipher_suites
+            .iter()
+            .map(|s| u16::from(s.suite()))
+            .collect();
+        assert_eq!(suite_ids_explicit, vec![0x1301, 0x1303, 0x1302]);
+    }
+
+    #[test]
+    fn remote_peer_shares_verified_ca_across_tls_profiles_while_loopback_stays_isolated() {
+        let primary = MitmAuthority::generate().unwrap();
+        let fallback = MitmAuthority::generate().unwrap();
+        let pool = MitmAuthorityPool::new(primary, vec![fallback]);
+
+        let remote_ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let profile_a = ClientCaKey {
+            peer_ip: remote_ip,
+            tls_profile_hash: [0x11; 16],
+        };
+        let profile_b = ClientCaKey {
+            peer_ip: remote_ip,
+            tls_profile_hash: [0x22; 16],
+        };
+
+        // Profile A on remote peer rejects primary (0) and verifies fallback (1).
+        let (_, attempt_a0) = pool.select_for_client_key(profile_a, None, "a.example.invalid");
+        assert_eq!(attempt_a0.candidate_index, 0);
+        assert!(!pool.record_handshake_rejection(&attempt_a0));
+        let (_, attempt_a1) = pool.select_for_client_key(profile_a, None, "a.example.invalid");
+        assert_eq!(attempt_a1.candidate_index, 1);
+        pool.record_handshake_success(&attempt_a1);
+
+        // New TLS stack (profile B) on the SAME remote device immediately inherits verified CA 1.
+        let (_, attempt_b0) = pool.select_for_client_key(profile_b, None, "b.example.invalid");
+        assert_eq!(attempt_b0.candidate_index, 1);
+        // If profile B rejects CA 1, it still falls back cleanly to untried CA 0.
+        assert!(!pool.record_handshake_rejection(&attempt_b0));
+        let (_, attempt_b1) = pool.select_for_client_key(profile_b, None, "b.example.invalid");
+        assert_eq!(attempt_b1.candidate_index, 0);
+
+        // Loopback peers keep strict per-TLS-profile isolation.
+        let local_ip: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let local_a = ClientCaKey {
+            peer_ip: local_ip,
+            tls_profile_hash: [0x33; 16],
+        };
+        let local_b = ClientCaKey {
+            peer_ip: local_ip,
+            tls_profile_hash: [0x44; 16],
+        };
+        let (_, la0) = pool.select_for_client_key(local_a, None, "a.example.invalid");
+        assert!(!pool.record_handshake_rejection(&la0));
+        let (_, la1) = pool.select_for_client_key(local_a, None, "a.example.invalid");
+        assert_eq!(la1.candidate_index, 1);
+        pool.record_handshake_success(&la1);
+        let (_, lb0) = pool.select_for_client_key(local_b, None, "b.example.invalid");
+        assert_eq!(lb0.candidate_index, 0);
     }
 }

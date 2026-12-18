@@ -451,7 +451,7 @@ impl State {
                 self.emit(Event::CaExported { path }).await;
             }
             Command::RegenerateCa => {
-                self.proxy.preferred_ca_preset = None;
+                self.set_preferred_ca_preset(None).await;
                 let ca = if self.preferences.is_isolated() {
                     tokio::task::spawn_blocking(MitmAuthority::generate).await??
                 } else {
@@ -479,9 +479,9 @@ impl State {
                 let fingerprint = authority::fingerprint_sha256(&parsed.certificate_der());
                 if let Some(preset) = crate::ca_preset::ca_preset_by_fingerprint(&fingerprint) {
                     // Never overwrite the persistent local CA on disk with a built-in preset;
-                    // promote the preset in memory while retaining local + other CAs for auto-selection.
+                    // promote the preset and persist the preference while retaining local + other CAs for auto-selection.
                     let local_ca = self.local_authority().await?;
-                    self.proxy.preferred_ca_preset = Some(preset);
+                    self.set_preferred_ca_preset(Some(preset)).await;
                     let (primary, fallbacks) =
                         self.build_authority_pool_from_local(local_ca).await?;
                     for proxy in self.proxy.handles() {
@@ -489,7 +489,7 @@ impl State {
                     }
                     self.emit(Event::CaRegenerated { fingerprint }).await;
                 } else {
-                    self.proxy.preferred_ca_preset = None;
+                    self.set_preferred_ca_preset(None).await;
                     if !self.preferences.is_isolated() {
                         let identity_dir = self.identity_dir()?;
                         let to_save = parsed.clone();

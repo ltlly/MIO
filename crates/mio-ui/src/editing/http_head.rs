@@ -162,6 +162,26 @@ pub(super) fn decode_message_bytes_with_charset(bytes: &[u8]) -> (MessageDisplay
     }
 }
 
+pub(super) fn decode_message_bytes_with_charset_for_display(
+    bytes: &[u8],
+) -> (MessageDisplayCharset, Option<String>, bool) {
+    let (charset, decoded) = decode_message_bytes_with_charset(bytes);
+    if decoded.is_some() {
+        return (charset, decoded, false);
+    }
+    let (mode, _) = crate::theme::message_editor_charset();
+    if mode == 2 {
+        return (charset, None, false);
+    }
+    if let Some(decompressed) = mio_core::decompress_http_message_for_display(bytes) {
+        let (dec_charset, dec_text) = decode_message_bytes_with_charset(&decompressed);
+        if dec_text.is_some() {
+            return (dec_charset, dec_text, true);
+        }
+    }
+    (charset, None, false)
+}
+
 pub(super) fn decode_message_bytes(bytes: &[u8]) -> Option<String> {
     decode_message_bytes_with_charset(bytes).1
 }

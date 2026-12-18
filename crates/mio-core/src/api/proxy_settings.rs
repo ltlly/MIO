@@ -363,11 +363,11 @@ pub struct ProxyMiscSettings {
     pub use_http10_in_responses: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub set_response_connection_close: bool,
-    #[serde(default = "default_true_bool", skip_serializing_if = "is_true_bool")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub set_request_connection_header: bool,
     #[serde(default = "default_true_bool", skip_serializing_if = "is_true_bool")]
     pub strip_proxy_headers: bool,
-    #[serde(default = "default_true_bool", skip_serializing_if = "is_true_bool")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_unsupported_accept_encodings: bool,
     #[serde(default = "default_true_bool", skip_serializing_if = "is_true_bool")]
     pub strip_sec_websocket_extensions: bool,
@@ -389,9 +389,9 @@ impl Default for ProxyMiscSettings {
             use_http10_in_requests: false,
             use_http10_in_responses: false,
             set_response_connection_close: false,
-            set_request_connection_header: true,
+            set_request_connection_header: false,
             strip_proxy_headers: true,
-            remove_unsupported_accept_encodings: true,
+            remove_unsupported_accept_encodings: false,
             strip_sec_websocket_extensions: true,
             suppress_browser_error_messages: false,
             disable_history_logging: false,
@@ -438,7 +438,7 @@ impl Default for ProxyMessageSettings {
     fn default() -> Self {
         Self {
             unpack_compressed_requests: false,
-            unpack_compressed_responses: true,
+            unpack_compressed_responses: false,
             response_modification: ProxyResponseModificationSettings::default(),
             match_replace_in_scope_only: false,
             ws_match_replace_in_scope_only: false,

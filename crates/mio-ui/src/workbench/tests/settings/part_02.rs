@@ -25,7 +25,7 @@ fn proxy_message_unpack_rejection_preserves_values_retries_and_backend_disconnec
         .unwrap();
     cx.run_until_parked();
     checkbox_checked(settings, "proxy-unpack-requests", true, cx);
-    checkbox_checked(settings, "proxy-unpack-responses", true, cx);
+    checkbox_checked(settings, "proxy-unpack-responses", false, cx);
     assert!(drain(&mut fixture.commands).is_empty());
     cx.read(|cx| {
         let view = fixture.view.read(cx);
@@ -54,7 +54,7 @@ fn proxy_message_unpack_rejection_preserves_values_retries_and_backend_disconnec
     cx.run_until_parked();
     assert!(drain(&mut fixture.commands).is_empty());
     checkbox_checked(settings, "proxy-unpack-requests", true, cx);
-    checkbox_checked(settings, "proxy-unpack-responses", true, cx);
+    checkbox_checked(settings, "proxy-unpack-responses", false, cx);
     let events = std::mem::replace(&mut fixture.events, mpsc::channel(1).0);
     drop(events);
     cx.run_until_parked();
@@ -68,7 +68,7 @@ fn proxy_message_unpack_rejection_preserves_values_retries_and_backend_disconnec
     .unwrap();
     cx.run_until_parked();
     checkbox_checked(settings, "proxy-unpack-requests", true, cx);
-    checkbox_checked(settings, "proxy-unpack-responses", true, cx);
+    checkbox_checked(settings, "proxy-unpack-responses", false, cx);
     assert!(drain(&mut fixture.commands).is_empty());
 }
 
@@ -131,7 +131,7 @@ fn proxy_message_unpack_old_project_mouse_press_cannot_toggle_new_project(cx: &m
         .unwrap();
         cx.run_until_parked();
         checkbox_checked(settings, "proxy-unpack-requests", false, cx);
-        checkbox_checked(settings, "proxy-unpack-responses", true, cx);
+        checkbox_checked(settings, "proxy-unpack-responses", false, cx);
         let commands = drain(&mut fixture.commands);
         let kinds = commands
             .iter()

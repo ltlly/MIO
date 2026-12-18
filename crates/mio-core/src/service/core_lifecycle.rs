@@ -347,6 +347,25 @@ impl State {
         self.build_authority_pool_from_local(local_ca).await
     }
 
+    pub(super) async fn set_preferred_ca_preset(
+        &mut self,
+        preset: Option<&'static ca_preset::CaPreset>,
+    ) {
+        self.proxy.preferred_ca_preset = preset;
+        let preset_id = preset.map(|p| p.id.to_owned());
+        if self.preferences.current().load_error.is_none()
+            && self.preferences.current().preferences.preferred_ca_preset != preset_id
+            && self.preferences.set_preferred_ca_preset(preset_id).is_ok()
+        {
+            let state = self.preferences.current().clone();
+            self.emit(Event::UserPreferences {
+                operation_id: Uuid::nil(),
+                state,
+            })
+            .await;
+        }
+    }
+
     pub(super) async fn authority(&mut self) -> Result<MitmAuthority> {
         let local_ca = self.local_authority().await?;
         if let Some(preferred) = self.proxy.preferred_ca_preset {
@@ -371,8 +390,29 @@ impl State {
         }
         if self.preferences.file_changed_on_disk() {
             let prev_cas = self.preferences.current().preferences.custom_ca_ders.clone();
+            let prev_preset = self
+                .preferences
+                .current()
+                .preferences
+                .preferred_ca_preset
+                .clone();
             let state = self.preferences.query();
             if state.load_error.is_none() {
+                if state.preferences.preferred_ca_preset != prev_preset {
+                    self.proxy.preferred_ca_preset = state
+                        .preferences
+                        .preferred_ca_preset
+                        .as_deref()
+                        .and_then(crate::ca_preset::ca_preset);
+                    if let Ok(local_ca) = self.local_authority().await
+                        && let Ok((primary, fallbacks)) =
+                            self.build_authority_pool_from_local(local_ca).await
+                    {
+                        for proxy in self.proxy.handles() {
+                            proxy.set_authority_pool(primary.clone(), fallbacks.clone());
+                        }
+                    }
+                }
                 if state.preferences.custom_ca_ders != prev_cas
                     && let Ok(workspace) = self.store.metadata().workspace()
                 {

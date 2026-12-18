@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    fmt::Write as _,
     io::{self, IoSlice},
     net::IpAddr,
     pin::Pin,
@@ -7,6 +8,7 @@ use std::{
     task::{Context, Poll, ready},
     time::Duration,
 };
+use sha2::{Digest, Sha256};
 
 use mio_plugin_api::HttpVersion;
 use rama::{
@@ -48,6 +50,48 @@ use crate::{
 };
 
 use super::SendConfig;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct IngressFingerprintHints {
+    pub(crate) client_tls: Option<crate::tls::ClientTlsFingerprintHint>,
+    pub(crate) h2_pseudo_order: Option<rama::http::proto::h2::PseudoHeaderOrder>,
+    pub(crate) h2_early_frames: Option<rama::http::proto::h2::frame::EarlyFrameCapture>,
+}
+
+impl Extension for IngressFingerprintHints {}
+
+struct Sha256Writer(Sha256);
+
+impl std::fmt::Write for Sha256Writer {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn hash_h2_fingerprint(
+    pseudo_order: Option<&rama::http::proto::h2::PseudoHeaderOrder>,
+    early_frames: Option<&rama::http::proto::h2::frame::EarlyFrameCapture>,
+) -> Option<[u8; 32]> {
+    if pseudo_order.is_none() && early_frames.is_none() {
+        return None;
+    }
+    let mut writer = Sha256Writer(Sha256::new());
+    let _ = write!(&mut writer, "{pseudo_order:?}|{early_frames:?}");
+    Some(writer.0.finalize().into())
+}
+
+fn early_frames_safe_to_replay(
+    frames: &rama::http::proto::h2::frame::EarlyFrameCapture,
+) -> bool {
+    frames.as_slice().iter().all(|frame| match frame {
+        rama::http::proto::h2::frame::EarlyFrame::Settings(settings) => settings
+            .config
+            .initial_window_size
+            .is_none_or(|sz| sz >= 65_535),
+        _ => true,
+    })
+}
 
 pub(crate) async fn exchange(
     request: Request,
@@ -572,6 +616,7 @@ enum PooledRouteKind {
 struct PooledClientKey {
     is_plain_http: bool,
     destination_tls: ClientTlsCacheKey,
+    h2_fingerprint_hash: Option<[u8; 32]>,
     route_kind: PooledRouteKind,
     default_http_version: u8,
     force_http10: bool,
@@ -890,6 +935,7 @@ struct PreparedExchange {
     is_secure_scheme: bool,
     tls: TlsClientConfig,
     destination_tls_key: ClientTlsCacheKey,
+    h2_fingerprint_hash: Option<[u8; 32]>,
     proxy_tls_and_key: Option<(TlsClientConfig, ClientTlsCacheKey)>,
     cert_observer: Option<CertObserverTarget>,
     default_http_version: Version,
@@ -942,6 +988,10 @@ fn prepare_exchange(request: &mut Request, config: &SendConfig) -> Result<Prepar
     request
         .extensions()
         .insert(H2HostOverrideExt(h2_host_override));
+    let ingress_hints = request
+        .extensions()
+        .get_ref::<IngressFingerprintHints>()
+        .cloned();
     let target_host = request.uri().host_str().map(|host| host.into_owned());
     let effective_route = target_host.as_deref().map_or_else(
         || config.network.upstream_route.clone(),
@@ -949,10 +999,6 @@ fn prepare_exchange(request: &mut Request, config: &SendConfig) -> Result<Prepar
     );
     let is_direct = matches!(effective_route, UpstreamRoute::Direct);
     request.extensions().insert(effective_route.rama()?);
-    request.extensions().insert(H2ClientContextParams {
-        keep_alive_while_idle: Some(config.http.http2_reuse),
-        ..Default::default()
-    });
     apply_hostname_overrides(request.extensions(), &config.network.hostname_overrides)?;
     if let Some(version) = config.http.version {
         *request.version_mut() = message::version(version);
@@ -972,9 +1018,30 @@ fn prepare_exchange(request: &mut Request, config: &SendConfig) -> Result<Prepar
         && !force_http10
         && raw_h1.is_none()
         && !request.headers().contains_key("upgrade");
+    let (h2_pseudo_order, h2_early_frames) =
+        if effective_version == HttpVersion::Http2 || prefer_http2_by_default {
+            (
+                ingress_hints.as_ref().and_then(|h| h.h2_pseudo_order.clone()),
+                ingress_hints
+                    .as_ref()
+                    .and_then(|h| h.h2_early_frames.as_ref())
+                    .filter(|frames| early_frames_safe_to_replay(frames))
+                    .cloned(),
+            )
+        } else {
+            (None, None)
+        };
+    let h2_fingerprint_hash =
+        hash_h2_fingerprint(h2_pseudo_order.as_ref(), h2_early_frames.as_ref());
+    request.extensions().insert(H2ClientContextParams {
+        headers_pseudo_order: h2_pseudo_order,
+        early_frames: h2_early_frames,
+        keep_alive_while_idle: Some(config.http.http2_reuse),
+        ..Default::default()
+    });
     let tls_alpn_version = if allow_http2_alpn_override || prefer_http2_by_default {
         None
-    } else if config.http.version.is_some() || effective_version == HttpVersion::Http2 {
+    } else if config.http.version.is_some() {
         Some(effective_version)
     } else {
         None
@@ -1003,14 +1070,17 @@ fn prepare_exchange(request: &mut Request, config: &SendConfig) -> Result<Prepar
                 options: config.tls.options.clone(),
                 client_cert_sha256: None,
                 store_server_cert_chain: false,
+                client_tls_hint: None,
             },
         )
     } else {
-        config.tls.trust.config_and_key(
+        let client_tls_hint = ingress_hints.as_ref().and_then(|h| h.client_tls.as_ref());
+        config.tls.trust.config_and_key_with_hint(
             tls_alpn_version,
             &config.tls.options,
             client_identity,
             config.tls.on_server_cert_observed.is_some(),
+            client_tls_hint,
         )?
     };
     let proxy_tls_and_key = effective_route
@@ -1038,6 +1108,7 @@ fn prepare_exchange(request: &mut Request, config: &SendConfig) -> Result<Prepar
         is_secure_scheme,
         tls,
         destination_tls_key,
+        h2_fingerprint_hash,
         proxy_tls_and_key,
         cert_observer,
         default_http_version,
@@ -1317,6 +1388,7 @@ pub(crate) async fn exchange_with_metrics(
         let pool_key = PooledClientKey {
             is_plain_http: !prepared.is_secure_scheme,
             destination_tls: prepared.destination_tls_key,
+            h2_fingerprint_hash: prepared.h2_fingerprint_hash,
             route_kind,
             default_http_version: default_http_version_key,
             force_http10: prepared.force_http10,

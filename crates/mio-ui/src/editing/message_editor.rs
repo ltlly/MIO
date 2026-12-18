@@ -1,5 +1,5 @@
 use super::http_head::{
-    decode_message_bytes, decode_message_bytes_with_charset, encode_raw_text_bytes,
+    decode_message_bytes, decode_message_bytes_with_charset_for_display, encode_raw_text_bytes,
     serialize_pretty_edit,
 };
 use super::*;
@@ -679,7 +679,8 @@ impl MessageEditor {
         self.raw_baseline_text = None;
         self.raw_baseline_revision = None;
         let charset_pref = crate::theme::message_editor_charset();
-        let (charset, decoded) = decode_message_bytes_with_charset(bytes);
+        let (charset, decoded, decompressed_display) =
+            decode_message_bytes_with_charset_for_display(bytes);
         self.raw_display_charset = charset;
         self.raw_charset_pref = charset_pref.clone();
         let (charset_mode, _) = charset_pref;
@@ -716,12 +717,18 @@ impl MessageEditor {
             Some(text) => {
                 self.shared.borrow_mut().view = MessageView::Raw;
                 self.auto_hex_fallback = false;
+                let pretty_source = if decompressed_display {
+                    text.as_bytes()
+                } else {
+                    bytes
+                };
                 if !bytes.is_empty()
                     && !self.show_non_printable()
                     && charset_mode != 2
-                    && std::str::from_utf8(bytes).is_ok()
+                    && (decompressed_display || std::str::from_utf8(bytes).is_ok())
                     && crate::theme::pretty_print_by_default()
-                    && let Ok(pretty_msg) = mio_core::format_pretty_message_with_line_map(bytes)
+                    && let Ok(pretty_msg) =
+                        mio_core::format_pretty_message_with_line_map(pretty_source)
                 {
                     let formatted = pretty_msg.text;
                     let pretty_mapping = pretty_msg.line_numbers;
@@ -968,7 +975,7 @@ impl MessageEditor {
         let bytes = self.bytes(window, cx)?;
         self.shared.borrow_mut().wire_bytes = bytes.clone();
         if self.pretty_active() {
-            let (charset, decoded) = decode_message_bytes_with_charset(&bytes);
+            let (charset, decoded, _) = decode_message_bytes_with_charset_for_display(&bytes);
             self.raw_display_charset = charset;
             self.raw_charset_pref = crate::theme::message_editor_charset();
             if let Some(raw_text) = decoded {
@@ -1150,7 +1157,7 @@ impl MessageEditor {
         };
         if view == cur_view {
             if view == MessageView::Raw {
-                let (charset, decoded) = decode_message_bytes_with_charset(&bytes);
+                let (charset, decoded, _) = decode_message_bytes_with_charset_for_display(&bytes);
                 let raw_text = decoded.ok_or_else(|| {
                     "消息含非 UTF-8 字节，请使用 Hex 视图查看原始字节。".to_owned()
                 })?;
@@ -1198,7 +1205,7 @@ impl MessageEditor {
         }
         match view {
             MessageView::Raw => {
-                let (charset, decoded) = decode_message_bytes_with_charset(&bytes);
+                let (charset, decoded, _) = decode_message_bytes_with_charset_for_display(&bytes);
                 let value = decoded.ok_or_else(|| {
                     "消息含非 UTF-8 字节，请使用 Hex 视图查看原始字节。".to_owned()
                 })?;
@@ -1280,7 +1287,16 @@ impl MessageEditor {
         self.pending_replace_all = None;
         let focused = self.state().focus_handle(cx).is_focused(window);
         let bytes = self.bytes(window, cx)?;
-        let pretty_msg = mio_core::format_pretty_message_with_line_map(&bytes)?;
+        let pretty_msg = mio_core::format_pretty_message_with_line_map(&bytes).or_else(|err| {
+            let (_, decoded, decompressed) = decode_message_bytes_with_charset_for_display(&bytes);
+            if decompressed
+                && let Some(text) = decoded
+            {
+                mio_core::format_pretty_message_with_line_map(text.as_bytes())
+            } else {
+                Err(err)
+            }
+        })?;
         let formatted = pretty_msg.text;
         let pretty_mapping = pretty_msg.line_numbers;
         self.shared.borrow_mut().wire_bytes = bytes.clone();
@@ -1332,9 +1348,16 @@ impl MessageEditor {
         non_printable: bool,
     ) -> Result<HeaderPreviewResult, String> {
         let formatted;
+        let decompressed;
         let source = if pretty && !non_printable {
             formatted = mio_core::format_pretty_message(bytes)?;
             formatted.as_bytes()
+        } else if !non_printable
+            && decode_message_bytes(bytes).is_none()
+            && let Some(decoded) = mio_core::decompress_http_message_for_display(bytes)
+        {
+            decompressed = decoded;
+            &decompressed
         } else {
             bytes
         };

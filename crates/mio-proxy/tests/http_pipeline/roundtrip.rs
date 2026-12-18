@@ -7,7 +7,12 @@ enum ClientHello {
 
 async fn mutation_roundtrip(tls: bool, ingress_h2: bool, egress_h2: bool, hello: ClientHello) {
     let mut origin = Origin::start(tls.then_some((CertificateKind::Valid, egress_h2)), false).await;
-    let (mut proxy, ca, mut events) = proxy(&origin, true).await;
+    let (mut proxy, ca, mut events) = proxy_with(&origin, true, |config| {
+        if !ingress_h2 && egress_h2 {
+            config.http.default_to_http2 = true;
+        }
+    })
+    .await;
     let address = proxy.address();
     let url = origin.url();
     let client = match hello {

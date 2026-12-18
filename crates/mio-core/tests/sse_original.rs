@@ -158,7 +158,13 @@ async fn observe(edited: bool, end: End) -> (FlowRecord, OriginalMessages) {
         let (runtime, mut client) = Runtime::start().unwrap();
         let (project, mut workspace) = opened_with_workspace(&mut client).await;
         assert!(!workspace.proxy_messages.unpack_compressed_requests);
-        assert!(workspace.proxy_messages.unpack_compressed_responses);
+        assert!(!workspace.proxy_messages.unpack_compressed_responses);
+        workspace.revision += 1;
+        workspace.proxy_messages.unpack_compressed_responses = true;
+        client.commands.send(Command::SaveWorkspace { project, workspace: workspace.clone() }).await.unwrap();
+        let Event::WorkspaceChanged { .. } = event(&mut client, |event| matches!(event,
+            Event::WorkspaceChanged { project: owner, workspace: value } if *owner == project && value.revision == workspace.revision
+        )).await else { unreachable!() };
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("sse-original.mio");
         let copy = directory.path().join("sse-original-copy.mio");
@@ -390,11 +396,12 @@ async fn sse_response_body_negative_match_fails_before_unread_body_and_preserves
         });
         let (runtime, mut client) = Runtime::start().unwrap();
         let (project, mut workspace) = opened_with_workspace(&mut client).await;
-        assert!(workspace.proxy_messages.unpack_compressed_responses);
+        assert!(!workspace.proxy_messages.unpack_compressed_responses);
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("sse-body-guard.mio");
         let copy = directory.path().join("sse-body-guard-copy.mio");
         workspace.revision += 1;
+        workspace.proxy_messages.unpack_compressed_responses = true;
         workspace.proxy_interception.response.enabled = true;
         workspace.proxy_interception.response.rules = vec![ProxyInterceptRule {
             id: Uuid::new_v4(),
@@ -557,8 +564,29 @@ async fn proxy_gzip_event_stream_with_sync_flush_unpacks_for_history_search_and_
         });
 
         let (runtime, mut client) = Runtime::start().unwrap();
-        let (project, workspace) = opened_with_workspace(&mut client).await;
-        assert!(workspace.proxy_messages.unpack_compressed_responses);
+        let (project, mut workspace) = opened_with_workspace(&mut client).await;
+        assert!(!workspace.proxy_messages.unpack_compressed_responses);
+        workspace.revision += 1;
+        workspace.proxy_messages.unpack_compressed_responses = true;
+        client
+            .commands
+            .send(Command::SaveWorkspace {
+                project,
+                workspace: workspace.clone(),
+            })
+            .await
+            .unwrap();
+        let Event::WorkspaceChanged { .. } = event(&mut client, |e| {
+            matches!(
+                e,
+                Event::WorkspaceChanged { project: owner, workspace: value }
+                    if *owner == project && value.revision == workspace.revision
+            )
+        })
+        .await
+        else {
+            unreachable!()
+        };
         client
             .commands
             .send(Command::StartProxy {

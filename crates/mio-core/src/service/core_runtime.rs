@@ -285,6 +285,13 @@ impl State {
             project,
             cancel.clone(),
         );
+        let mut proxy = ProxyRuntimeState::new();
+        proxy.preferred_ca_preset = preferences
+            .current()
+            .preferences
+            .preferred_ca_preset
+            .as_deref()
+            .and_then(crate::ca_preset::ca_preset);
         Ok(Self {
             preferences,
             preferences_path,
@@ -299,7 +306,7 @@ impl State {
             quiesced: false,
             automated_tasks_paused: false,
             extensions_disabled: false,
-            proxy: ProxyRuntimeState::new(),
+            proxy,
             repeater: RepeaterState::new(),
             queries: QueryWorkersState::default(),
             ai_ipc: AiIpcState::new(),

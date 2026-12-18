@@ -193,9 +193,15 @@ async fn real_websocket_capture_stop_save_and_reopen_keeps_both_directions() {
             assert_eq!(stream.read(&mut [0]).await.unwrap(), 0, "Stop must close the origin leg");
         });
         let (runtime, mut client) = Runtime::start().unwrap();
-        let Event::ProjectOpened { project, workspace, .. } = event(&mut client, |event| matches!(event, Event::ProjectOpened { .. })).await else { unreachable!() };
+        let Event::ProjectOpened { project, mut workspace, .. } = event(&mut client, |event| matches!(event, Event::ProjectOpened { .. })).await else { unreachable!() };
         assert!(!workspace.proxy_messages.unpack_compressed_requests);
-        assert!(workspace.proxy_messages.unpack_compressed_responses);
+        assert!(!workspace.proxy_messages.unpack_compressed_responses);
+        workspace.revision += 1;
+        workspace.proxy_messages.unpack_compressed_responses = true;
+        client.commands.send(Command::SaveWorkspace { project, workspace: workspace.clone() }).await.unwrap();
+        let Event::WorkspaceChanged { .. } = event(&mut client, |event| matches!(event,
+            Event::WorkspaceChanged { project: owner, workspace: value } if *owner == project && value.revision == workspace.revision
+        )).await else { unreachable!() };
         client.commands.send(Command::StartProxy {
             project,
             listen: "127.0.0.1:0".parse().unwrap(),

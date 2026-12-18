@@ -203,7 +203,7 @@ fn proxy_message_unpack_defaults_clicks_and_exact_workspace_acknowledgment(
     let (mut fixture, settings) = proxy_rule_settings(cx);
     proxy_message_show_controls(settings, cx);
     checkbox_checked(settings, "proxy-unpack-requests", false, cx);
-    checkbox_checked(settings, "proxy-unpack-responses", true, cx);
+    checkbox_checked(settings, "proxy-unpack-responses", false, cx);
     cx.update_window(settings, |_, window, cx| {
         window.render_frame(cx);
         let heading = window.find("proxy-miscellaneous-heading");
@@ -218,9 +218,9 @@ fn proxy_message_unpack_defaults_clicks_and_exact_workspace_acknowledgment(
     .unwrap();
     for (response, id, checked) in [
         (false, "proxy-unpack-requests", true),
-        (true, "proxy-unpack-responses", false),
-        (false, "proxy-unpack-requests", false),
         (true, "proxy-unpack-responses", true),
+        (false, "proxy-unpack-requests", false),
+        (true, "proxy-unpack-responses", false),
     ] {
         let original = cx.read(|cx| (*fixture.view.read(cx).workspace).clone());
         proxy_rule_click(settings, id, cx);
@@ -268,7 +268,7 @@ fn proxy_message_unpack_keyboard_close_reopen_keeps_pending_and_confirmed_values
     proxy_rule_click(settings, "proxy-unpack-requests", cx);
     let first = saved(&mut fixture.commands);
     assert!(first.proxy_messages.unpack_compressed_requests);
-    assert!(first.proxy_messages.unpack_compressed_responses);
+    assert!(!first.proxy_messages.unpack_compressed_responses);
     acknowledge(&fixture, first.clone(), cx);
     cx.update_window(settings, |_, window, cx| {
         window.render_frame(cx);
@@ -280,11 +280,11 @@ fn proxy_message_unpack_keyboard_close_reopen_keeps_pending_and_confirmed_values
     .unwrap();
     cx.run_until_parked();
     checkbox_checked(settings, "proxy-unpack-requests", true, cx);
-    checkbox_checked(settings, "proxy-unpack-responses", false, cx);
+    checkbox_checked(settings, "proxy-unpack-responses", true, cx);
     let pending = saved(&mut fixture.commands);
     let mut expected = first;
     expected.revision += 1;
-    expected.proxy_messages.unpack_compressed_responses = false;
+    expected.proxy_messages.unpack_compressed_responses = true;
     assert_eq!(pending, expected);
     cx.simulate_keystrokes(settings, crate::kbd!("w"));
     cx.run_until_parked();
@@ -300,7 +300,7 @@ fn proxy_message_unpack_keyboard_close_reopen_keeps_pending_and_confirmed_values
     proxy_rule_click(reopened, "settings-proxy", cx);
     proxy_message_show_controls(reopened, cx);
     checkbox_checked(reopened, "proxy-unpack-requests", true, cx);
-    checkbox_checked(reopened, "proxy-unpack-responses", false, cx);
+    checkbox_checked(reopened, "proxy-unpack-responses", true, cx);
     cx.read(|cx| {
         let view = fixture.view.read(cx);
         assert_eq!(*view.workspace, pending);
@@ -384,9 +384,9 @@ fn proxy_message_unpack_coalesced_old_snapshot_ack_preserves_new_checkbox_and_ed
     proxy_rule_click(settings, "proxy-unpack-requests", cx);
     let first = saved(&mut fixture.commands);
     assert!(first.proxy_messages.unpack_compressed_requests);
-    assert!(first.proxy_messages.unpack_compressed_responses);
+    assert!(!first.proxy_messages.unpack_compressed_responses);
     proxy_rule_click(settings, "proxy-unpack-responses", cx);
-    checkbox_checked(settings, "proxy-unpack-responses", false, cx);
+    checkbox_checked(settings, "proxy-unpack-responses", true, cx);
     assert!(drain(&mut fixture.commands).is_empty());
     acknowledge(&fixture, first, cx);
     cx.read(|cx| {
@@ -398,9 +398,9 @@ fn proxy_message_unpack_coalesced_old_snapshot_ack_preserves_new_checkbox_and_ed
     });
     let second = saved(&mut fixture.commands);
     assert!(second.proxy_messages.unpack_compressed_requests);
-    assert!(!second.proxy_messages.unpack_compressed_responses);
+    assert!(second.proxy_messages.unpack_compressed_responses);
     checkbox_checked(settings, "proxy-unpack-requests", true, cx);
-    checkbox_checked(settings, "proxy-unpack-responses", false, cx);
+    checkbox_checked(settings, "proxy-unpack-responses", true, cx);
     proxy_rule_click(settings, "settings-repeater", cx);
     proxy_rule_click(settings, "settings-proxy", cx);
     proxy_rule_click(settings, "proxy-request-rule-add", cx);
@@ -420,7 +420,7 @@ fn proxy_message_unpack_coalesced_old_snapshot_ack_preserves_new_checkbox_and_ed
     acknowledge(&fixture, second, cx);
     let candidate = saved(&mut fixture.commands);
     assert!(candidate.proxy_messages.unpack_compressed_requests);
-    assert!(!candidate.proxy_messages.unpack_compressed_responses);
+    assert!(candidate.proxy_messages.unpack_compressed_responses);
     assert_eq!(
         candidate
             .proxy_interception

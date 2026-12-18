@@ -31,6 +31,7 @@ impl Default for UserPreferences {
             startup: StartupPreferences::default(),
             recent_projects: Vec::new(),
             custom_ca_ders: Vec::new(),
+            preferred_ca_preset: None,
         }
     }
 }
@@ -170,6 +171,31 @@ impl PreferencesStore {
             Ok(UserPreferences {
                 revision,
                 custom_ca_ders: certificates,
+                ..current.clone()
+            })
+        })
+    }
+
+    pub(crate) fn set_preferred_ca_preset(
+        &mut self,
+        preset_id: Option<String>,
+    ) -> Result<UserPreferences> {
+        let normalized = preset_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if let Some(id) = &normalized {
+            crate::ca_preset::resolve_ca_preset(id)?;
+        }
+        self.apply(|current| {
+            if current.preferred_ca_preset == normalized {
+                return Ok(current.clone());
+            }
+            Ok(UserPreferences {
+                version: VERSION,
+                revision: current.revision + 1,
+                preferred_ca_preset: normalized,
                 ..current.clone()
             })
         })

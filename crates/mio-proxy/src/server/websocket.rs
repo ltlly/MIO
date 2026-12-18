@@ -92,6 +92,13 @@ pub(super) async fn handle(request: Request, mut active: ActiveFlow) -> Response
         );
         let (request, egress_handshake) =
             outgoing_request_with_options(&record.request, &config, strip_ws_extensions)?;
+        if let Some(client_tls) = active.client_tls_hint.clone() {
+            request.extensions().insert(client::IngressFingerprintHints {
+                client_tls: Some(client_tls),
+                h2_pseudo_order: None,
+                h2_early_frames: None,
+            });
+        }
         let attempt_started = std::time::Instant::now();
         let (mut upstream, timing) = tokio::select! {
             biased;

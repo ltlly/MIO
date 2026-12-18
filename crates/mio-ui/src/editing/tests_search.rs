@@ -1040,6 +1040,21 @@ fn message_editor_loads_compressed_sse_in_pretty_view_and_preserves_wire_bytes(
             );
             assert_eq!(h.editor.bytes(window, cx).unwrap(), wire);
 
+            h.editor.switch(MessageView::Raw, window, cx).unwrap();
+            assert!(!h.editor.pretty_active());
+            assert_eq!(h.editor.view(), MessageView::Raw);
+            let raw_displayed = h.editor.raw.read(cx).value();
+            assert!(
+                raw_displayed.contains("\"token\":\"sse-readable\""),
+                "Raw view must transparently display decompressed text: {raw_displayed}"
+            );
+            assert_eq!(
+                h.editor.bytes_lossless(cx),
+                wire,
+                "Raw view must still preserve the original compressed wire bytes"
+            );
+            assert_eq!(h.editor.bytes(window, cx).unwrap(), wire);
+
             h.editor.switch(MessageView::Hex, window, cx).unwrap();
             assert_eq!(h.editor.view(), MessageView::Hex);
             assert_eq!(h.editor.bytes_lossless(cx), wire);

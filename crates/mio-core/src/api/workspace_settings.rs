@@ -612,7 +612,7 @@ impl Default for ProxyListenerConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkHttpSettings {
-    #[serde(default = "default_enabled_true")]
+    #[serde(default)]
     pub default_to_http2: bool,
     #[serde(default = "default_enabled_true")]
     pub treat_event_stream_as_streaming: bool,
@@ -643,7 +643,7 @@ pub struct NetworkHttpSettings {
 impl Default for NetworkHttpSettings {
     fn default() -> Self {
         Self {
-            default_to_http2: true,
+            default_to_http2: false,
             treat_event_stream_as_streaming: true,
             store_streaming_responses: true,
             strip_chunked_metadata_in_streaming: true,
@@ -662,7 +662,7 @@ impl Default for NetworkHttpSettings {
 
 impl NetworkHttpSettings {
     pub fn is_default(&self) -> bool {
-        self.default_to_http2
+        !self.default_to_http2
             && self.treat_event_stream_as_streaming
             && self.store_streaming_responses
             && self.strip_chunked_metadata_in_streaming

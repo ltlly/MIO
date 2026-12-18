@@ -600,7 +600,7 @@ async fn ai_ipc_ca_presets_and_use_apply_preset_and_reject_invalid_ids() {
         events,
         CancellationToken::new(),
         crate::preferences::PreferencesStore::new(Some(prefs_path.clone())),
-        Some(prefs_path),
+        Some(prefs_path.clone()),
     )
     .unwrap();
 
@@ -649,7 +649,22 @@ async fn ai_ipc_ca_presets_and_use_apply_preset_and_reject_invalid_ids() {
         .certificate_der();
     assert_eq!(on_disk, local_before);
 
-    // Switching back to `auto` restores the original local CA without regenerating a new one.
+    // Reopening a fresh State with the same preferences path must restore the selected CA preset.
+    let (reopened_events, _reopened_rx) = mpsc::channel(64);
+    let mut reopened = State::with_preference_paths(
+        reopened_events,
+        CancellationToken::new(),
+        crate::preferences::PreferencesStore::new(Some(prefs_path.clone())),
+        Some(prefs_path.clone()),
+    )
+    .unwrap();
+    let restored_auth = reopened.authority().await.unwrap();
+    assert_eq!(
+        authority::fingerprint_sha256(&restored_auth.certificate_der()),
+        expected.fingerprint_sha256
+    );
+
+    // Switching back to `auto` restores the original local CA and clears the persisted preset.
     let auto_env = state
         .handle_ai_ipc(AiIpcRequest::CaPresetUse {
             preset_id: "auto".into(),
@@ -667,6 +682,19 @@ async fn ai_ipc_ca_presets_and_use_apply_preset_and_reject_invalid_ids() {
     assert_eq!(auto_id, "auto");
     assert_eq!(auto_fp, local_fp);
     assert_eq!(state.authority().await.unwrap().certificate_der(), local_before);
+
+    let (reopened_auto_events, _reopened_auto_rx) = mpsc::channel(64);
+    let mut reopened_auto = State::with_preference_paths(
+        reopened_auto_events,
+        CancellationToken::new(),
+        crate::preferences::PreferencesStore::new(Some(prefs_path.clone())),
+        Some(prefs_path),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened_auto.authority().await.unwrap().certificate_der(),
+        local_before
+    );
 
     let blank_env = state
         .handle_ai_ipc(AiIpcRequest::CaPresetUse {

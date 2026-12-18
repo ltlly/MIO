@@ -105,14 +105,27 @@ pub(super) async fn serve_socks5(
         trailers: Vec::new(),
     };
 
-    let is_tls = match peek_first_byte(
-        &stream,
+    let target_ip: Option<IpAddr> = crate::route::normalize_host(&host).parse().ok();
+    let target_is_ip = target_ip.is_some();
+    if ssl_passthrough::should_pass_through(&state, &host, port) {
+        let (pt_host, pt_port) = state.effective_passthrough_target(&host, port);
+        if let Err(error) =
+            ssl_passthrough::relay_stream(stream, &pt_host, pt_port, &state).await
+            && !matches!(error, ProxyError::Cancelled)
+        {
+            state.failure(failed_request, &error).await;
+        }
+        return;
+    }
+
+    let mut prefix = match listener::read_tunnel_prefix(
+        &mut stream,
         state.config.limits.request_timeout,
         &state.cancel,
     )
     .await
     {
-        Ok(Some(byte)) => byte == TLS_CLIENT_HELLO_LEAD_BYTE,
+        Ok(Some(bytes)) => bytes,
         Ok(None) | Err(ProxyError::Cancelled) => return,
         Err(error) => {
             state.failure(failed_request, &error).await;
@@ -120,24 +133,11 @@ pub(super) async fn serve_socks5(
         }
     };
 
-    if is_tls {
-        let target_ip: Option<IpAddr> = crate::route::normalize_host(&host).parse().ok();
-        let target_is_ip = target_ip.is_some();
-        if ssl_passthrough::should_pass_through(&state, &host, port) {
-            let (pt_host, pt_port) = state.effective_passthrough_target(&host, port);
-            if let Err(error) =
-                ssl_passthrough::relay_stream(stream, &pt_host, pt_port, &state).await
-                && !matches!(error, ProxyError::Cancelled)
-            {
-                state.failure(failed_request, &error).await;
-            }
-            return;
-        }
-        let mut initial_prefix = Vec::new();
+    if listener::looks_like_tls_client_hello_prefix(&prefix) {
         if target_is_ip && state.dynamic.borrow().ssl_pass_through.is_some() {
-            let prefix = match listener::read_tls_client_hello_prefix(
+            prefix = match listener::read_tls_client_hello_prefix(
                 &mut stream,
-                Vec::new(),
+                prefix,
                 state.config.limits.request_timeout,
                 &state.cancel,
             )
@@ -178,23 +178,26 @@ pub(super) async fn serve_socks5(
                 }
                 return;
             }
-            initial_prefix = prefix;
         }
 
         let ca_pool = state.dynamic.borrow().ca_pool.clone();
         let tls_options = state.listener_tls_options();
         let observed_sni = Arc::new(Mutex::new(None::<String>));
+        let observed_client_tls = Arc::new(Mutex::new(
+            None::<crate::tls::ClientTlsFingerprintHint>,
+        ));
         let selected_attempt = Arc::new(Mutex::new(None));
         let config = ca_pool.connect_server_config(
             &host,
             peer_ip,
             &tls_options,
             observed_sni.clone(),
+            observed_client_tls.clone(),
             selected_attempt.clone(),
         );
 
         let rewound = rama::io::PrefixedIo::new(
-            std::io::Cursor::new(initial_prefix),
+            std::io::Cursor::new(prefix),
             TcpStream::new(stream),
         );
         let io = GracefulIo::new(
@@ -205,10 +208,12 @@ pub(super) async fn serve_socks5(
         let served_flag = served_any.clone();
         let handler_state = state.clone();
         let sni_for_req = observed_sni.clone();
+        let tls_hint_for_req = observed_client_tls.clone();
         let fallback_authority = authority.clone();
         let service = service_fn(move |request: Request| {
             served_flag.store(true, Ordering::Relaxed);
             let state = handler_state.clone();
+            let client_tls_hint = crate::lock_unpoison(&tls_hint_for_req).clone();
             let effective_authority = if target_is_ip {
                 if let Some(sni) = crate::lock_unpoison(&sni_for_req).clone() {
                     listener::format_tunnel_authority(&sni, port, 443)
@@ -228,6 +233,7 @@ pub(super) async fn serve_socks5(
                             target_ip,
                         )),
                         true,
+                        client_tls_hint,
                     )
                     .await,
                 )
@@ -238,7 +244,7 @@ pub(super) async fn serve_socks5(
         let sni_for_err = observed_sni.clone();
         let run = async {
             let (serve_result, handshake_completed) = state
-                .serve_tls_http_connection(io, config, service, false)
+                .serve_tls_http_connection(io, config, service, true)
                 .await;
             let observed = crate::lock_unpoison(&sni_for_err).clone();
             let outcome = listener::finish_tls_handshake_outcome(
@@ -271,10 +277,14 @@ pub(super) async fn serve_socks5(
             _ = state.cancel.cancelled() => {},
             _ = run => {},
         }
-    } else {
+    } else if listener::looks_like_plain_http_prefix(&prefix) {
+        let rewound = rama::io::PrefixedIo::new(
+            std::io::Cursor::new(prefix),
+            TcpStream::new(stream),
+        );
         let io = GracefulIo::new(
             Box::pin(state.cancel.clone().cancelled_owned()),
-            TcpStream::new(stream),
+            rewound,
         );
         let handler_state = state.clone();
         let plain_authority = listener::format_tunnel_authority(&host, port, 80);
@@ -288,12 +298,35 @@ pub(super) async fn serve_socks5(
                         state,
                         Some(message::TunnelTarget::PlainHttp(plain_authority)),
                         true,
+                        None,
                     )
                     .await,
                 )
             }
         });
         state.serve_http_connection(io, service).await;
+    } else {
+        let (pt_host, pt_port) = state.effective_passthrough_target(&host, port);
+        failed_request.url = format!(
+            "{}:{pt_port}",
+            crate::route::format_host_for_authority(&pt_host)
+        );
+        let rewound = rama::io::PrefixedIo::new(
+            std::io::Cursor::new(prefix),
+            TcpStream::new(stream),
+        );
+        if let Err(error) = ssl_passthrough::relay_stream_with_dial_ip(
+            rewound,
+            &pt_host,
+            pt_port,
+            &state,
+            target_ip,
+        )
+        .await
+            && !matches!(error, ProxyError::Cancelled)
+        {
+            state.failure(failed_request, &error).await;
+        }
     }
 }
 

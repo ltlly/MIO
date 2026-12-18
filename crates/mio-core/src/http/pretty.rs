@@ -780,7 +780,11 @@ fn find_raw_head_split(raw: &[u8]) -> Option<(usize, usize)> {
         .min_by_key(|(pos, _)| *pos)
 }
 
-fn try_decode_compressed_http_message(raw: &[u8]) -> Option<Vec<u8>> {
+/// Best-effort decompression of a serialized raw HTTP message carrying
+/// `Content-Encoding` (for display in UI Raw/Pretty views and AI/CLI text output).
+/// Preserves the original start line, headers (including `Content-Encoding`),
+/// and trailers while replacing the body with decompressed bytes.
+pub fn decompress_http_message_for_display(raw: &[u8]) -> Option<Vec<u8>> {
     let (head_end, delim_len) = find_raw_head_split(raw)?;
     let head_bytes = &raw[..head_end];
     let body_bytes = &raw[head_end + delim_len..];
@@ -823,7 +827,6 @@ fn try_decode_compressed_http_message(raw: &[u8]) -> Option<Vec<u8>> {
         MAX_BODY,
         true,
     )?;
-    std::str::from_utf8(&decoded_body).ok()?;
     let eol = if head_bytes.contains(&b'\r') {
         &b"\r\n"[..]
     } else {
@@ -850,6 +853,12 @@ fn try_decode_compressed_http_message(raw: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+fn try_decode_compressed_http_message(raw: &[u8]) -> Option<Vec<u8>> {
+    let decoded = decompress_http_message_for_display(raw)?;
+    std::str::from_utf8(&decoded).ok()?;
+    Some(decoded)
 }
 
 pub fn format_pretty_message_with_line_map(raw: &[u8]) -> std::result::Result<PrettyMessage, String> {

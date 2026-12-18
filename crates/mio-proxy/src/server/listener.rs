@@ -711,6 +711,9 @@ async fn serve_invisible_tls(
         initial_prefix = prefix;
     }
     let observed_sni = Arc::new(std::sync::Mutex::new(None::<String>));
+    let observed_client_tls = Arc::new(std::sync::Mutex::new(
+        None::<crate::tls::ClientTlsFingerprintHint>,
+    ));
     let selected_attempt = Arc::new(std::sync::Mutex::new(None));
     let ca_pool = state.dynamic.borrow().ca_pool.clone();
     let tls_config = ca_pool.invisible_server_config(
@@ -718,6 +721,7 @@ async fn serve_invisible_tls(
         state.listener_tls_options(),
         fallback_host.clone(),
         observed_sni.clone(),
+        observed_client_tls.clone(),
         selected_attempt.clone(),
     );
     let rewound = rama::io::PrefixedIo::new(
@@ -732,10 +736,12 @@ async fn serve_invisible_tls(
     let served_flag = served_any.clone();
     let handler_state = state.clone();
     let sni_for_req = observed_sni.clone();
+    let tls_hint_for_req = observed_client_tls.clone();
     let fallback_for_req = fallback_host.clone();
     let service = service_fn(move |request: Request| {
         served_flag.store(true, Ordering::Relaxed);
         let state = handler_state.clone();
+        let client_tls_hint = crate::lock_unpoison(&tls_hint_for_req).clone();
         let authority = request
             .headers()
             .get("host")
@@ -756,6 +762,7 @@ async fn serve_invisible_tls(
                     state,
                     Some(message::TunnelTarget::tls(authority)),
                     true,
+                    client_tls_hint,
                 )
                 .await,
             )
@@ -812,6 +819,28 @@ pub(super) fn format_tunnel_authority(host: &str, port: u16, default_port: u16) 
     } else {
         format!("{formatted}:{port}")
     }
+}
+
+pub(super) fn looks_like_tls_client_hello_prefix(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes[0] != socks5::TLS_CLIENT_HELLO_LEAD_BYTE {
+        return false;
+    }
+    if bytes.len() >= 2 && bytes[1] != 0x03 {
+        return false;
+    }
+    if bytes.len() >= 3 && bytes[2] > 0x04 {
+        return false;
+    }
+    if bytes.len() >= 5 {
+        let record_len = u16::from_be_bytes([bytes[3], bytes[4]]) as usize;
+        if record_len == 0 || record_len > 16 * 1024 {
+            return false;
+        }
+    }
+    if bytes.len() >= 6 && bytes[5] != 0x01 {
+        return false;
+    }
+    true
 }
 
 pub(super) fn looks_like_plain_http_prefix(bytes: &[u8]) -> bool {
@@ -888,8 +917,8 @@ pub(super) async fn read_tls_client_hello_prefix<R: tokio::io::AsyncRead + Unpin
     }
 }
 
-async fn read_tunnel_prefix(
-    io: &mut rama::http::io::upgrade::Upgraded,
+pub(super) async fn read_tunnel_prefix<R: tokio::io::AsyncRead + Unpin>(
+    io: &mut R,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Option<Vec<u8>>, ProxyError> {
@@ -980,10 +1009,9 @@ async fn handle_entry(
                         return Ok(());
                     };
                     let plain_http = looks_like_plain_http_prefix(&prefix);
-                    let lead_byte = prefix[0];
-                    let passthrough_sni = if !plain_http
+                    let looks_like_tls = !plain_http && looks_like_tls_client_hello_prefix(&prefix);
+                    let passthrough_sni = if looks_like_tls
                         && target_is_ip
-                        && lead_byte == socks5::TLS_CLIENT_HELLO_LEAD_BYTE
                         && task_state.dynamic.borrow().ssl_pass_through.is_some()
                     {
                         prefix = match read_tls_client_hello_prefix(
@@ -1020,6 +1048,7 @@ async fn handle_entry(
                                         state,
                                         Some(message::TunnelTarget::PlainHttp(plain_authority)),
                                         true,
+                                        None,
                                     )
                                     .await,
                                 )
@@ -1027,6 +1056,22 @@ async fn handle_entry(
                         });
                         task_state.serve_http_connection(rewound, service).await;
                         return Ok(());
+                    }
+                    if !looks_like_tls {
+                        let (pt_host, pt_port) =
+                            task_state.effective_passthrough_target(&tls_host, tls_port);
+                        tunnel_request.url = format!(
+                            "{}:{pt_port}",
+                            crate::route::format_host_for_authority(&pt_host)
+                        );
+                        return ssl_passthrough::relay_stream_with_dial_ip(
+                            rewound,
+                            &pt_host,
+                            pt_port,
+                            &task_state,
+                            target_ip,
+                        )
+                        .await;
                     }
                     if let Some(sni) = passthrough_sni
                         && ssl_passthrough::should_pass_through(&task_state, &sni, tls_port)
@@ -1047,6 +1092,9 @@ async fn handle_entry(
                         .await;
                     }
                     let observed_sni = Arc::new(Mutex::new(None::<String>));
+                    let observed_client_tls = Arc::new(Mutex::new(
+                        None::<crate::tls::ClientTlsFingerprintHint>,
+                    ));
                     let selected_attempt = Arc::new(Mutex::new(None));
                     let ca_pool = task_state.dynamic.borrow().ca_pool.clone();
                     let config = ca_pool.connect_server_config(
@@ -1054,15 +1102,18 @@ async fn handle_entry(
                         peer_ip,
                         &tls_options,
                         observed_sni.clone(),
+                        observed_client_tls.clone(),
                         selected_attempt.clone(),
                     );
                     let served_any = Arc::new(AtomicBool::new(false));
                     let served_flag = served_any.clone();
                     let handler_state = task_state.clone();
                     let sni_for_req = observed_sni.clone();
+                    let tls_hint_for_req = observed_client_tls.clone();
                     let service = service_fn(move |request: Request| {
                         served_flag.store(true, Ordering::Relaxed);
                         let state = handler_state.clone();
+                        let client_tls_hint = crate::lock_unpoison(&tls_hint_for_req).clone();
                         let effective_authority = if target_is_ip {
                             if let Some(sni) = crate::lock_unpoison(&sni_for_req).clone() {
                                 format_tunnel_authority(&sni, tls_port, 443)
@@ -1082,6 +1133,7 @@ async fn handle_entry(
                                         target_ip,
                                     )),
                                     true,
+                                    client_tls_hint,
                                 )
                                 .await,
                             )
@@ -1247,7 +1299,7 @@ pub(in crate::server) async fn handle_http(
     state: Arc<State>,
     tunnel: Option<message::TunnelTarget>,
 ) -> Response {
-    handle_http_with_ingress(request, state, tunnel, false).await
+    handle_http_with_ingress(request, state, tunnel, false, None).await
 }
 
 pub(in crate::server) async fn handle_http_with_ingress(
@@ -1255,6 +1307,7 @@ pub(in crate::server) async fn handle_http_with_ingress(
     state: Arc<State>,
     tunnel: Option<message::TunnelTarget>,
     allow_origin_form: bool,
+    client_tls_hint: Option<crate::tls::ClientTlsFingerprintHint>,
 ) -> Response {
     if tunnel.is_none()
         && !state.config.http.disable_web_interface
@@ -1341,6 +1394,7 @@ pub(in crate::server) async fn handle_http_with_ingress(
         response_stream: None,
         capture_metrics: CapturedFlowMetrics::default(),
         tunnel_dial_override,
+        client_tls_hint: client_tls_hint.clone(),
         request_was_intercepted: false,
         request_was_modified: false,
         started,
@@ -1354,11 +1408,28 @@ pub(in crate::server) async fn handle_http_with_ingress(
     let dial_override = active.tunnel_dial_override.as_ref();
     let record = active.record.as_mut().expect("active flow owns its record");
     let ingress_version = message::model_version(request.version());
+    let h2_pseudo_order = request
+        .extensions()
+        .get_ref::<rama::http::proto::h2::PseudoHeaderOrder>()
+        .cloned();
+    let h2_early_frames = request
+        .extensions()
+        .get_ref::<rama::http::proto::h2::frame::EarlyFrameCapture>()
+        .cloned();
+    let ingress_hints = (client_tls_hint.is_some()
+        || h2_pseudo_order.is_some()
+        || h2_early_frames.is_some())
+    .then_some(client::IngressFingerprintHints {
+        client_tls: client_tls_hint,
+        h2_pseudo_order,
+        h2_early_frames,
+    });
     let upstream = process_http(
         request,
         &state,
         record,
         dial_override,
+        ingress_hints,
         permit,
         cancel.clone(),
         &mut active.request_was_intercepted,
@@ -1585,6 +1656,7 @@ pub(in crate::server) async fn process_http(
     state: &Arc<State>,
     record: &mut FlowRecord,
     tunnel_dial_override: Option<&(String, IpAddr)>,
+    ingress_hints: Option<client::IngressFingerprintHints>,
     permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     cancel: CancellationToken,
     request_was_intercepted: &mut bool,
@@ -1641,7 +1713,7 @@ pub(in crate::server) async fn process_http(
         let result = tokio::select! {
             biased;
             _ = task_cancel.cancelled() => Err(ProxyError::Cancelled),
-            result = client::exchange_model_with_auth(outbound_model, &config, deadline, task_cancel.clone(), exec) => {
+            result = client::exchange_model_with_auth_and_hints(outbound_model, &config, ingress_hints, deadline, task_cancel.clone(), exec) => {
                 match result {
                     Ok((resp, timing)) => {
                         let exchange_returned = Instant::now();

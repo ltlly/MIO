@@ -7,6 +7,7 @@ use super::{MAX_HEAD, is_chunked, token};
 
 const CHUNK: usize = 8 * 1024;
 const MAX_LAYERS: usize = 16;
+const UNSUPPORTED_CONTENT_ENCODING_MSG: &str = "消息 Content-Encoding 含不支持的编码";
 type UnpackedMessage = (Vec<Header>, Vec<u8>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,6 +15,12 @@ pub(crate) enum UnpackError {
     Cancelled,
     Deadline,
     Failed(String),
+}
+
+impl UnpackError {
+    pub(crate) fn is_unsupported_coding(&self) -> bool {
+        matches!(self, Self::Failed(message) if message == UNSUPPORTED_CONTENT_ENCODING_MSG)
+    }
 }
 
 impl fmt::Display for UnpackError {
@@ -389,7 +396,7 @@ fn content_codings(headers: &[Header]) -> Result<Vec<Coding>, UnpackError> {
                 Coding::Zstd
             } else {
                 return Err(UnpackError::Failed(
-                    "消息 Content-Encoding 含不支持的编码".into(),
+                    UNSUPPORTED_CONTENT_ENCODING_MSG.into(),
                 ));
             };
             codings.push(coding);

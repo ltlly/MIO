@@ -91,6 +91,8 @@ pub struct UserPreferences {
     pub recent_projects: Vec<RecentProject>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_ca_ders: Vec<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_ca_preset: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

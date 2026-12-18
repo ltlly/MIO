@@ -87,7 +87,10 @@ fn repeater_settings_default_for_absent_fields_and_preserve_explicit_false() {
         disabled
     );
     assert!(!defaults.proxy_messages.unpack_compressed_requests);
-    assert!(defaults.proxy_messages.unpack_compressed_responses);
+    assert!(!defaults.proxy_messages.unpack_compressed_responses);
+    assert!(!defaults.proxy_messages.misc.set_request_connection_header);
+    assert!(!defaults.proxy_messages.misc.remove_unsupported_accept_encodings);
+    assert!(!defaults.network_http.default_to_http2);
     let mut custom_messages = defaults.clone();
     custom_messages.proxy_messages = crate::ProxyMessageSettings {
         unpack_compressed_requests: true,

@@ -117,6 +117,7 @@ async fn interception_cancellation_prevents_callbacks_admission_and_preserves_te
                     response_stream: None,
                     capture_metrics: CapturedFlowMetrics::default(),
                     tunnel_dial_override: None,
+                    client_tls_hint: None,
                     request_was_intercepted: false,
                     request_was_modified: false,
                     started: Instant::now(),

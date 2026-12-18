@@ -5,6 +5,7 @@ use std::{
 
 use mio_plugin_api::{HttpRequest, HttpResponse, HttpVersion};
 use rama::{
+    extensions::ExtensionsRef,
     graceful::Shutdown,
     http::{Request, Response, body::util::BodyExt},
     rt::Executor,
@@ -14,8 +15,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{ProxyError, message, transport::ResponseTiming};
 
 use super::{
-    PreparedPayload, PreparedSend, SendConfig, SendInput, SendMetrics, SendStreamOutcome,
-    exchange::EphemeralNtlmClient, exchange_with_metrics,
+    IngressFingerprintHints, PreparedPayload, PreparedSend, SendConfig, SendInput, SendMetrics,
+    SendStreamOutcome, exchange::EphemeralNtlmClient, exchange_with_metrics,
 };
 
 pub(crate) fn find_matching_platform_auth<'a>(
@@ -126,8 +127,9 @@ fn build_request_with_proxy_auth(
     model: &HttpRequest,
     config: &SendConfig,
     proxy_auth: Option<&str>,
+    ingress_hints: Option<&IngressFingerprintHints>,
 ) -> Result<(Request, SendConfig), ProxyError> {
-    if let Some(val) = proxy_auth {
+    let (req, cfg) = if let Some(val) = proxy_auth {
         let mut patched = model.clone();
         if config.http.strip_proxy_headers {
             patched.headers.retain(|h| {
@@ -142,9 +144,8 @@ fn build_request_with_proxy_auth(
         patched_cfg.http.raw_http1_override = None;
         strip_http_proxy_route_credentials(&mut patched_cfg.network.upstream_route);
         let req = message::to_request_with_config(&patched, &patched_cfg)?;
-        return Ok((req, patched_cfg));
-    }
-    if !config.http.strip_proxy_headers
+        (req, patched_cfg)
+    } else if !config.http.strip_proxy_headers
         && should_send_proxy_auth_on_request(&model.url, config)
         && model
             .headers
@@ -153,12 +154,17 @@ fn build_request_with_proxy_auth(
     {
         let mut patched_cfg = config.clone();
         strip_http_proxy_route_credentials(&mut patched_cfg.network.upstream_route);
-        return Ok((
+        (
             message::to_request_with_config(model, &patched_cfg)?,
             patched_cfg,
-        ));
+        )
+    } else {
+        (message::to_request_with_config(model, config)?, config.clone())
+    };
+    if let Some(hints) = ingress_hints {
+        req.extensions().insert(hints.clone());
     }
-    Ok((message::to_request_with_config(model, config)?, config.clone()))
+    Ok((req, cfg))
 }
 
 async fn drain_auth_challenge_body(
@@ -243,6 +249,7 @@ fn collect_header_values(response: &Response, name: &str) -> Vec<String> {
 async fn exchange_ntlm_handshake(
     model: &mut HttpRequest,
     config: &SendConfig,
+    ingress_hints: Option<&IngressFingerprintHints>,
     creds: &crate::AuthCredentials,
     is_proxy: bool,
     proxy_auth_header: &mut Option<String>,
@@ -268,8 +275,12 @@ async fn exchange_ntlm_handshake(
     } else {
         crate::auth::set_or_replace_header(&mut model.headers, auth_hdr_name, type1_val);
     }
-    let (mut type1_req, type1_cfg) =
-        build_request_with_proxy_auth(model, &ntlm_config, proxy_auth_header.as_deref())?;
+    let (mut type1_req, type1_cfg) = build_request_with_proxy_auth(
+        model,
+        &ntlm_config,
+        proxy_auth_header.as_deref(),
+        ingress_hints,
+    )?;
     let ntlm_client = EphemeralNtlmClient::for_request(
         &mut type1_req,
         &type1_cfg,
@@ -305,15 +316,30 @@ async fn exchange_ntlm_handshake(
     } else {
         crate::auth::set_or_replace_header(&mut model.headers, auth_hdr_name, type3_val);
     }
-    let (type3_req, type3_cfg) =
-        build_request_with_proxy_auth(model, &ntlm_config, proxy_auth_header.as_deref())?;
+    let (type3_req, type3_cfg) = build_request_with_proxy_auth(
+        model,
+        &ntlm_config,
+        proxy_auth_header.as_deref(),
+        ingress_hints,
+    )?;
     ephemeral_exchange_before_deadline(&ntlm_client, type3_req, &type3_cfg, deadline, cancel)
         .await
 }
 
 pub(crate) async fn exchange_model_with_auth(
+    model: HttpRequest,
+    base_config: &SendConfig,
+    deadline: tokio::time::Instant,
+    cancel: CancellationToken,
+    exec: Executor,
+) -> Result<(Response, Arc<Mutex<ResponseTiming>>), ProxyError> {
+    exchange_model_with_auth_and_hints(model, base_config, None, deadline, cancel, exec).await
+}
+
+pub(crate) async fn exchange_model_with_auth_and_hints(
     mut model: HttpRequest,
     base_config: &SendConfig,
+    ingress_hints: Option<IngressFingerprintHints>,
     deadline: tokio::time::Instant,
     cancel: CancellationToken,
     exec: Executor,
@@ -323,8 +349,12 @@ pub(crate) async fn exchange_model_with_auth(
     if apply_preemptive_auth_to_model(&mut model, &config) || proxy_auth_header.is_some() {
         config.http.raw_http1_override = None;
     }
-    let (initial_req, initial_cfg) =
-        build_request_with_proxy_auth(&model, &config, proxy_auth_header.as_deref())?;
+    let (initial_req, initial_cfg) = build_request_with_proxy_auth(
+        &model,
+        &config,
+        proxy_auth_header.as_deref(),
+        ingress_hints.as_ref(),
+    )?;
     let (mut response, mut timing) = exchange_before_deadline(
         initial_req,
         &initial_cfg,
@@ -401,8 +431,12 @@ pub(crate) async fn exchange_model_with_auth(
                     crate::auth::set_or_replace_header(&mut model.headers, auth_hdr_name, val);
                 }
                 config.http.raw_http1_override = None;
-                let (retry_req, retry_cfg) =
-                    build_request_with_proxy_auth(&model, &config, proxy_auth_header.as_deref())?;
+                let (retry_req, retry_cfg) = build_request_with_proxy_auth(
+                    &model,
+                    &config,
+                    proxy_auth_header.as_deref(),
+                    ingress_hints.as_ref(),
+                )?;
                 (response, timing) = exchange_before_deadline(
                     retry_req,
                     &retry_cfg,
@@ -446,8 +480,12 @@ pub(crate) async fn exchange_model_with_auth(
                     crate::auth::set_or_replace_header(&mut model.headers, auth_hdr_name, val);
                 }
                 config.http.raw_http1_override = None;
-                let (retry_req, retry_cfg) =
-                    build_request_with_proxy_auth(&model, &config, proxy_auth_header.as_deref())?;
+                let (retry_req, retry_cfg) = build_request_with_proxy_auth(
+                    &model,
+                    &config,
+                    proxy_auth_header.as_deref(),
+                    ingress_hints.as_ref(),
+                )?;
                 (response, timing) = exchange_before_deadline(
                     retry_req,
                     &retry_cfg,
@@ -493,6 +531,7 @@ pub(crate) async fn exchange_model_with_auth(
                         &model,
                         &config,
                         proxy_auth_header.as_deref(),
+                        ingress_hints.as_ref(),
                     )?;
                     (response, timing) = exchange_before_deadline(
                         type3_req,
@@ -515,6 +554,7 @@ pub(crate) async fn exchange_model_with_auth(
                 (response, timing) = Box::pin(exchange_ntlm_handshake(
                     &mut model,
                     &config,
+                    ingress_hints.as_ref(),
                     &creds,
                     is_proxy,
                     &mut proxy_auth_header,

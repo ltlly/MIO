@@ -76,15 +76,31 @@ fn meta(code: u32, p: AuditPhase) -> (&'static str, IssueConfidence, &'static st
 }
 
 fn response_to_raw_capped(resp: &HttpResponse) -> Vec<u8> {
-    if resp.body.len() <= MAX_SCAN_BODY_BYTES {
+    let decoded = crate::http::decompress_http_body_by_headers(
+        &resp.headers,
+        &resp.body,
+        MAX_SCAN_BODY_BYTES,
+        true,
+    );
+    if decoded.is_none() && resp.body.len() <= MAX_SCAN_BODY_BYTES {
         return response_to_raw(resp);
     }
+    let body = match decoded {
+        Some(bytes) => {
+            if bytes.len() > MAX_SCAN_BODY_BYTES {
+                bytes[..MAX_SCAN_BODY_BYTES].to_vec()
+            } else {
+                bytes
+            }
+        }
+        None => resp.body[..MAX_SCAN_BODY_BYTES].to_vec(),
+    };
     let capped = HttpResponse {
         status: resp.status,
         version: resp.version,
         reason_phrase: resp.reason_phrase.clone(),
         headers: resp.headers.clone(),
-        body: resp.body[..MAX_SCAN_BODY_BYTES].to_vec(),
+        body,
         trailers: resp.trailers.clone(),
     };
     response_to_raw(&capped)
@@ -163,7 +179,14 @@ pub fn inspect_passive(
         return vec![];
     };
     let (https, hs) = (url.scheme() == "https", &resp.headers);
-    let body = String::from_utf8_lossy(&resp.body[..resp.body.len().min(MAX_SCAN_BODY_BYTES)]);
+    let decompressed_body = crate::http::decompress_http_body_by_headers(
+        hs,
+        &resp.body,
+        MAX_SCAN_BODY_BYTES,
+        true,
+    );
+    let body_bytes = decompressed_body.as_deref().unwrap_or(&resp.body);
+    let body = String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(MAX_SCAN_BODY_BYTES)]);
     let body = body.as_ref();
     let mut b = Bag {
         req,

@@ -1848,7 +1848,7 @@ mod tests {
             ProxyInterceptionSettings::default().response
         );
         assert!(parsed.proxy_messages.unpack_compressed_requests);
-        assert!(parsed.proxy_messages.unpack_compressed_responses);
+        assert!(!parsed.proxy_messages.unpack_compressed_responses);
         assert!(parsed.proxy_websocket_interception.client_to_server_messages);
         assert!(parsed.proxy_websocket_interception.server_to_client_messages);
         assert!(parsed.proxy_websocket_interception.intercept_in_scope_only);
